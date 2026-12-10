@@ -112,7 +112,16 @@ lumitron lumitron event sleep|shutdown|resume           # Send a power event by 
 lumitron lumitron ui                                     # Open (or raise) the Lumitron Manager window
 lumitron lumitron overlay clock show|hide [--for 30]     # Overlays
 lumitron lumitron config push                            # Push lumitron.json now (via the daemon when it runs)
+lumitron share encode pic.png [--size 21x32] [--app|--bare]  # Make a share link (PNG/GIF; any format with Pillow)
+lumitron share send '<code or link>'                     # Show a friend's share code on your panel
+lumitron share dismiss | replay                          # Panel's new-picture badge off / play it again
+lumitron share register                                  # Handle lumitron:// links (`install` does this too)
 ```
+
+Share codes (`protocol/SHARECODE.md`) carry a small picture or animation (up to 16 colours) in a text link that
+friends send through any messenger. The link opens a preview page with a "Send to Lumitron" button; the Manager's
+Scenes tab also has a "Share code" box to paste one into. The panel plays it a few times, then shows a small
+pulsing dot in its top-right corner until `lumitron share dismiss`.
 
 While the daemon runs (and `pc.enabled` is on), `play` and `dim` go through it: `play` saves the selection
 and the manual dim replaces the lock / idle dim until `dim auto` (it survives a daemon restart). Without the

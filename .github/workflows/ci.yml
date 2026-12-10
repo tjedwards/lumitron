@@ -59,3 +59,14 @@ jobs:
         run: python tools/bundle.py --size
       - name: mpy-cross build of the bundle
         run: python tools/build_mpy.py
+
+  web:
+    name: share-code preview decoder (node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Shared share-code vectors through web/p/sharecode.js
+        run: node web/p/sharecode.test.js

@@ -31,6 +31,7 @@ sys.path.insert(0, TOOLS)
 
 import check_runtime  # noqa: E402  (sets up sys.path and the headless simulator)
 import lumitron_control  # noqa: E402
+import lumitron_picture  # noqa: E402
 
 ADDR = ("127.0.0.1", 9999)
 TOKEN = "fixture-token"
@@ -57,7 +58,26 @@ UDP_CASES = [
     ("led_override", {"id": 15, "cmd": "led", "color": [0, 40, 0], "pattern": "blink", "for_s": 5}),
     ("led_clear", {"id": 16, "cmd": "led", "color": None}),
     ("unknown_cmd", {"id": 17, "cmd": "next"}),
+    ("picture_dismiss", {"id": 19, "cmd": "picture", "action": "dismiss"}),
+    ("picture_replay_none", {"id": 20, "cmd": "picture", "action": "replay"}),
 ]
+
+
+UDP_AFTER_TCP = [
+    ("state_with_picture", {"id": 21, "cmd": "state"}),
+    ("picture_replay", {"id": 22, "cmd": "picture", "action": "replay"}),
+]
+
+
+def _picture(w, h, frames=1):
+    """A show_picture body (protocol/SHARECODE.md section 3, explicit 2-colour palette)."""
+    n = (w * h + 1) // 2
+    head = bytes([w, h, frames, 0 if frames == 1 else 2, 0 if frames == 1 else 100, 0, 2])
+    px = b"".join(bytes((i + k) % 2 * 0x10 for i in range(n)) for k in range(frames))
+    return head + bytes([0, 0, 0, 255, 128, 0]) + px
+
+
+
 GOOD_CONFIG = {"selection": {"scene": "fire"}, "brightness": {"standard": 0.8, "hdr": 1.0}}
 TCP_CASES = [
     ("scenes", {"cmd": "scenes"}, None),
@@ -65,6 +85,9 @@ TCP_CASES = [
     ("check_config_invalid", {"cmd": "check_config"}, {"selection": {"scene": "does_not_exist"}}),
     ("put_config_ok", {"cmd": "put_config"}, GOOD_CONFIG),
     ("unknown_cmd", {"cmd": "format_flash"}, None),
+    ("show_picture_ok", {"cmd": "show_picture", "fmt": 1}, _picture(21, 31, 2)),
+    ("show_picture_wrong_size", {"cmd": "show_picture", "fmt": 1}, _picture(11, 16)),
+    ("show_picture_bad_fmt", {"cmd": "show_picture", "fmt": 2}, _picture(21, 31)),
 ]
 
 
@@ -99,8 +122,8 @@ def run_tcp(ctl, cases, token=None):
     def call(hdr, body):
         raw = b""
         h = dict(hdr)
-        if body is not None:
-            raw = json.dumps(body, separators=(",", ":")).encode()
+        if body is not None:   # bytes: a binary body (show_picture), else JSON
+            raw = body if isinstance(body, bytes) else json.dumps(body, separators=(",", ":")).encode()
             h["len"] = len(raw)
         s = socket.create_connection(("127.0.0.1", port), timeout=5)
         try:
@@ -145,16 +168,21 @@ def generate():
         udp.append({"name": "bad_token", "request": bad, "reply": run_udp(ctl, bad, token=TOKEN)})
         tcp_replies = run_tcp(ctl, [(h, b) for _, h, b in TCP_CASES])
         tcp_replies += run_tcp(ctl, [({"cmd": "scenes", "token": "wrong"}, None)], token=TOKEN)
+        # after show_picture_ok: a non-null `picture` state key and a replay that plays
+        udp += [{"name": n, "request": r, "reply": run_udp(ctl, r)} for n, r in UDP_AFTER_TCP]
         tcp = []
         for (name, hdr, body), reply in zip(TCP_CASES + [("bad_token", {"cmd": "scenes", "token": "wrong"}, None)],
                                             tcp_replies):
             case = {"name": name, "header": hdr, "reply": reply}
-            if body is not None:
+            if isinstance(body, bytes):
+                case["body_hex"] = body.hex()
+            elif body is not None:
                 case["body"] = body
             tcp.append(case)
         pong = ctl.pong.decode()
         ctl.close()
     finally:
+        lumitron_picture._pic = lumitron_picture._badge = None
         sys.stdout.close()
         sys.stdout = real
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -219,7 +247,7 @@ def compare(fresh, golden):
             if g is None:
                 errs.append("%s/%s: missing case" % (fname, case["name"]))
                 continue
-            for part in ("request", "header", "body"):
+            for part in ("request", "header", "body", "body_hex"):
                 if case.get(part) != g.get(part):
                     errs.append("%s/%s: %s %r != fixture %r" % (fname, case["name"], part,
                                                                   case.get(part), g.get(part)))

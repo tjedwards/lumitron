@@ -29,6 +29,7 @@ from .lumitron_state import (
 )
 
 logger = logging.getLogger("lumitron_host.lumitron")
+NOTIFY_SCENE = "picture"  # the panel's hidden share-code scene (protocol/PROTOCOL.md 5.2)
 
 MOUSE_SCENE = "mouse"
 PROTOS = SUPPORTED_PROTOS  # see protocol/PROTOCOL.md (proto skew rule)
@@ -628,6 +629,8 @@ class LumitronController(LumitronApiMixin):
         if want == self.panel.get("scene"):
             s.settled(want)
             return
+        if NOTIFY_SCENE in (self.panel.get("scene"), self.panel.get("pending")):
+            return  # a share-code picture is playing on its own lease: let it run out
         if not s.should_start(want, self.panel.get("scene")):
             return
         names = self.scene_names()

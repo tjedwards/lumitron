@@ -15,5 +15,6 @@ ScreenSelector ScreenSelector.qml
 SectionLabel SectionLabel.qml
 SegmentedChoice SegmentedChoice.qml
 SettingsTab SettingsTab.qml
+SharePaste SharePaste.qml
 StyledSlider StyledSlider.qml
 ToggleSwitch ToggleSwitch.qml

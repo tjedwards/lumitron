@@ -92,6 +92,7 @@ Reply: one JSON object, `{"id": 7, "v": 1, "ok": true, ...}` or `{"id": 7, "v": 
 | `event` | `name`: `sleep`/`shutdown`/`resume`/`presence`, `value?` | `rail` | `sleep`/`shutdown` -> USB power budget now; `resume` -> main; `presence` is recorded |
 | `reload` | - | - | re-read `lumitron.json` at the next scene boundary |
 | `led` | `color` [r,g,b] or `null`, `pattern?` solid/blink/breathe/flash, `period_ms?`, `for_s?` (default 10) | `led` | debug override of the status LED; `null` clears |
+| `picture` | `action`: `dismiss` / `replay` | `picture` (as in 4.1), `play_s` (replay) | the last share-code picture (section 5.2): `dismiss` turns the badge off and stops it if it is playing; `replay` plays it again (`"no picture"` if none) |
 
 Removed in the 2026-12 refactor (refused as unknown or invalid): `next`, `dim` with `mode: "cap"`.
 
@@ -126,6 +127,7 @@ Returned by `hello` and `state`. The host reads at least the keys in `host/src/l
 | `presence` | any | last `event presence` value |
 | `led` | str or null | status LED base/mode: `error` / `ok_pc` / `ok` / `override` / `flash`; null without LED |
 | `heap` | int | free heap (MicroPython only) |
+| `picture` | `{w, h, frames, badge}` or null | the last share-code picture kept in RAM (section 5.2), `badge` = the corner badge is lit; null since boot |
 
 ## 5. Config and catalogue (TCP 5008)
 
@@ -138,9 +140,12 @@ after 5 s.
 | `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc}, ...]}`; `kind` = ambient / clock / live |
 | `{"cmd": "check_config", "len": N}` | N bytes of JSON | `{"ok": true}` or `{"ok": false, "error": "invalid config: ..."}`; validation only, nothing written |
 | `{"cmd": "put_config", "len": N}` | N bytes of JSON | `{"ok": true, "hash": "<8 hex>"}`; written atomically (`.tmp` + rename), applied live |
+| `{"cmd": "show_picture", "fmt": 1, "len": N}` | N bytes: a picture (section 5.2) | `{"ok": true, "play_s": <lease s>}`, or `"picture is WxH, this panel is CxR"`, `"unknown fmt"`, `"bad length"`, ... |
 | anything else | - | `{"ok": false, "error": "unknown cmd"}` |
 
-`len` must be an int, 1..16384 (`MAX_CONFIG_BYTES`); the header line is at most 256 bytes.
+`len` must be an int, 1..16384 (`MAX_CONFIG_BYTES`, and `lumitron_picture.MAX_BODY` for `show_picture`); the header
+line is at most 256 bytes. The `scenes` catalogue leaves out hidden `kind: "notify"` scenes (today `picture`); they
+can't be selected (`play` answers `"unknown scene"`, a config selecting one is invalid).
 
 ### 5.1 Config document (`lumitron.json`)
 
@@ -162,6 +167,33 @@ The PC's `~/.config/lumitron/lumitron.json` is the source of truth; the host pus
 Removed keys still found in old files (`playlist`, `shuffle`, `schedule`, `brightness_curve`, `usb_scene`, `dim_cap`,
 config-level `dim`) are dropped by the host's push compiler and ignored (logged once) by the firmware. The LED power
 budget is per board and lives in `device.json` on the panel, not in this document.
+
+### 5.2 Share-code pictures (`show_picture`)
+
+Added under proto 1 (additive: older firmware answers `"unknown cmd"`, possibly resetting the connection before the
+host has sent the whole body; the host reports both as "firmware too old"). The PC decodes a share code
+([`SHARECODE.md`](SHARECODE.md)), fits it to the panel's `cols x rows` (section 6 there) and sends it; **the panel never
+inflates anything**.
+
+- Header `fmt` is the share-code format whose *body* layout the payload uses: **1** = `SHARECODE.md` section 3, with
+  these extra rules: `w x h` must equal the panel's `cols x rows` exactly; only an explicit palette (`pal` 1..16, the
+  PC expands built-in palettes); the same still/animation, delay and length rules. Any other `fmt` gets
+  `"unknown fmt"`. A later format sends its own `fmt` (only after this file defines it).
+- Row 0 of the body is the panel's **top** row (the panel's own coordinates have y = 0 at the bottom, so it draws
+  `panel_y = rows - 1 - row`), left to right, as in the screen mirror (section 7).
+- The panel reads the body into one preallocated buffer, keeps the picture in RAM (lost on reboot) and plays the
+  hidden `picture` scene as a lease: still = 8 s, animation = `loops` (0 = 3) x `frames` x `delay_ms`, capped at
+  60 s, plus the fade. Then the selection resumes and a small pulsing badge (top-right corner, overlay `picture`)
+  stays lit until UDP `picture` `{"action": "dismiss"}`. While the picture plays, the badge and the clock overlay are
+  hidden. A new picture replaces the old one (and restarts playback).
+- `dismiss` also drops a picture still waiting behind a fade-out. `picture` is a `notify` scene: it is never in a
+  `scenes` list (TCP or UDP `state`), never a valid selection, and `play scene=picture` is refused.
+- PC side: while the panel reports `scene` or `pending` = `picture`, the daemon does not re-assert the selection. While
+  the daemon holds its own scene lease (screen mirror, lock/idle `blank`), `POST /lumitron/share` answers 409 and
+  sends nothing, so a picture never wakes a locked screen.
+- Indices `>=` the palette size draw black on the panel; the PC has already rejected such codes.
+- Do-not-disturb hours don't exist on the panel yet; when they do, a picture arriving during them only queues
+  (badge on) and plays when they end (TODO in `firmware/lumitron_picture.py`).
 
 ## 6. Mouse stream (UDP 5005, `mouse` scene)
 
@@ -189,4 +221,5 @@ separately because the scene owns the port, and a change to it follows the same 
 ## 8. Not covered yet
 
 Planned in `docs/roadmap.md` and added here when designed: OTA status in the state reply (`version`,
-`channel`, `update`), the panel's `device.json`, share-code payloads.
+`channel`, `update`), the panel's `device.json`. Share codes themselves (the text format) are in
+[`SHARECODE.md`](SHARECODE.md).

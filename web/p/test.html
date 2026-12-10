@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Share code vectors</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>Share code vectors</h1>
+  <p class="hint">Runs <code>protocol/fixtures/sharecode/vectors.json</code> through <code>sharecode.js</code>.
+    Serve the repository root (<code>python3 -m http.server -d . 8000</code>) and open
+    <code>http://localhost:8000/web/p/test.html</code>.</p>
+  <p id="result">running…</p>
+  <pre id="log"></pre>
+</main>
+<script src="sharecode.js"></script>
+<script src="vectors_check.js"></script>
+<script src="test.js"></script>
+</body>
+</html>

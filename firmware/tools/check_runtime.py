@@ -1040,7 +1040,7 @@ def check_scene_catalog():
 
     kinds = {n: e.get("kind") for n, e in scenes.SCENES.items()}
     check(all(isinstance(e.get("title"), str) and e["title"] for e in scenes.SCENES.values())
-          and all(k in ("ambient", "clock", "live") for k in kinds.values()),
+          and all(k in ("ambient", "clock", "live", "notify") for k in kinds.values()),
           "scenes: every entry has a title and a kind")
     check(all("usb_ok" not in e and "duration_s" not in e for e in scenes.SCENES.values()),
           "scenes: usb_ok and duration_s removed")
@@ -1258,6 +1258,83 @@ def check_blank_scene():
         lumitron_time.local_time = saved_local
     check(len(seen_sums) == 2 and all(s > 0 for s in seen_sums) and sum(ctx2.out.nb) == 0,
           "blank: overlays draw on top of black frame (lit sum=%s, restored to 0)" % seen_sums)
+
+
+def check_picture():
+    """Share-code pictures (lumitron_picture.py): body checks, y flip, play time, lease + badge."""
+    import lumitron_picture as lp
+    import scenes
+
+    def body(w, h, frames=1, loops=0, delay=0, pal=((0, 0, 0), (255, 0, 0)), px=None):
+        n = (w * h + 1) // 2
+        head = bytes([w, h, frames, loops, delay & 255, delay >> 8, len(pal)])
+        return head + b"".join(bytes(c) for c in pal) + (px if px is not None else bytes(n * frames))
+
+    def bad(b, cols=21, rows=31):
+        try:
+            lp.parse(b, cols, rows)
+        except ValueError:
+            return True
+        return False
+
+    check(bad(body(11, 16)) and bad(body(21, 31)[:-1]) and bad(body(21, 31) + b"\0")
+          and bad(body(21, 31, loops=1)) and bad(body(21, 31, 2, 0, 19)) and bad(body(21, 31, pal=()))
+          and bad(body(21, 31, 33, 0, 100)) and bad(b"\0" * 16385) and not bad(body(21, 31)),
+          "picture: body checks (size, length, still/anim rules, palette, caps)")
+    still = lp.parse(body(21, 31), 21, 31)
+    anim = lp.parse(body(21, 31, 4, 0, 100), 21, 31)
+    long_anim = lp.parse(body(21, 31, 32, 255, 10000), 21, 31)
+    check(lp.play_ms(still) == lp.STILL_MS and lp.play_ms(anim) == 3 * 4 * 100
+          and lp.play_ms(long_anim) == lp.MAX_PLAY_MS,
+          "picture: play time = loops (default 3) x frames x delay, still 8 s, capped at 60 s")
+
+    # Row 0 of the picture is the panel's top row (fb y = rows - 1); index 1 = red
+    n = (21 * 31 + 1) // 2
+    px = bytearray(n)
+    px[0] = 0x10                                     # top-left pixel
+    pic = lp.parse(body(21, 31, px=bytes(px)), 21, 31)
+    fb = bytearray(21 * 31 * 3)
+    lp.draw(fb, pic, 0, 21, 31)
+    top_left = (30 * 21) * 3
+    check(fb[top_left:top_left + 3] == bytearray([255, 0, 0]) and sum(fb) == 255,
+          "picture: top row of the picture drawn at the panel's top (y flip)")
+
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    cfg = devices.get_device_config("21x31")
+    ctx = lumitron_run.make_ctx("picture", lp.BRIGHTNESS, lp.FRAME_MS, cfg=cfg, power=Power(cfg))
+    ctx.max_frames = 2
+    lp._pic = pic
+    try:
+        asyncio.run(lp.run(ctx))
+    except lumitron_run.StopRun:
+        pass
+    check(ctx.frame_no == 2 and ctx.fb[top_left] == 255, "picture: the scene presents the picture")
+
+    c = _coord_1a()
+    lp._pic = lp._badge = None
+    play_s = lp.show(c, anim)
+    st = lp.state()
+    check(c.pending is not None and c.pending["scene"] == "picture" and c.pending["leased"]
+          and abs(play_s - (0.4 * 3 + 2 * c.fade_ms / 1000.0)) < 1e-6
+          and st == {"w": 21, "h": 31, "frames": 4, "badge": True} and lp._badge in c.out.overlays,
+          "picture: show() leases the hidden scene and lights the badge (%s)" % st)
+    check("picture" in scenes.SCENES and scenes.SCENES["picture"]["kind"] == "notify"
+          and lp.HIDE_OVERLAYS == ("picture", "clock"), "picture: hidden notify scene hides its badge and the clock")
+    c.apply_pushed_config({"selection": {"scene": "fire"}, "wifi": False, "control": False})
+    check(lp._badge in c.out.overlays, "picture: a lit badge survives a config apply")
+    c.switch_to = "picture"                           # queued behind the old scene's fade-out
+    lp.dismiss(c)
+    check(lp.state()["badge"] is False and c.pending is None and c.switch_to is None,
+          "picture: dismiss turns the badge off and drops a picture still waiting to play")
+
+    import lumitron_coord
+    check("picture" not in c.scene_names() and "fire" in c.scene_names()
+          and lumitron_coord.resolve_selection({"selection": {"scene": "picture"}}) == scenes.DEFAULT_SCENE
+          and lumitron_coord.resolve_selection({"playlist": ["picture", "fire"]}) == "fire",
+          "picture: the notify scene is never in the scene list or the selection")
+    check("lumitron_picture" in lumitron_coord.KEEP_MODULES, "picture: module state survives scene unloads")
+    lp._pic = lp._badge = None
 
 
 def _coord_1a(config=None):
@@ -2327,9 +2404,10 @@ def check_tcp_1a():
     sc = r["scenes"]
     import scenes
     names = [e["name"] for e in sc.get("scenes", [])]
-    check(sc.get("ok") and sorted(names) == sorted(scenes.SCENES)
+    listed = [n for n, e in scenes.SCENES.items() if e.get("kind") != "notify"]
+    check(sc.get("ok") and sorted(names) == sorted(listed) and "picture" not in names
           and all(set(e) == {"name", "title", "kind", "max_brightness", "hdr", "needs_pc"} for e in sc["scenes"]),
-          "tcp scenes: one entry per scene with name/title/kind/max_brightness/hdr/needs_pc")
+          "tcp scenes: one entry per non-hidden scene with name/title/kind/max_brightness/hdr/needs_pc")
     check(r["good"] == {"ok": True} and r["legacy"] == {"ok": True},
           "tcp check_config: good and legacy configs ok (%s, %s)" % (r["good"], r["legacy"]))
     check(r["bad"].get("ok") is False and "selection" in r["bad"].get("error", ""),
@@ -2474,6 +2552,7 @@ if __name__ == "__main__":
     check_scene_catalog()
     check_brightness_model()
     check_blank_scene()
+    check_picture()
     check_dim_and_state()
     check_confirmed_switching()
     check_orientation()

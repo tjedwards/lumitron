@@ -31,7 +31,7 @@ LUMITRON_UI_CAPTION = "Lumitron"
 HTTP_STATUS = {
     200: "200 OK", 400: "400 Bad Request", 404: "404 Not Found", 405: "405 Method Not Allowed",
     409: "409 Conflict", 413: "413 Payload Too Large", 422: "422 Unprocessable Entity",
-    500: "500 Internal Server Error", 503: "503 Service Unavailable",
+    500: "500 Internal Server Error", 502: "502 Bad Gateway", 503: "503 Service Unavailable",
 }
 
 async def wait_for_pointer_activity(min_travel: int = 12) -> bool:
@@ -1315,7 +1315,7 @@ class LGC6Daemon:
             "/lumitron/scenes": ("GET",), "/lumitron/config": ("GET", "PUT"), "/lumitron/select": ("POST",),
             "/lumitron/dim": ("POST", "DELETE"), "/lumitron/ui": ("POST",), "/lumitron/state": ("GET",),
             "/lumitron/settings": ("PUT",), "/lumitron/orientation-preview": ("POST",),
-            "/lumitron/overlay/clock": ("PUT",),
+            "/lumitron/overlay/clock": ("PUT",), "/lumitron/share": ("POST",),
         }
         if path not in routes:
             return 404, {"error": f"no such endpoint {path}"}
@@ -1328,6 +1328,10 @@ class LGC6Daemon:
                 return await b.settings_put(data)
             if path == "/lumitron/overlay/clock":
                 return await b.clock_put(data)
+            if path == "/lumitron/share":  # a share code (protocol/SHARECODE.md) -> show_picture
+                from .share_cmd import http_share
+
+                return await http_share(b, data)
             if path == "/lumitron/orientation-preview":
                 show, ix, iy = data.get("show", True), data.get("invert_x"), data.get("invert_y")
                 if not isinstance(show, bool) or any(v is not None and not isinstance(v, bool) for v in (ix, iy)):

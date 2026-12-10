@@ -75,18 +75,24 @@ TCP 5008 -- config push and catalogue (the PC config JSON is the source of truth
       put_config, but in RAM only (never written, nothing reloaded); reply {"ok": true}
       or {"ok": false, "error": "..."}.
   {"cmd": "scenes"}\\n: reply {"ok": true, "scenes": [{"name", "title", "kind",
-      "max_brightness", "hdr", "needs_pc"}, ...]} (scenes.py; kind = ambient | clock | live).
+      "max_brightness", "hdr", "needs_pc"}, ...]} (scenes.py; kind = ambient | clock | live;
+      hidden "notify" scenes such as `picture` are left out).
+  {"cmd": "show_picture", "fmt": 1, "len": N}\\n + N bytes: a share-code picture already
+      decoded and fitted by the PC (lumitron_picture.py); plays N loops, then a badge until
+      UDP `picture` {"action": "dismiss"}. Reply {"ok": true, "play_s": <lease s>}.
   Anything else: {"ok": false, "error": "unknown cmd"}.
 
 Leases are tracked with monotonic ticks, so if the PC daemon dies every override
 simply expires and the panel goes back to its selection.
 """
 
+import gc
 import json
 import os
 import random
 import socket
 
+import lumitron_picture
 from lumitron_run import IS_MICROPYTHON, asyncio, frame_hash, sleep_ms, ticks_diff, ticks_ms
 
 PROTO = 1
@@ -268,6 +274,7 @@ class Control:
             "presence": self.presence,
             "led": c.led.name(),
             "manual_dim": _r3(c.manual_dim),
+            "picture": lumitron_picture.state(),
         }
         if IS_MICROPYTHON:
             import gc
@@ -284,6 +291,9 @@ class Control:
         params = req.get("params")
         if params is not None and not isinstance(params, dict):
             raise ValueError("params must be an object")
+        import scenes
+        if (scenes.SCENES.get(req.get("scene")) or {}).get("kind") == "notify":
+            raise ValueError("unknown scene")      # hidden scenes start only by their own command
         err = self.coord.request_scene(req.get("scene"), _lease(req), params)
         if err:
             raise ValueError(err)
@@ -348,6 +358,17 @@ class Control:
     def cmd_reload(self, req):
         self.coord.request_reload()
 
+    def cmd_picture(self, req):
+        """The last share-code picture: action "dismiss" (badge off, stop playing) or "replay"."""
+        action = req.get("action")
+        if action == "dismiss":
+            lumitron_picture.dismiss(self.coord)
+            return {"picture": lumitron_picture.state()}
+        if action == "replay":
+            play_s = lumitron_picture.replay(self.coord)
+            return {"picture": lumitron_picture.state(), "play_s": _r3(play_s)}
+        raise ValueError("action must be dismiss or replay")
+
     def cmd_led(self, req):
         """Status LED override: color [r,g,b] (null clears), pattern, period_ms, for_s."""
         import lumitron_led
@@ -396,6 +417,8 @@ class Control:
         out = []
         for name in scenes.SCENES:
             reg = scenes.SCENES[name]
+            if reg.get("kind") == "notify":
+                continue
             out.append({
                 "name": name,
                 "title": reg.get("title", name),
@@ -435,6 +458,23 @@ class Control:
         print("[control] new config received (%d bytes)" % n)
         return {"ok": True, "hash": self.coord.config_hash}
 
+    async def _show_picture(self, reader, extra, n):
+        gc.collect()                  # a replaced 16 KB picture may still be live
+        buf = bytearray(n)            # one allocation, filled in place
+        pos = [0]
+
+        def put(chunk):
+            k = len(chunk)
+            buf[pos[0]:pos[0] + k] = chunk
+            pos[0] += k
+
+        await self._read_body(reader, extra, n, put)
+        cfg = self.coord.cfg
+        pic = lumitron_picture.parse(buf, cfg["cols"], cfg["rows"])
+        play_s = lumitron_picture.show(self.coord, pic)
+        print("[control] picture %dx%d, %d frame(s), %d bytes" % (pic["w"], pic["h"], pic["frames"], n))
+        return {"ok": True, "play_s": _r3(play_s)}
+
     async def _check_config(self, reader, extra, n):
         parts = []
         await self._read_body(reader, extra, n, parts.append)
@@ -471,6 +511,15 @@ class Control:
                     reply = await self._put_config(reader, extra, n)
                 else:
                     reply = await self._check_config(reader, extra, n)
+            elif cmd == "show_picture":
+                fmt = hdr.get("fmt")
+                if not isinstance(fmt, int) or isinstance(fmt, bool) or fmt != lumitron_picture.FMT:
+                    raise ValueError("unknown fmt")
+                n = hdr.get("len")
+                if (not isinstance(n, int) or isinstance(n, bool) or n <= 0
+                        or n > lumitron_picture.MAX_BODY):
+                    raise ValueError("bad length")
+                reply = await self._show_picture(reader, extra, n)
             else:
                 reply = {"ok": False, "error": "unknown cmd"}
         except Exception as e:
