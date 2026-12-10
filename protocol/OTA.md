@@ -466,6 +466,12 @@ new layout has booted; until then a module dropped from a later release could st
 - Committed-slot crash loops re-enter probation (section 5.3), so a slot that breaks later (e.g. a corrupt `.mpy`)
   also rolls back. Not in the roadmap.
 - `bad_versions` is `slot.json` `bad`; manual install may retry a bad version.
+- MicroPython's `requests` follows 30x redirects, so "no redirects" (sections 4.1, 6.3) is not enforced on the panel;
+  acceptable because the Ed25519 manifest signature and per-file sha256 are checked regardless of where bytes come
+  from. Downloads also use blocking `requests.get()` per file (TLS handshake ~0.4-0.5 s, up to 15 s per stalled read,
+  120 s per-file deadline) during maintenance, so UDP replies can stall briefly.
+- The 1.5 s BOOT-button recovery window runs on every soft reset (including `mpremote`) by design:
+  `machine.reset_cause()` cannot tell raw-REPL soft reboots apart from ordinary soft resets.
 - Open: the 03:00-05:00 window combined with rail == main may rarely line up on panels whose PC sleeps at night.
   Options: also install when the PC reports `resume` (PC awake) and the panel has been idle, or widen the window.
 - Open: section 5 of the roadmap says "every 6 h"; this design checks once a day in the window (a check blanks the

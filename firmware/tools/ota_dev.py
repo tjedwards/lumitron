@@ -74,11 +74,19 @@ def key_json(seed):
 
 
 # --- build --------------------------------------------------------------------------------------
+def _tool(name, module, hint):
+    exe = shutil.which(name)
+    if exe:
+        return [exe]
+    try:
+        __import__(module)
+        return [sys.executable, "-m", module]
+    except ImportError:
+        sys.exit("%s not found (%s)" % (name, hint))
+
+
 def _mpy_cross():
-    exe = shutil.which("mpy-cross")
-    if not exe:
-        sys.exit("mpy-cross not found (pip install 'mpy-cross==1.29.*')")
-    return exe
+    return _tool("mpy-cross", "mpy_cross", "pip install 'mpy-cross==1.29.*'")
 
 
 def compile_bundle(crash=None):
@@ -97,7 +105,7 @@ def compile_bundle(crash=None):
                 with open(src, "w") as fh:
                     fh.write(body)
             dst = os.path.join(tmp, f[:-3] + ".mpy")
-            subprocess.run([cross, "-march=xtensawin", "-o", dst, src], check=True)
+            subprocess.run(cross + ["-march=xtensawin", "-o", dst, src], check=True)
             with open(dst, "rb") as fh:
                 out[f[:-3] + ".mpy"] = fh.read()
     return out
@@ -168,7 +176,8 @@ def cmd_serve(args):
 
 # --- board (mpremote) ---------------------------------------------------------------------------
 def mpremote(port, *cmd, check=True, capture=True):
-    r = subprocess.run(["mpremote", "connect", port] + list(cmd), capture_output=capture, text=True, timeout=600)
+    remote = _tool("mpremote", "mpremote", "pip install mpremote")
+    r = subprocess.run(remote + ["connect", port] + list(cmd), capture_output=capture, text=True, timeout=600)
     if check and r.returncode:
         sys.exit("mpremote %s failed:\n%s%s" % (" ".join(cmd[:3]), r.stdout, r.stderr))
     return r.stdout if capture else ""

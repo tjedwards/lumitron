@@ -162,7 +162,8 @@ def check_manifest(m):
     if not isinstance(entry, str) or not re.match(r"^[a-z0-9_]{1,40}$", entry):
         errs.append("entry")
     base = m.get("files_base")
-    if not isinstance(base, str) or not FILES_BASE_RE.match(base) or ".." in base.split("/"):
+    if (not isinstance(base, str) or len(base) > 80 or not FILES_BASE_RE.match(base)
+            or any(seg in (".", "..") for seg in base.split("/")[:-1])):
         errs.append("files_base")
     if not isinstance(m.get("notes", ""), str) or len(m.get("notes", "")) > MAX_NOTES:
         errs.append("notes")

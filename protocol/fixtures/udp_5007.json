@@ -389,6 +389,61 @@
       }
     },
     {
+      "name": "update_dismiss",
+      "request": {
+        "id": 23,
+        "cmd": "update",
+        "action": "dismiss"
+      },
+      "reply": {
+        "update": {
+          "state": "disabled",
+          "available": null,
+          "reason": "no slot",
+          "last_check": null,
+          "progress": null,
+          "auto": "auto",
+          "slot": null,
+          "trial": false,
+          "event": null,
+          "hold": false,
+          "key": null
+        },
+        "ok": true,
+        "id": 23,
+        "v": 1
+      }
+    },
+    {
+      "name": "update_check_disabled",
+      "request": {
+        "id": 24,
+        "cmd": "update",
+        "action": "check"
+      },
+      "reply": {
+        "ok": false,
+        "error": "updates disabled: no slot",
+        "id": 24,
+        "v": 1
+      }
+    },
+    {
+      "name": "update_settings_bad",
+      "request": {
+        "id": 25,
+        "cmd": "update",
+        "action": "settings",
+        "auto": "always"
+      },
+      "reply": {
+        "ok": false,
+        "error": "auto must be auto, notify or off",
+        "id": 25,
+        "v": 1
+      }
+    },
+    {
       "name": "bad_token",
       "request": {
         "id": 18,

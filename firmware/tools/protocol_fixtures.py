@@ -9,7 +9,7 @@ request and compares the replies with protocol/fixtures/*.json:
   python3 tools/protocol_fixtures.py --write   # regenerate the fixtures from the firmware
 
 The check compares the case list, every request/header/body exactly, and the key set and
-value types of every reply (recursively for "selection", "orientation" and scene catalogue
+value types of every reply (recursively for "selection", "orientation", "update" and scene catalogue
 entries) plus ok/error/v, not volatile values (boot_id, uptime, est_ma, heap ...). A firmware change that adds or removes a reply key fails here
 until the fixtures are regenerated, so both sides of the contract change in one commit.
 The host checks the same files in host/tests/test_protocol_fixtures.py.
@@ -36,7 +36,7 @@ import lumitron_picture  # noqa: E402
 ADDR = ("127.0.0.1", 9999)
 TOKEN = "fixture-token"
 VOLATILE = {"boot_id", "uptime_s", "heap", "est_ma", "budget_ma", "config_hash", "hash", "device_id"}
-NESTED = ("selection", "orientation")
+NESTED = ("selection", "orientation", "update")
 
 # (fixture file, case name, request); requests are sent exactly as written.
 UDP_CASES = [
@@ -60,6 +60,9 @@ UDP_CASES = [
     ("unknown_cmd", {"id": 17, "cmd": "next"}),
     ("picture_dismiss", {"id": 19, "cmd": "picture", "action": "dismiss"}),
     ("picture_replay_none", {"id": 20, "cmd": "picture", "action": "replay"}),
+    ("update_dismiss", {"id": 23, "cmd": "update", "action": "dismiss"}),
+    ("update_check_disabled", {"id": 24, "cmd": "update", "action": "check"}),
+    ("update_settings_bad", {"id": 25, "cmd": "update", "action": "settings", "auto": "always"}),
 ]
 
 

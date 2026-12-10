@@ -213,7 +213,7 @@ def _selectable(name):
     return reg is not None and reg.get("kind") != "notify"
 
 
-# --- Resume state in RTC memory (survives soft reset, no flash wear) ---------------
+# --- Resume state in RTC memory (survives reset, no flash wear; shares RTC JSON with slotboot) ---
 def load_resume():
     if not IS_MICROPYTHON:
         return {}
@@ -232,7 +232,9 @@ def save_resume(state):
     if not IS_MICROPYTHON:
         return
     try:
-        machine.RTC().memory(json.dumps(state).encode())
+        cur = load_resume()
+        cur.update(state)
+        machine.RTC().memory(json.dumps(cur).encode())
     except Exception as e:
         print("[coord] RTC memory write failed: %s" % e)
 
@@ -962,12 +964,14 @@ class Coordinator:
         low = self.low_heap and free < self.low_heap
         low_exec = ex is not None and ex < LOW_EXEC_KB * 1024
         if low or low_exec:
-            print("[coord] %s low: soft-resetting" % ("heap" if low else "exec heap"))
+            print("[coord] %s low: resetting" % ("heap" if low else "exec heap"))
             save_resume({"resets": self.resets + 1})
             self.out.blank()
             await sleep_ms(100)  # let the log reach USB before the reset
             self.led.off()       # after the await: the LED task cannot relight it now
-            machine.soft_reset()
+            # Hard reset rather than soft_reset: this is a full recovery restart, RTC memory survives it,
+            # and soft_reset resets slotboot._wdt to None while leaving the ESP32 hardware WDT running unfed.
+            machine.reset()
 
     # --- background: power rail, master dim, leases -----------------------------------
     def _set_dim_target(self, level, fade_ms):
@@ -1101,7 +1105,6 @@ class Coordinator:
         finally:
             self.maintenance = None
             gc.collect()
-        self.switch_to = "reload"
 
     def request_scene(self, name, for_s=None, params=None):
         """Play `name`. With `for_s`: a lease, after which the selection resumes
