@@ -8,9 +8,11 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import oslayer
+
 logger = logging.getLogger("lumitron_host.config")
 
-CONFIG_DIR = Path.home() / ".config" / "lumitron"
+CONFIG_DIR = oslayer.current().paths.config_dir  # Linux: ~/.config/lumitron (unchanged)
 DEFAULT_CONFIG_PATH = CONFIG_DIR / "config.toml"
 DEFAULT_CLIENT_KEY_PATH = CONFIG_DIR / "client_key.json"
 

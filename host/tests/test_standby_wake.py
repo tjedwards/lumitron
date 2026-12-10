@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import os
 import struct
+import sys
 import tempfile
 import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from lumitron_host import mouse, webos
+from lumitron_host import webos
+from lumitron_host.oslayer.linux import mouse  # stdlib-only at import; the evdev tests are Linux-only
 from lumitron_host.config import TVConfig
 from lumitron_host.daemon import LGC6Daemon
 from lumitron_host.webos import tv_power_going_down, wake_and_wait
@@ -69,6 +71,7 @@ class WakeWaitsOutShutdown(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(wol.call_count, 2)  # WoL kept going meanwhile
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "evdev over a FIFO (Linux adapter)")
 class PointerActivity(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.dir = tempfile.TemporaryDirectory()

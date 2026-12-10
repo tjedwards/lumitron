@@ -12,9 +12,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import MouseConfig
-from .discovery import is_broadcast_or_auto as _is_broadcast_or_auto
-from .discovery import paced_sweep
+from ...config import MouseConfig
+from ...discovery import is_broadcast_or_auto as _is_broadcast_or_auto
+from ...discovery import paced_sweep
 from .discovery import read_arp_peers as _read_arp_peers
 
 logger = logging.getLogger("lumitron_host.mouse")

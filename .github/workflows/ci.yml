@@ -20,8 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-    # Windows is informational until the Windows port (docs/roadmap.md): Linux-only imports
-    # (D-Bus, /proc, GStreamer, add_signal_handler) are known failures there. Don't fix them here.
+    # Windows stays informational until the Windows port (docs/roadmap.md, wave D). Linux-only code is
+    # in lumitron_host.oslayer.linux and screen_worker (reported as "expected" by import_report.py);
+    # Linux-adapter tests skip there. Anything else failing on Windows is a regression to fix.
     continue-on-error: ${{ matrix.os == 'windows-latest' }}
     defaults:
       run:

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import lumitron_switch as sw
-from .discovery import paced_sweep, read_arp_peers
+from .discovery import neighbour_ips, paced_sweep
 from .lumitron_client import (
     SUPPORTED_PROTOS, TCP_PORT, UDP_PORT, LumitronClient, LumitronError, LumitronSuspended, Pong, parse_pong,
 )
@@ -218,7 +218,7 @@ class LumitronController(LumitronApiMixin):
             return [self.pc.fixed_host]
         last = self.cache.get("last_host")
         cands = [last] if isinstance(last, str) else []
-        return cands + [ip for ip in read_arp_peers() if ip not in cands]
+        return cands + [ip for ip in neighbour_ips() if ip not in cands]
 
     def _search(self, now: float) -> None:
         cands: list[str] | None = None

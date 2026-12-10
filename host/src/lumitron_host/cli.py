@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .config import DEFAULT_CONFIG_PATH, AppConfig
 from .daemon import LGC6Daemon
-from .kde import DisplayManager, PowerInhibitor
+from . import oslayer
 from .migrate import config_stranded, migrate_install, migrate_user_dirs, stop_old_service
 from .webos import (
     WebOSClient,
@@ -27,7 +27,6 @@ from .webos import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 VENV_BIN = PROJECT_ROOT / ".venv" / "bin" / "lumitron"
 LOCAL_BIN = Path.home() / ".local" / "bin" / "lumitron"
-SYSTEMD_USER_DIR = Path.home() / ".config" / "systemd" / "user"
 SERVICE_NAME = "lumitron.service"
 LEGACY_SERVICE = "plasma-corner-dim-inhibit.service"
 APPLICATIONS_DIR = Path.home() / ".local" / "share" / "applications"
@@ -281,7 +280,7 @@ def _run_lumitron_via_daemon(cfg: AppConfig, args: argparse.Namespace, cmd: str)
 
 async def _lumitron_host(cfg: AppConfig, client, pc, daemon_view: dict | None) -> str | None:
     from .lumitron import load_state_cache
-    from .discovery import is_broadcast_or_auto, read_arp_peers
+    from .discovery import is_broadcast_or_auto, neighbour_ips
 
     if pc.host and not is_broadcast_or_auto(pc.host):
         return pc.host
@@ -304,7 +303,7 @@ async def _lumitron_host(cfg: AppConfig, client, pc, daemon_view: dict | None) -
         return None
 
     last = load_state_cache().get("last_host")
-    cands = ([last] if isinstance(last, str) else []) + read_arp_peers()
+    cands = ([last] if isinstance(last, str) else []) + neighbour_ips()
     host = pick(await client.discover(cands, sweep=False, wait_s=0.6))
     if host is None:
         print("Searching the local /24 for a Lumitron coordinator...", file=sys.stderr)
@@ -340,10 +339,10 @@ async def _run_lumitron(cfg: AppConfig, args: argparse.Namespace) -> int:
             return 0
     async with LumitronClient(pc.token) as client:
         if cmd == "discover":
-            from .discovery import read_arp_peers
+            from .discovery import neighbour_ips
 
             last = load_state_cache().get("last_host")
-            cands = ([last] if isinstance(last, str) else []) + read_arp_peers()
+            cands = ([last] if isinstance(last, str) else []) + neighbour_ips()
             found = await client.discover(cands, sweep=True)
             for ip, p in sorted(found.items()):
                 print(f"{ip}  {p.device_id}  {p.cols}x{p.rows}  boot={p.boot_id}  proto={p.proto}")
@@ -560,8 +559,9 @@ async def _run_tv_action(cfg: AppConfig, args: argparse.Namespace) -> int:
 
 async def _run_test_corner(cfg: AppConfig) -> int:
     print("=== Running 3-second corner dim & inhibit self-test ===")
-    dm = DisplayManager(cfg.corner.dim_percent)
-    inh = PowerInhibitor(cfg.corner)
+    layer = oslayer.current()
+    dm = layer.display_dimmer(cfg.corner.dim_percent)
+    inh = layer.keep_awake(cfg.corner)  # not started: it connects (and closes) its own buses
     try:
         print("1. Activating sleep/screensaver/logind inhibition...")
         await inh.inhibit()
@@ -579,6 +579,13 @@ async def _run_test_corner(cfg: AppConfig) -> int:
 
 
 def _run_install(cfg: AppConfig, start_now: bool = True) -> int:
+    layer = oslayer.current()
+    if layer.name != "linux":
+        print(f"`lumitron install` is not supported on {layer.name} yet (the Windows installer is planned).",
+              file=sys.stderr)
+        return 1
+    autostart = layer.autostart(PROJECT_ROOT / SERVICE_NAME)
+
     # 0. Remove what the pre-rename `lg-c6 install` set up (unit, link, launcher, KWin script)
     for line in migrate_install():
         print(f"Migrated from lg-c6: {line}")
@@ -598,11 +605,7 @@ def _run_install(cfg: AppConfig, start_now: bool = True) -> int:
     print(f"Linked {LOCAL_BIN} -> {VENV_BIN}")
 
     # 3. Install systemd user service
-    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-    unit_src = PROJECT_ROOT / SERVICE_NAME
-    unit_dst = SYSTEMD_USER_DIR / SERVICE_NAME
-    unit_content = unit_src.read_text(encoding="utf-8")
-    unit_dst.write_text(unit_content, encoding="utf-8")
+    unit_dst = autostart.install_unit()  # type: ignore[attr-defined]  # Linux: SystemdUserAutostart
     print(f"Installed systemd unit: {unit_dst}")
 
     # 3b. Lumitron Manager launcher (app menu entry; bind a KDE global shortcut to it)
@@ -633,13 +636,7 @@ def _run_install(cfg: AppConfig, start_now: bool = True) -> int:
         print(f"Stopping & disabling legacy {LEGACY_SERVICE} (now integrated into {SERVICE_NAME})...")
         subprocess.run(["systemctl", "--user", "disable", "--now", LEGACY_SERVICE], check=False)
 
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-    if start_now:
-        subprocess.run(["systemctl", "--user", "enable", "--now", SERVICE_NAME], check=True)
-        print(f"Enabled and started {SERVICE_NAME}.")
-    else:
-        subprocess.run(["systemctl", "--user", "enable", SERVICE_NAME], check=True)
-        print(f"Enabled {SERVICE_NAME} (not started yet).")
+    print(autostart.enable(start_now))
     return 0
 
 
@@ -743,13 +740,15 @@ def main(argv: list[str] | None = None) -> int:
     if not args.debug:
         logging.getLogger("websockets").setLevel(logging.WARNING)
 
-    if args.command == "install":  # the old daemon must not write to ~/.config/lg-c6 mid-move
+    on_linux = oslayer.current().name == "linux"  # the lg-c6 names only ever existed on Linux
+    if on_linux and args.command == "install":  # the old daemon must not write to ~/.config/lg-c6 mid-move
         stop_old_service()
-    try:  # one-time move of ~/.config/lg-c6 and ~/.cache/lg-c6 (pre-rename names)
-        migrate_user_dirs()
-    except OSError as e:
-        logging.getLogger("lumitron_host.migrate").warning("Config/cache migration failed: %s", e)
-    stranded = config_stranded()
+    if on_linux:
+        try:  # one-time move of ~/.config/lg-c6 and ~/.cache/lg-c6 (pre-rename names)
+            migrate_user_dirs()
+        except OSError as e:
+            logging.getLogger("lumitron_host.migrate").warning("Config/cache migration failed: %s", e)
+    stranded = config_stranded() if on_linux else None
     if stranded is not None:
         # Loading the config now would create an empty ~/.config/lumitron and hide the old
         # settings (TV pairing key included) from every later migration attempt.

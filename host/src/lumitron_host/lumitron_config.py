@@ -589,7 +589,8 @@ class ConfigStore:
         tmp = self.path.with_name(f".{self.path.name}.tmp-{os.getpid()}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
         try:
-            os.fchmod(fd, mode)  # a leftover tmp file keeps its old mode otherwise
+            if hasattr(os, "fchmod"):  # POSIX only; Windows has no file modes to keep
+                os.fchmod(fd, mode)  # a leftover tmp file keeps its old mode otherwise
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()

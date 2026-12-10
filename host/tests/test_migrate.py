@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +54,7 @@ class MigrateDirsTests(unittest.TestCase):
         self.assertFalse((self.home / ".config" / "lumitron").exists())
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "the lg-c6 names only existed on Linux; the CLI skips them elsewhere")
 class ConfigStrandedTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

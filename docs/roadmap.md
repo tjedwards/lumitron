@@ -12,7 +12,7 @@ sections below where they conflict.
 | A | CI (ubuntu; windows informational), firmware bundle allowlist (`firmware/tools/bundle.py`), legacy demos in `firmware/archive/`, hardware scripts in `firmware/tests/` | done |
 | A | Per-board data in the board's own `device.json` (first piece of provisioning) | done |
 | B | `displays/` split | planned |
-| B | `platform/` split, incl. the full Windows mapping below | planned |
+| B | `oslayer/` split (Linux adapters + Windows stubs naming the Win32 APIs), incl. the full Windows mapping below | done |
 | B | UI host: isolate `org.kde.layershell` into Linux-only QML wrappers; a PySide6 `QQmlApplicationEngine` host so the same QML runs on Windows | planned |
 | B | Share codes (format below) | planned |
 | C | OTA design + manifest schema, release pipeline + Pages feed + Windows installer, updater code | planned |
@@ -115,10 +115,14 @@ lumitron/
         ddcci.py            generic DDC/CI (monitorcontrol: Linux i2c-dev + Windows Dxva2)
         profiles/*.toml     per-model quirks keyed by EDID (hp_omen_oled_27q.toml, ...)
         none.py             panel-only installs
-      platform/
-        base.py             interfaces: sleep/resume events, idle, mouse, autostart, brightness UI hook
-        linux/              logind, wayland_idle, evdev mouse, kde, bluetooth, systemd unit
-        windows/            WM_POWERBROADCAST, GetLastInputInfo, raw-input mouse, Task Scheduler autostart
+      oslayer/              (not `platform/`: that would shadow the stdlib module)
+        base.py             interfaces: sleep/shutdown + delay locks, lock, idle, display state, keep-awake,
+                            mouse, autostart, paths, stop signals, LAN hints, audio/BT, dimming, capture
+        null.py             "unsupported" implementations (unknown OS; base of the Windows stubs)
+        linux/              logind, ScreenSaver lock, wayland_idle, evdev mouse, kde, bluetooth, audio,
+                            /proc/net/arp, systemd unit
+        windows/            stubs until wave D: WM_POWERBROADCAST, WTS session, GUID_CONSOLE_DISPLAY_STATE,
+                            SetThreadExecutionState, GetLastInputInfo, Raw Input, HKCU Run, platformdirs
       ui/                   QML manager, HUD, popups (PySide6 runs on both OSes)
       update.py             host self-update check
     tests/
@@ -222,7 +226,11 @@ monitors often limit DDC power control. Software dimming (overlay) stays as fall
 | bluetooth.py | WinRT Bluetooth APIs or drop if Linux-only feature |
 | lumitron.service (systemd) | Task Scheduler at logon (installer sets it up) |
 
-Do the `platform/` split on Linux first with no behaviour change, keep tests green, then add `windows/`.
+Do the `oslayer/` split on Linux first with no behaviour change, keep tests green, then add `windows/`.
+Done in wave B (`host/src/lumitron_host/oslayer/`): the Linux modules moved behind the interfaces and
+`windows/` holds stubs whose docstrings name the Win32 API each will use. Section 0 wins over this table:
+autostart is `HKCU\...\Run`, not Task Scheduler. Still to do in wave D: the hidden-window thread, every
+stub, Modern Standby wiring in the daemon, the tray, and capture (`ScreenCapture` is defined, not used).
 
 ## 9. Provisioning a gifted panel
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from dbus_fast import BusType, Message, MessageType
 from dbus_fast.aio import MessageBus
 
-from .config import CornerConfig
+from ...config import CornerConfig
 
 logger = logging.getLogger("lumitron_host.kde")
 
@@ -43,7 +43,7 @@ async def activate_window_by_caption(caption: str) -> bool:
 
     A normal Wayland client cannot raise itself; KWin can. Returns False if KWin is not reachable.
     """
-    from .config import CONFIG_DIR
+    from ...config import CONFIG_DIR
 
     js = (
         "(function () {\n"

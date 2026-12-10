@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import oslayer
 from .lumitron_config import (
     LUMITRON_CONFIG_PATH,
     ConfigUnreadable,
@@ -24,7 +25,7 @@ from .lumitron_rules import Inputs
 
 logger = logging.getLogger("lumitron_host.lumitron")
 
-STATE_PATH = Path.home() / ".cache" / "lumitron" / "lumitron_state.json"
+STATE_PATH = oslayer.current().paths.state_dir / "lumitron_state.json"  # Linux: ~/.cache/lumitron
 ASSETS_DIR = Path(__file__).resolve().parent / "lumitron_assets"
 TOKEN_MASK = "********"
 PUSH_DEBOUNCE_S = 1.0
