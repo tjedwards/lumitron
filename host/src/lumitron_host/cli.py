@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .config import DEFAULT_CONFIG_PATH, AppConfig
 from .daemon import LGC6Daemon
+from .displays import available_backends, resolve_backend_name
 from .kde import DisplayManager, PowerInhibitor
 from .migrate import config_stranded, migrate_install, migrate_user_dirs, stop_old_service
 from .webos import (
@@ -48,7 +49,20 @@ def _install_desktop_entry(src: Path, dst_dir: Path, exe: Path) -> Path:
     return dst
 
 
+def _tv_disabled_by_backend(cfg: AppConfig) -> bool:
+    """[display] backend selects something other than the TV: say so (auto + empty ip keeps the old path)."""
+    if resolve_backend_name(cfg) == "lg_webos":
+        return False
+    requested = (cfg.display.backend or "").strip().lower()
+    if not cfg.tv.configured and requested not in available_backends():  # auto (or unknown -> auto)
+        return False
+    print(f"TV control is off: [display] backend = {cfg.display.backend!r} in {cfg.config_path}.")
+    return True
+
+
 async def _run_pair(cfg: AppConfig) -> int:
+    if _tv_disabled_by_backend(cfg):
+        return 2
     if not cfg.tv.configured:
         print(f"No TV configured: set [tv] ip and mac in {cfg.config_path}, then run `lumitron pair` again.")
         return 2
@@ -469,6 +483,8 @@ async def _run_status(cfg: AppConfig) -> int:
     except Exception:
         print("Daemon:   not reachable on local status port")
 
+    if _tv_disabled_by_backend(cfg):
+        return 0
     try:
         async with WebOSClient(cfg.tv, cfg.client_key_path) as tv:
             power = await tv.get_power_state()
@@ -486,6 +502,8 @@ async def _run_status(cfg: AppConfig) -> int:
 
 async def _run_tv_action(cfg: AppConfig, args: argparse.Namespace) -> int:
     cmd = args.command
+    if _tv_disabled_by_backend(cfg):
+        return 2
 
     if cmd == "wake":
         ok = await wake_and_wait(

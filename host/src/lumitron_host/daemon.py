@@ -25,7 +25,8 @@ from .kde import DisplayManager, PowerInhibitor, activate_window_by_caption, ins
 from .mouse import MouseTracker, wait_for_pointer_activity
 from .screen import ScreenMirror
 from .wayland_idle import WaylandIdleMonitor
-from .webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down, wake_and_wait
+from .displays import Capability, create_display
+from .displays.lg_webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down
 
 logger = logging.getLogger("lumitron_host.daemon")
 
@@ -152,6 +153,8 @@ class LGC6Daemon:
         self._popup_stderr_task: asyncio.Task[None] | None = None
         self._popup_hide_task: asyncio.Task[None] | None = None
         self._tv_lock = asyncio.Lock()
+        # Display backend ([display] backend); lg_webos sends over the persistent socket below.
+        self.display = create_display(cfg, transport=self._send_tv_request)
 
         # Persistent WebOS connection & cached state (enables <1ms power_off before Wi-Fi drops on suspend)
         self._tv: WebOSClient | None = None
@@ -184,6 +187,9 @@ class LGC6Daemon:
 
     async def _tv_connection_loop(self) -> None:
         """Maintain an open, pre-authenticated WebSocket to the LG C6 and track active input."""
+        if self.display.name != "lg_webos":
+            logger.info("Display backend %r: no webOS connection", self.display.name)
+            return
         if not self.cfg.tv.configured:
             logger.warning("No TV configured ([tv] ip in config.toml); TV control disabled")
             return
@@ -318,12 +324,11 @@ class LGC6Daemon:
                 )
             return cached
 
-        if fast:
+        if fast or not self.display.has(Capability.INPUT_READ):
             return True
 
         try:
-            fg = await self._send_tv_request("ssap://com.webos.applicationManager/getForegroundAppInfo", timeout_s=2.0)
-            current = str(fg.get("appId", ""))
+            current = await self.display.get_input(timeout_s=2.0)
             if current:
                 self.current_app_id = current
             target = normalize_input_to_app_id(self.cfg.tv.pc_input)
@@ -335,7 +340,7 @@ class LGC6Daemon:
             return True
 
     async def _turn_panel_off(self, reason: str) -> None:
-        if not self.cfg.tv.configured:
+        if not self.display.has(Capability.PANEL_BLANK):
             return  # no TV: never fall back to blacking out the desktop
         async with self._tv_lock:
             if self.panel_off_by_daemon or self.suspending:
@@ -344,10 +349,7 @@ class LGC6Daemon:
                 try:
                     if not await self._should_affect_tv():
                         return
-                    await self._send_tv_request(
-                        "ssap://com.webos.service.tvpower/power/turnOffScreen",
-                        {"standbyMode": "active"},
-                    )
+                    await self.display.panel_off()
                     self.panel_off_by_daemon = True
                     self.panel_off_reason = reason
                     self._oled_black_active = False
@@ -370,7 +372,7 @@ class LGC6Daemon:
             logger.info("OLED panel blanked to 0%% true black (reason=%s)", reason)
 
     async def _turn_panel_on(self, reason: str) -> None:
-        if not self.cfg.tv.configured:
+        if not self.display.has(Capability.PANEL_BLANK):
             return
         async with self._tv_lock:
             if not self.panel_off_by_daemon:
@@ -381,10 +383,7 @@ class LGC6Daemon:
                     self._oled_black_active = False
                     logger.info("OLED panel restored from 0%% true black (reason=%s)", reason)
                 else:
-                    await self._send_tv_request(
-                        "ssap://com.webos.service.tvpower/power/turnOnScreen",
-                        {"standbyMode": "active"},
-                    )
+                    await self.display.panel_on()
                     logger.info("LG C6 panel turned on via webOS (reason=%s)", reason)
             except Exception as e:
                 logger.warning("Failed to turn LG C6 panel on (%s): %s", reason, e)
@@ -393,7 +392,7 @@ class LGC6Daemon:
                 self.panel_off_reason = None
 
     async def _power_off_tv(self, reason: str) -> None:
-        if not self.cfg.tv.configured:
+        if not self.display.has(Capability.STANDBY):
             return
         async with self._tv_lock:
             try:
@@ -401,7 +400,7 @@ class LGC6Daemon:
                     return
                 # Send over persistent socket immediately (<1ms) to beat NetworkManager Wi-Fi teardown
                 try:
-                    await self._send_tv_request("ssap://system/turnOff", timeout_s=1.5)
+                    await self.display.standby(timeout_s=1.5)
                 except (TimeoutError, ConnectionError):
                     # TV often powers off immediately without sending an ack frame
                     pass
@@ -412,13 +411,11 @@ class LGC6Daemon:
                 logger.warning("Failed to power off LG C6 (%s): %r", reason, e)
 
     async def _wake_tv(self, reason: str, max_wait_s: float = 20.0) -> bool:
-        if not self.cfg.tv.configured:
+        if not self.display.has(Capability.WAKE_WOL):
             return False
         async with self._tv_lock:
             logger.info("Waking LG C6 (reason=%s)", reason)
-            ok = await wake_and_wait(
-                self.cfg.tv,
-                self.cfg.client_key_path,
+            ok = await self.display.wake(
                 switch_input=self.cfg.power.switch_input_on_wake,
                 max_wait_s=max_wait_s,
             )
@@ -626,11 +623,12 @@ class LGC6Daemon:
         if not pinfo["present"]:
             if wake and self.panel_off_by_daemon:
                 await self._turn_panel_on("alert")
-            try:
-                await self._send_tv_request("ssap://system.notifications/createToast", {"message": message})
-                channels.append("tv_toast")
-            except Exception as e:
-                logger.warning("Alert TV toast failed: %s", e)
+            if self.display.has(Capability.NOTIFY):
+                try:
+                    await self.display.notify(message)
+                    channels.append("tv_toast")
+                except Exception as e:
+                    logger.warning("Alert TV toast failed: %s", e)
         return {"ok": True, "presence": pinfo["presence"], "channels": channels}
 
     # --- KDE ScreenSaver Lock & Wayland Idle Blanking ---
@@ -864,7 +862,7 @@ class LGC6Daemon:
         await self.display_mgr.dim()
 
     async def _on_corner_standby(self) -> None:
-        if not self.corner_parked:
+        if not self.corner_parked or not self.display.has(Capability.STANDBY):
             return
         self.standby_by_corner = True
         self._standby_at = time.monotonic()
@@ -1128,10 +1126,16 @@ class LGC6Daemon:
                     asyncio.create_task(self.display_mgr.restore())
                 body = b"OK\n"
                 ctype = "text/plain"
+            elif (path in ("/tv/volume", "/tv/mute") and not self.display.has(Capability.VOLUME)) or (
+                path == "/tv/standby" and not self.display.has(Capability.STANDBY)
+            ):
+                status = "409 Conflict"
+                body = (json.dumps({"error": "unsupported", "backend": self.display.name}) + "\n").encode("utf-8")
+                ctype = "application/json"
             elif path == "/tv/volume":
                 try:
                     lvl = max(0, min(100, int(query.get("level", ["0"])[0])))
-                    await self._send_tv_request("ssap://audio/setVolume", {"volume": lvl}, timeout_s=2.0)
+                    await self.display.set_volume(lvl, timeout_s=2.0)
                     self.tv_volume = lvl
                     body = (json.dumps({"volume": lvl}) + "\n").encode("utf-8")
                 except Exception as e:
@@ -1141,7 +1145,7 @@ class LGC6Daemon:
             elif path == "/tv/mute":
                 try:
                     muted = query.get("muted", ["1"])[0] in ("1", "true", "yes")
-                    await self._send_tv_request("ssap://audio/setMute", {"mute": muted}, timeout_s=2.0)
+                    await self.display.set_mute(muted, timeout_s=2.0)
                     self.tv_muted = muted
                     body = (json.dumps({"muted": muted}) + "\n").encode("utf-8")
                 except Exception as e:
@@ -1337,6 +1341,8 @@ class LGC6Daemon:
                     "current_app_id": self.current_app_id,
                     "tv_ip": self.cfg.tv.ip,
                     "pc_input": self.cfg.tv.pc_input,
+                    "display_backend": self.display.name,
+                    "display_caps": sorted(self.display.capabilities),
                     "display": disp,
                     "audio": audio_state,
                     "bluetooth": bt_state,
@@ -1654,6 +1660,10 @@ class LGC6Daemon:
             self._tv_conn_task.cancel()
         if self._tv:
             await self._tv.close()
+        try:
+            await self.display.close()
+        except Exception as e:
+            logger.warning("Display backend close failed: %s", e)
 
         self._release_sleep_delay_lock()
         self._release_shutdown_delay_lock()

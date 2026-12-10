@@ -66,6 +66,11 @@ lumitron status
 
 Active config lives at `~/.config/lumitron/config.toml` (client key at `~/.config/lumitron/client_key.json`).
 
+`[display] backend` picks what the companion controls: `"auto"` (default: the LG webOS TV when `[tv] ip` is set,
+otherwise nothing), `"lg_webos"`, or `"none"` for panel-only installs. Backends live in `lumitron_host/displays/`.
+The daemon only uses what the backend declares (`/status` reports `display_backend` and `display_caps`; `/tv/*`
+answers 409 for anything unsupported); without a connected TV the HUD's volume and standby controls stay disabled.
+
 ```bash
 systemctl --user restart lumitron.service
 journalctl --user -u lumitron.service -f

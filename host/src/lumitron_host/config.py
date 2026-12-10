@@ -31,6 +31,15 @@ class TVConfig:
 
 
 @dataclass
+class DisplayConfig:
+    # "auto" = "lg_webos" when [tv] ip is set, else "none" (panel-only). Explicit: "lg_webos" | "none".
+    backend: str = "auto"
+    # Reserved for the DDC/CI backend (wave D): profile name/path override, and which monitor to drive.
+    profile: str = ""
+    monitor: str = ""
+
+
+@dataclass
 class PowerConfig:
     wake_on_boot: bool = True
     switch_input_on_wake: bool = True
@@ -111,6 +120,7 @@ class ScreenConfig:
 @dataclass
 class AppConfig:
     tv: TVConfig = field(default_factory=TVConfig)
+    display: DisplayConfig = field(default_factory=DisplayConfig)
     power: PowerConfig = field(default_factory=PowerConfig)
     corner: CornerConfig = field(default_factory=CornerConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
@@ -142,6 +152,14 @@ class AppConfig:
                 use_ssl=bool(t.get("use_ssl", cfg.tv.use_ssl)),
                 connect_timeout_s=float(t.get("connect_timeout_s", cfg.tv.connect_timeout_s)),
                 wol_broadcast=str(t.get("wol_broadcast", cfg.tv.wol_broadcast)),
+            )
+
+        if isinstance(raw.get("display"), dict):
+            dsp = raw["display"]
+            cfg.display = DisplayConfig(
+                backend=str(dsp.get("backend", cfg.display.backend)).strip().lower() or "auto",
+                profile=str(dsp.get("profile", cfg.display.profile)).strip(),
+                monitor=str(dsp.get("monitor", cfg.display.monitor)).strip(),
             )
 
         if isinstance(raw.get("power"), dict):
@@ -257,6 +275,13 @@ pc_input = "{self.tv.pc_input}"
 use_ssl = {b(self.tv.use_ssl)}
 connect_timeout_s = {self.tv.connect_timeout_s}
 wol_broadcast = "{self.tv.wol_broadcast}"
+
+[display]
+# "auto" (LG webOS when [tv] ip is set, otherwise none), "lg_webos", or "none" (panel only, no TV/monitor control)
+backend = {json.dumps(self.display.backend)}
+# Reserved for DDC/CI monitors (not used yet): profile override and which monitor to drive
+profile = {json.dumps(self.display.profile)}
+monitor = {json.dumps(self.display.monitor)}
 
 [power]
 # Wake TV via Wake-on-LAN on login / resume from suspend
