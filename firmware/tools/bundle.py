@@ -48,6 +48,8 @@ RUNTIME_MODULES = [
     "lumitron_coord.py",
     "lumitron_mouse.py",
     "lumitron_parallax.py",
+    "updater.py",           # OTA updater (protocol/OTA.md section 6): inside the slot, rolls back with the app
+    "ota_ed25519.py",       # its signature check
 ]
 
 # Modules of the scenes registered in scenes.SCENES (compiled to .mpy).
@@ -65,17 +67,41 @@ SCENE_MODULES = [
 BUNDLE_MODULES = RUNTIME_MODULES + SCENE_MODULES
 BUNDLE_FILES = BUNDLE_MODULES + [MAIN[0]]
 
+# OTA bundle = one app slot (protocol/OTA.md): the compiled modules only. The slot needs no main.py: the
+# frozen layer's main.py runs OTA_ENTRY.main(). coord_main.py stays the entry of pre-OTA (root) installs.
+OTA_MODULES = list(BUNDLE_MODULES)
+OTA_ENTRY = "lumitron_coord"
+
+# Frozen OTA boot layer: (repo file, board path). Installed at the root over USB, NEVER in a bundle or an update.
+FROZEN_FILES = [("slotboot.py", "slotboot.py"), ("boot.py", "boot.py"), ("slot_main.py", "main.py")]
+
+# The pinned MicroPython build every bundle is compiled for (manifest `mpy` + `micropython`, protocol/OTA.md 4.3).
+# sha256 = the pinned ESP32_GENERIC_S3 .bin; filled in by the release pipeline (wave C2) when it pins the image.
+MICROPYTHON = {"version": "1.29.0", "build": "ESP32_GENERIC_S3", "mpy": 11014, "sha256": "unpinned"}
+
+
+def _proto(root=ROOT):
+    """lumitron_control.PROTO, read without importing the module."""
+    with open(os.path.join(root, "lumitron_control.py"), encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "PROTO":
+            return node.value.value
+    raise RuntimeError("PROTO not found in lumitron_control.py")
+
+
+PROTO = _proto()
+
 # Imported only when not on MicroPython (desktop simulator).
 DESKTOP_ONLY = ["lumitron_mock.py"]
 
 # Per-device files written on the board itself, never part of a bundle or an update.
 PER_DEVICE = ["device.json", "local_secrets.py", "lumitron.json"]
 
-# ESP32_GENERIC_S3 with 4 MiB flash (Waveshare ESP32-S3-Zero). The vfs partition size depends on
-# the MicroPython build's partition table (0x1F0000-0x200000 on stock 4 MiB tables, less on builds
-# with a bigger app partition), so budget against a conservative 1.5 MiB until it is measured.
-# Measure on the board with tests/test_platform.py (prints os.statvfs("/")).
-LITTLEFS_BYTES = 0x180000
+# ESP32_GENERIC_S3 v1.29.0 with 4 MiB flash (Waveshare ESP32-S3-Zero): the `vfs` partition is 0x200000
+# (measured 2026-12-10: esp32.Partition + os.statvfs("/") = 512 x 4096 B, protocol/OTA.md section 9).
+# OTA keeps two slots, so one bundle must stay well under half of it.
+LITTLEFS_BYTES = 0x200000
 LITTLEFS_BLOCK = 4096
 MAX_FRACTION = 0.30
 
@@ -95,7 +121,7 @@ def _local_imports(path, local):
 def check_allowlist(root=ROOT):
     """Return a list of problems with BUNDLE_FILES (empty = ok)."""
     errs = []
-    for f in BUNDLE_FILES + DESKTOP_ONLY:
+    for f in BUNDLE_FILES + DESKTOP_ONLY + [src for src, _ in FROZEN_FILES]:
         if not os.path.exists(os.path.join(root, f)):
             errs.append("missing file: %s" % f)
     if errs:
@@ -112,13 +138,19 @@ def check_allowlist(root=ROOT):
         errs.append("SCENE_MODULES entry is not a registered scene: %s" % f)
     local = {f[:-3] for f in os.listdir(root) if f.endswith(".py")}
     # local_secrets.py is imported (guarded) by the runtime but is per-device, never bundled.
-    allowed = set(BUNDLE_FILES) | set(DESKTOP_ONLY) | set(PER_DEVICE)
+    # slotboot.py is the frozen OTA layer at the board's root: always present on a slot-layout board.
+    allowed = set(BUNDLE_FILES) | set(DESKTOP_ONLY) | set(PER_DEVICE) | {"slotboot.py"}
     for f in BUNDLE_FILES:
         for dep in sorted(_local_imports(os.path.join(root, f), local) - allowed):
             errs.append("%s imports %s, which is not bundled" % (f, dep))
     for f in PER_DEVICE:
         if f in BUNDLE_FILES:
             errs.append("per-device file in the bundle: %s" % f)
+    for src, dst in FROZEN_FILES:
+        if src in OTA_MODULES or dst in OTA_MODULES or src[:-3] + ".mpy" in [m[:-3] + ".mpy" for m in OTA_MODULES]:
+            errs.append("frozen boot-layer file in the OTA bundle: %s" % src)
+    if OTA_ENTRY + ".py" not in OTA_MODULES:
+        errs.append("OTA entry module not bundled: %s" % OTA_ENTRY)
     return errs
 
 

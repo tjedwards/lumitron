@@ -16,6 +16,8 @@ package mpy-cross==1.29.*), and `mpremote` for --upload. Either on PATH or as
 Python modules (python3 -m mpy_cross / python3 -m mpremote).
 
 Notes:
+  - Pre-OTA (root) boards only. A board on the OTA slot layout (protocol/OTA.md) is refused:
+    use tools/ota_dev.py usb-install there.
   - main.py / boot.py must stay .py, and a script started with `mpremote run x.py`
     is compiled on the board anyway; .mpy matters for everything it imports.
   - --upload also installs coord_main.py as :main.py (importing lumitron_coord) and
@@ -94,6 +96,12 @@ def main():
     if not remote:
         sys.exit("mpremote not found: pip install mpremote")
     base = remote + (["connect", args.port] if args.port else [])
+    # A board on the OTA slot layout (protocol/OTA.md) runs from /slot_a or /slot_b: writing the root
+    # (and coord_main.py over the frozen main.py) would break it. Use tools/ota_dev.py usb-install there.
+    r = subprocess.run(base + ["exec", "import os\nprint('SLOTS' if 'slot.json' in os.listdir('/') else 'ROOT')"],
+                       capture_output=True, text=True)
+    if "SLOTS" in r.stdout:
+        sys.exit("this board uses the OTA slot layout: use `python3 tools/ota_dev.py usb-install` instead")
     for dst in built:
         name = os.path.basename(dst)
         if args.replace_py:

@@ -6,12 +6,15 @@ Two-layer model:
        error   red     scene crash / import error / nothing playable
        ok_pc   aqua    healthy and PC daemon contacted within ~20 s
        ok      green   healthy, standalone (no recent PC contact)
+     (updating blue, solid, above all of them: OTA check/install running, protocol/OTA.md section 8)
   2. Intermittent pulses (drawn over the base as `pulse xN` = N short flashes then a pause,
      repeating every PULSE_PERIOD_MS, cycling one active state per period in priority order):
        wifi    orange x2   no WiFi connection
        time    yellow x1   no valid time yet (NTP)
        usb     amber  x3   USB power rail budget
        boot    white  x1   coordinator starting
+       rolled_back magenta x2  an OTA update failed its trial and was rolled back (until dismissed)
+       abi     violet x3   an OTA update needs a different MicroPython (USB reflash)
   3. On top:
        - One-shot single white flash on command received (`cmd`) or config reload (`config`).
        - PC debug override (`led` command, with a lease).
@@ -43,8 +46,8 @@ PULSE_ON_MS = 120              # duration of each short flash in a pulse xN burs
 PULSE_GAP_MS = 140             # dark separator after each flash in a burst
 PULSE_PERIOD_MS = 3000         # one intermittent state per period
 
-BASE_ORDER = ("error", "ok_pc", "ok")
-PULSE_ORDER = ("wifi", "time", "usb", "boot")
+BASE_ORDER = ("updating", "error", "ok_pc", "ok")
+PULSE_ORDER = ("rolled_back", "abi", "wifi", "time", "usb", "boot")
 
 DEFAULT_STATES = {
     "error":  {"color": (255, 0, 0)},             # red, solid
@@ -54,6 +57,9 @@ DEFAULT_STATES = {
     "time":   {"color": (255, 220, 0), "n": 1},   # yellow x1
     "usb":    {"color": (255, 150, 0), "n": 3},   # amber x3
     "boot":   {"color": (255, 255, 255), "n": 1}, # white x1
+    "updating":    {"color": (0, 64, 255)},            # blue, solid: OTA check/install, LEDs blank
+    "rolled_back": {"color": (255, 0, 160), "n": 2},  # magenta x2: an update failed its trial
+    "abi":         {"color": (150, 0, 255), "n": 3},  # violet x3: an update needs another MicroPython
     "cmd":    {"color": (255, 255, 255)},         # white, one-shot single flash
     "config": {"color": (255, 255, 255)},         # white, one-shot config flash
 }

@@ -102,8 +102,9 @@ KEEP_MODULES = (
     "devices", "scenes", "local_secrets", "lumitron_coord", "lumitron_run", "lumitron_out",
     "lumitron_power", "lumitron_net", "lumitron_time", "lumitron_font", "lumitron_mock",
     "lumitron_control", "lumitron_picture", "lumitron_led", "ov_clock", "ov_orient", "json", "math", "random", "array", "socket",
-    "struct", "select", "errno",
+    "struct", "select", "errno", "updater", "slotboot", "ota_ed25519",
 )
+WDT_FEED_MS = 1000           # feed the frozen layer's trial watchdog (slotboot, 30 s timeout) this often
 
 
 def _env(name, default=None):
@@ -236,6 +237,13 @@ def save_resume(state):
         print("[coord] RTC memory write failed: %s" % e)
 
 
+def _feed_wdt():
+    """Feed the frozen layer's trial watchdog (no-op when not on trial, or off the board)."""
+    sb = sys.modules.get("slotboot")
+    if sb is not None:
+        sb.feed()
+
+
 def print_exc(e):
     if hasattr(sys, "print_exception"):
         sys.print_exception(e)
@@ -306,6 +314,9 @@ class Coordinator:
         self._orient = (False, False)
         self._orient_preview = None  # (inv_x, inv_y, until_ticks) while orientation preview lease active
         self.config_hash = None
+        self.maintenance = None    # async job (OTA check/install) to run between scenes, LEDs blank
+        self._wdt_t = 0
+        self.ota = None
         if config is not None:
             self._apply_config(config)
         else:
@@ -318,6 +329,12 @@ class Coordinator:
             self.stop_at = ticks_add(ticks_ms(), int(float(stop_s) * 1000))
         self.led.set_states(("ok", "boot"), ticks_ms())  # last: status_led is applied by now
         self.led.show()
+        try:
+            import updater  # in the slot: protocol/OTA.md section 6
+            self.ota = updater.Updater(self)
+        except Exception as e:
+            print("[coord] OTA updater unavailable:")
+            print_exc(e)
 
     # --- configuration ------------------------------------------------------------------
     def _warn_legacy(self, obj):
@@ -671,12 +688,15 @@ class Coordinator:
         self._tasks.append(asyncio.create_task(self.led.run(self.led_states)))
         if self.resets:
             print("[coord] resumed after %d safety soft reset(s)" % self.resets)
+        _feed_wdt()  # the trial watchdog runs before _housekeeping starts feeding it
         if self.config.get("wifi", True):
             ctx = self._ctx("CONNECTING", 30, {})
             self.out.reset_scene(0.25)
             self.out.level = 1.0
             if await self.net.connect(ctx):
+                _feed_wdt()
                 await self.net.sync_time()
+            _feed_wdt()
             self.out.blank()
             self._tasks.append(asyncio.create_task(self.net.maintain()))
         if self.config.get("control", True):
@@ -684,7 +704,20 @@ class Coordinator:
             self.control = lumitron_control.Control(self)
             await self.control.start()
         self._tasks.append(asyncio.create_task(self._housekeeping()))
+        if self.ota is not None:
+            self._tasks.append(asyncio.create_task(self.ota.run()))
+        else:
+            self._tasks.append(asyncio.create_task(self._no_updater()))
         self._booted = True
+
+    async def _no_updater(self):
+        """On trial without a working updater nothing would ever commit or roll back: use up the boot."""
+        await sleep_ms(90000)
+        sb = sys.modules.get("slotboot")
+        st = sb.load_state() if sb is not None and IS_MICROPYTHON else None
+        if st and st.get("trials_left") is not None:
+            print("[coord] on trial with a broken updater: restarting")
+            machine.reset()
 
     def _ctx(self, title, frame_ms, params):
         if hasattr(self.np, "title"):
@@ -751,6 +784,9 @@ class Coordinator:
                     self._apply_config(loaded, loaded_path)
                     print("[coord] config reloaded: selection=%s" % self.selection)
                     self.led.flash("config")
+                if self.maintenance is not None:
+                    await self._maintain()
+                    continue
                 entry = self._next_entry()
                 self._idle = entry is None
                 if entry is None:
@@ -836,7 +872,7 @@ class Coordinator:
             while not task.done():
                 el = ticks_diff(ticks_ms(), self._t0)
                 if not self._fading_out:
-                    early = self.switch_to is not None or self._stopping()
+                    early = self.switch_to is not None or self._stopping() or self.maintenance is not None
                     dur = self._dur
                     expired = dur is not None and el >= dur - out_len
                     if early or expired:
@@ -954,6 +990,9 @@ class Coordinator:
         while True:
             now = ticks_ms()
             try:
+                if ticks_diff(now, self._wdt_t) >= WDT_FEED_MS:
+                    self._wdt_t = now
+                    _feed_wdt()
                 # Power rail (sense pin) even when no scene is presenting
                 self.power.poll()
                 if self.failed_until:
@@ -979,8 +1018,12 @@ class Coordinator:
         """Active status-LED states: solid base (error > ok_pc > ok) + intermittent pulses
         (wifi, time, usb, boot)."""
         s = []
+        if self.maintenance is not None:
+            s.append("updating")
         if self._idle or self.scene_error is not None or self.selection in self.failed_until:
             s.append("error")
+        if self.ota is not None:
+            s.extend(self.ota.led_states())
         c = self.control
         t = c.last_pc_ms if c is not None else None
         if t is not None and t != self._pc_expired:
@@ -1038,6 +1081,26 @@ class Coordinator:
 
     def request_reload(self):
         self._reload = True
+
+    def request_maintenance(self, job):
+        """Run `await job()` between scenes (OTA): the scene fades out and is unloaded, LEDs stay blank."""
+        if self.maintenance is not None:
+            raise ValueError("busy")
+        self.maintenance = job
+
+    async def _maintain(self):
+        job = self.maintenance
+        self.out.level = 0.0
+        self.out.blank()
+        gc.collect()
+        try:
+            await job()
+        except Exception as e:
+            print("[coord] maintenance failed:")
+            print_exc(e)
+        finally:
+            self.maintenance = None
+            gc.collect()
         self.switch_to = "reload"
 
     def request_scene(self, name, for_s=None, params=None):

@@ -93,6 +93,7 @@ Reply: one JSON object, `{"id": 7, "v": 1, "ok": true, ...}` or `{"id": 7, "v": 
 | `reload` | - | - | re-read `lumitron.json` at the next scene boundary |
 | `led` | `color` [r,g,b] or `null`, `pattern?` solid/blink/breathe/flash, `period_ms?`, `for_s?` (default 10) | `led` | debug override of the status LED; `null` clears |
 | `picture` | `action`: `dismiss` / `replay` | `picture` (as in 4.1), `play_s` (replay) | the last share-code picture (section 5.2): `dismiss` turns the badge off and stops it if it is playing; `replay` plays it again (`"no picture"` if none) |
+| `update` | `action`: `check` / `install` / `dismiss` / `settings`; `auto?`, `channel?` (settings) | `update` (as in 4.1) | OTA "Check now" and settings, [`OTA.md`](OTA.md) section 11. Added under proto 1: older firmware answers `"unknown cmd"` |
 
 Removed in the 2026-12 refactor (refused as unknown or invalid): `next`, `dim` with `mode: "cap"`.
 
@@ -125,9 +126,12 @@ Returned by `hello` and `state`. The host reads at least the keys in `host/src/l
 | `device_id` | str or null | chip ID (null in the simulator) |
 | `uptime_s` | int | seconds since boot |
 | `presence` | any | last `event presence` value |
-| `led` | str or null | status LED base/mode: `error` / `ok_pc` / `ok` / `override` / `flash`; null without LED |
+| `led` | str or null | status LED base/mode: `updating` / `error` / `ok_pc` / `ok` / `override` / `flash`; null without LED |
 | `heap` | int | free heap (MicroPython only) |
 | `picture` | `{w, h, frames, badge}` or null | the last share-code picture kept in RAM (section 5.2), `badge` = the corner badge is lit; null since boot |
+| `version` | str | running firmware version (`"0.4.1"`), `"dev"` outside the OTA slot layout ([`OTA.md`](OTA.md) section 11) |
+| `channel` | str | update channel, `stable` / `beta` |
+| `update` | object or null | OTA status: `state`, `available`, `reason`, `last_check`, `progress`, `auto`, `slot`, `trial`, `event`, `hold`, `key` ([`OTA.md`](OTA.md) section 11); null on firmware without an updater |
 
 ## 5. Config and catalogue (TCP 5008)
 
@@ -220,6 +224,6 @@ separately because the scene owns the port, and a change to it follows the same 
 
 ## 8. Not covered yet
 
-Planned in `docs/roadmap.md` and added here when designed: OTA status in the state reply (`version`,
-`channel`, `update`), the panel's `device.json`. Share codes themselves (the text format) are in
-[`SHARECODE.md`](SHARECODE.md).
+OTA updates (the feed, the manifest, slots, the `update` command and state keys) are specified in
+[`OTA.md`](OTA.md). Planned in `docs/roadmap.md` and added here when designed: the rest of the panel's `device.json`
+(provisioning). Share codes themselves (the text format) are in [`SHARECODE.md`](SHARECODE.md).

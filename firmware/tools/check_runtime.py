@@ -19,6 +19,8 @@ Checks, for every panel profile:
     expiry, `release` ending a lease immediately, no `usb_ok` gating on USB rail,
     replace-mode `dim`, overlay leases restoring config, state shape, TCP `scenes` /
     `check_config` / `put_config` / busy / token
+  - OTA (protocol/OTA.md): tools/test_ota_sim.py (slots, trial, rollback, signature, ABI,
+    power loss at every write) and coordinator maintenance
 Exit code 0 = all passed.
 """
 
@@ -2538,6 +2540,53 @@ def check_bundle_allowlist():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_ota():
+    """OTA (protocol/OTA.md): the desktop simulation suite (tools/test_ota_sim.py) and coordinator maintenance."""
+    import io
+    import unittest
+
+    tools = os.path.dirname(os.path.abspath(__file__))
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import test_ota_sim
+
+    suite = unittest.defaultTestLoader.loadTestsFromModule(test_ota_sim)
+    out = io.StringIO()
+    saved = sys.stdout
+    sys.stdout = io.StringIO()  # the sim prints the panel's log lines
+    try:
+        res = unittest.TextTestRunner(stream=out, verbosity=0).run(suite)
+    finally:
+        sys.stdout = saved
+    check(res.wasSuccessful(), "ota: %d simulation tests (slots, trial, rollback, signature, ABI, power loss): "
+          "%d failures, %d errors" % (res.testsRun, len(res.failures), len(res.errors)))
+    if not res.wasSuccessful():
+        print(out.getvalue())
+
+    from lumitron_run import ticks_add, ticks_ms
+    c = _coord_1a()
+    seen = []
+
+    async def job():
+        seen.append((c.led_states(ticks_ms()), c.out.level, c.current))
+
+    c.request_maintenance(job)
+    try:
+        c.request_maintenance(job)
+        busy = False
+    except ValueError:
+        busy = True
+    c.stop_at = ticks_add(ticks_ms(), 1200)
+    asyncio.run(c.run())
+    check(busy, "ota: a second maintenance request is refused as busy")
+    check(len(seen) == 1 and "updating" in seen[0][0] and seen[0][1] == 0.0 and seen[0][2] is None,
+          "ota: maintenance runs between scenes, LEDs blank, status LED 'updating' (%s)" % (seen,))
+    check(c.maintenance is None and c.plays >= 1, "ota: the selection resumes after maintenance")
+    st = __import__("lumitron_control").Control(c).state()
+    check(st["version"] == "dev" and st["channel"] == "stable" and isinstance(st["update"], dict)
+          and st["update"]["state"] == "disabled", "ota: desktop state reports version dev, updates disabled")
+
+
 if __name__ == "__main__":
     check_status_led()
     check_config_validation()
@@ -2563,5 +2612,6 @@ if __name__ == "__main__":
     check_device_json()
     check_protocol_fixtures()
     check_bundle_allowlist()
+    check_ota()
     print("\n%d failure(s)" % len(FAILS))
     sys.exit(1 if FAILS else 0)

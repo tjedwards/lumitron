@@ -40,6 +40,11 @@ UDP 5007 -- discovery, state, commands, events (JSON datagrams < 1.4 KB)
                                                            resume -> main; presence recorded
   reload        -                                          re-read lumitron.json at the
                                                            next scene boundary
+  update        action: check|install|dismiss|settings,    OTA "Check now" (protocol/OTA.md section 11):
+                auto?, channel? (settings)                 check = fetch + verify + report, install =
+                                                           also install a newer version, dismiss =
+                                                           clear the rolled-back event, settings =
+                                                           save auto_update/channel in device.json
   led           color [r,g,b] 0..255 | null,               debug override of the board's status LED
                 pattern?: solid|blink|breathe|flash,       (lumitron_led.py) for for_s seconds
                 period_ms? 50..60000, for_s?               (default 10); flash is one-shot
@@ -276,6 +281,10 @@ class Control:
             "manual_dim": _r3(c.manual_dim),
             "picture": lumitron_picture.state(),
         }
+        ota = c.ota
+        st["version"] = ota.version if ota is not None else "dev"
+        st["channel"] = ota.settings["channel"] if ota is not None else "stable"
+        st["update"] = ota.status() if ota is not None else None
         if IS_MICROPYTHON:
             import gc
             st["heap"] = gc.mem_free()
@@ -368,6 +377,12 @@ class Control:
             play_s = lumitron_picture.replay(self.coord)
             return {"picture": lumitron_picture.state(), "play_s": _r3(play_s)}
         raise ValueError("action must be dismiss or replay")
+
+    def cmd_update(self, req):
+        """OTA (protocol/OTA.md section 11): action check / install (manual "Check now") / dismiss."""
+        if self.coord.ota is None:
+            raise ValueError("updates unavailable")
+        return {"update": self.coord.ota.request(req.get("action"), req)}
 
     def cmd_led(self, req):
         """Status LED override: color [r,g,b] (null clears), pattern, period_ms, for_s."""

@@ -90,7 +90,8 @@ PANEL_PROFILES = {
 # the repo so no chip IDs are published. Entry shape (same keys as device.json):
 #     "<12-hex chip id>": {"name": "panel-02", "profile": "21x32"},
 DEVICE_JSON = "/device.json"   # absolute: the app may later run from an OTA slot directory
-DEVICE_KEYS = ("name", "profile", "pin", "notes", "status_led", "power")
+DEVICE_KEYS = ("name", "profile", "pin", "notes", "status_led", "power",
+               "channel", "auto_update", "feed_url", "dev_feed")  # OTA keys: protocol/OTA.md section 7
 DEVICES = {}
 
 DEFAULT_PROFILE = "21x31"
@@ -107,6 +108,14 @@ def _valid_device_value(key, v):
         return v is None or isinstance(v, dict)
     if key == "power":
         return isinstance(v, dict)
+    if key == "channel":
+        return v in ("stable", "beta")
+    if key == "auto_update":
+        return v in ("auto", "notify", "off")
+    if key == "feed_url":
+        return isinstance(v, str) and (v.startswith("https://") or v.startswith("http://")) and len(v) <= 200
+    if key == "dev_feed":
+        return isinstance(v, bool)
     return False
 
 

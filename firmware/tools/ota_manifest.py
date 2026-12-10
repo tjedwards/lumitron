@@ -5,7 +5,7 @@ tools/ota_manifest.py -- Build, sign and check OTA manifests (`firmware.json`, p
 The reference implementation of the feed format, shared by the dev tool (tools/ota_dev.py), the
 desktop tests and the release pipeline. Pure Python (no `cryptography` needed): Ed25519 signing
 uses the same curve code as the panel's verifier (firmware/ota_ed25519.py), checked against the
-RFC 8032 test vectors in tests/test_ota_sim.py.
+RFC 8032 test vectors in tools/test_ota_sim.py.
 
     m = build_manifest(files_dir, version="0.4.0", channel="beta", ...)
     feed_bytes = signed_feed(m, seed32)       # the exact bytes of <channel>/firmware.json
