@@ -176,10 +176,12 @@ class LumitronClient:
         return found
 
     async def tcp_command(
-        self, host: str, cmd: str, body: bytes | None = None, timeout: float = 5.0, limit: int = 1 << 18
+        self, host: str, cmd: str, body: bytes | None = None, timeout: float = 5.0, limit: int = 1 << 18,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """One TCP 5008 exchange: JSON header line (+ optional body) -> one JSON reply line."""
-        hdr: dict[str, Any] = {"cmd": cmd}
+        """One TCP 5008 exchange: JSON header line (+ optional body) -> one JSON reply line.
+        `extra`: more header keys (e.g. `fmt` for show_picture)."""
+        hdr: dict[str, Any] = {"cmd": cmd, **(extra or {})}
         if body is not None:
             hdr["len"] = len(body)
         if self.token:
