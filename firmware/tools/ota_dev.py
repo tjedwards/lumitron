@@ -7,6 +7,7 @@ migration of a board to the slot layout (protocol/OTA.md section 12).
   python3 tools/ota_dev.py build --version 0.4.1 [--channel beta] [--crash|--hang] [--bad-sig] [--bad-hash] [--mpy N]
   python3 tools/ota_dev.py serve [--port 8765]          # serves build/ota_feed/ over plain http (dev_feed panels)
   python3 tools/ota_dev.py backup --port /dev/ttyACM0 --dest DIR
+  python3 tools/ota_dev.py restore --port /dev/ttyACM0 --src DIR [--wipe]   # put a backup back (--wipe: delete the rest)
   python3 tools/ota_dev.py migrate --port /dev/ttyACM0 --feed http://<pc-ip>:8765 --version 0.4.0 [--channel beta]
   python3 tools/ota_dev.py usb-install --port /dev/ttyACM0 --version 0.4.0   # current build into the spare slot (trial)
   python3 tools/ota_dev.py status --port /dev/ttyACM0
@@ -230,11 +231,39 @@ def cmd_backup(args):
     print("backed up %d files to %s (sizes + sha256 verified)" % (sum(1 for v in listing.values() if v), dest))
 
 
-def _flip_code(target, trials):
+def cmd_restore(args):
+    """Write every file of a backup back to the board (verified by sha256); --wipe deletes files not in it."""
+    src = os.path.abspath(args.src)
+    with open(os.path.join(src, "MANIFEST.json")) as fh:
+        want = {p: (tuple(v) if v else None) for p, v in json.load(fh).items()}
+    have = board_listing(args.port)
+    for d in sorted(p for p, v in want.items() if v is None and have.get(p, 0) is not None):
+        board_exec(args.port, "import os\ntry:\n    os.mkdir(%r)\nexcept OSError:\n    pass\n" % d)
+    todo = [p for p, v in sorted(want.items()) if v is not None and have.get(p) != v]
+    for p in todo:
+        local = os.path.join(src, p.lstrip("/"))
+        mpremote(args.port, "fs", "cp", local, ":" + p)
+    extra = sorted(p for p, v in have.items() if v is not None and p not in want)
+    if args.wipe and extra:
+        board_exec(args.port, "import os\nfor p in %r:\n    os.remove(p)\n" % extra)
+        for d in sorted((p for p, v in have.items() if v is None and p not in want), key=len, reverse=True):
+            board_exec(args.port, "import os\ntry:\n    os.rmdir(%r)\nexcept OSError:\n    pass\n" % d)
+    after = board_listing(args.port)
+    bad = [p for p, v in want.items() if v is not None and after.get(p) != v]
+    if bad:
+        sys.exit("restore mismatch: %s" % bad)
+    print("restored %d file(s) (%d already identical)%s; every backed-up file verified" % (
+        len(todo), sum(1 for v in want.values() if v) - len(todo),
+        ", deleted %d extra" % len(extra) if args.wipe and extra else
+        (", %d extra file(s) left (use --wipe)" % len(extra) if extra else "")))
+
+
+def _flip_code(target, trials, version=None):
     return (
         "import json, os\n"
         "try:\n"
-        "    st = json.load(open('/slot.json'))\n"
+        "    with open('/slot.json') as f:\n"
+        "        st = json.load(f)\n"
         "except Exception:\n"
         "    st = None\n"
         "if not isinstance(st, dict) or st.get('active') not in ('a', 'b'):\n"
@@ -244,12 +273,15 @@ def _flip_code(target, trials):
         "st['active'] = %r\n"
         "st['trials_left'] = %r\n"
         "st['event'] = None\n"
-        "f = open('/slot.json.tmp', 'w'); f.write(json.dumps(st)); f.close()\n"
+        "st['hold'] = False\n"
+        "st['bad'] = [v for v in st.get('bad') or [] if v != %r]\n"
+        "with open('/slot.json.tmp', 'w') as f:\n"
+        "    f.write(json.dumps(st))\n"
         "os.rename('/slot.json.tmp', '/slot.json')\n"
-        "print('slot.json', json.dumps(st))\n" % (target, target, trials))
+        "print('slot.json', json.dumps(st))\n" % (target, target, trials, version))
 
 
-def install_slot(port, target, feed_bytes, files, trials):
+def install_slot(port, target, feed_bytes, files, trials, version=None):
     """Upload a bundle into /slot_<target> (emptied first, manifest.json last) and point slot.json at it."""
     d = "/slot_" + target
     board_exec(port, (
@@ -269,21 +301,20 @@ def install_slot(port, target, feed_bytes, files, trials):
             with open(local, "wb") as fh:
                 fh.write(data)
             cmds += ["fs", "cp", local, ":%s/%s" % (d, p), "+"]
-        man = os.path.join(tmp, "manifest.json")
-        with open(man, "wb") as fh:
-            fh.write(feed_bytes)
         mpremote(port, *cmds[:-1])
-        listing = board_listing(port)
-        for p, data in files.items():
-            if listing.get("%s/%s" % (d, p)) != (len(data), hashlib.sha256(data).hexdigest()):
-                sys.exit("upload mismatch for %s/%s" % (d, p))
-        mpremote(port, "fs", "cp", man, ":%s/manifest.json" % d)
-    print(board_exec(port, _flip_code(target, trials)).strip())
+    listing = board_listing(port)
+    for p, data in files.items():
+        if listing.get("%s/%s" % (d, p)) != (len(data), hashlib.sha256(data).hexdigest()):
+            sys.exit("upload mismatch for %s/%s" % (d, p))
+    put_board_bytes(port, d + "/manifest.json", feed_bytes)  # last, atomically: the slot is now complete
+    if board_listing(port).get(d + "/manifest.json") != (len(feed_bytes), hashlib.sha256(feed_bytes).hexdigest()):
+        sys.exit("upload mismatch for %s/manifest.json" % d)
+    print(board_exec(port, _flip_code(target, trials, version)).strip())
 
 
 def read_board_json(port, path):
-    out = board_exec(port, "import json\ntry:\n    print(json.dumps(json.load(open(%r))))\nexcept OSError:\n"
-                           "    print('null')\n" % path).strip()
+    out = board_exec(port, "import json\ntry:\n    with open(%r) as f:\n        print(json.dumps(json.load(f)))\n"
+                           "except OSError:\n    print('null')\n" % path).strip()
     return json.loads(out.splitlines()[-1]) if out else None
 
 
@@ -298,16 +329,47 @@ def put_board_bytes(port, path, data):
         os.unlink(local)
 
 
+BOARD_CODE = r"""
+import os, sys, json
+s = os.statvfs('/')
+print(json.dumps({'mpy': getattr(sys.implementation, '_mpy', None),
+                  'version': '.'.join(str(x) for x in sys.implementation.version[:3]),
+                  'build': getattr(sys.implementation, '_build', None), 'free': s[0] * s[4]}))
+"""
+
+
+def check_board(port, m, feed, files, wiped_bytes=0):
+    """Refuse a bundle this board's MicroPython can't run, or one that doesn't fit."""
+    info = json.loads(board_exec(port, BOARD_CODE).strip().splitlines()[-1])
+    mp = m.get("micropython") or {}
+    if (info["mpy"], info["version"], info["build"]) != (m.get("mpy"), mp.get("version"), mp.get("build")):
+        sys.exit("board runs MicroPython %s %s (mpy %s); the bundle needs %s %s (mpy %s)" % (
+            info["version"], info["build"], info["mpy"], mp.get("version"), mp.get("build"), m.get("mpy")))
+    block = 4096
+    need = sum(-(-len(d) // block) * block for d in files.values()) + -(-len(feed) // block) * block + 65536
+    if info["free"] + wiped_bytes < need:
+        sys.exit("not enough flash: %d bytes free, %d needed" % (info["free"] + wiped_bytes, need))
+
+
+def _slot_bytes(listing, slot):
+    pre = "/slot_%s/" % slot
+    return sum(-(-v[0] // 4096) * 4096 for p, v in listing.items() if p.startswith(pre) and v)
+
+
 def cmd_migrate(args):
     seed = load_seed()
+    if not args.feed.startswith(("http://", "https://")):
+        sys.exit("--feed must start with http:// or https://")
     st = read_board_json(args.port, "/slot.json")
     if st and not args.force:
         sys.exit("board already has /slot.json (%s); use usb-install, or --force" % st)
     if not args.backup_done:
         sys.exit("back the board up first (ota_dev.py backup), then pass --backup-done")
     m, feed, files = build(args.version, args.channel, seed=seed)
-    print("1/5 slot_a <- %s (%d files)" % (m["version"], len(files)))
-    install_slot(args.port, "a", feed, files, trials=None)
+    target = "b" if st and st.get("active") == "a" else "a"  # --force never rewrites the running slot
+    check_board(args.port, m, feed, files, _slot_bytes(board_listing(args.port), target))
+    print("1/5 slot_%s <- %s (%d files)" % (target, m["version"], len(files)))
+    install_slot(args.port, target, feed, files, trials=None, version=m["version"])
     print("2/5 ota_key.json (dev key)")
     put_board_bytes(args.port, "/ota_key.json", key_json(seed))
     print("3/5 device.json OTA keys (existing keys kept)")
@@ -321,11 +383,17 @@ def cmd_migrate(args):
             put_board_bytes(args.port, "/" + dst, fh.read())
     print("5/5 check")
     listing = board_listing(args.port)
+    expect = {"/ota_key.json": key_json(seed), "/device.json": json.dumps(dev).encode(),
+              "/slot_%s/manifest.json" % target: feed}
     for src, dst in FROZEN:
         with open(os.path.join(FIRMWARE, src), "rb") as fh:
-            data = fh.read()
-        if listing.get("/" + dst) != (len(data), hashlib.sha256(data).hexdigest()):
-            sys.exit("frozen file mismatch: /" + dst)
+            expect["/" + dst] = fh.read()
+    for path, data in expect.items():
+        if listing.get(path) != (len(data), hashlib.sha256(data).hexdigest()):
+            sys.exit("mismatch: " + path)
+    st = read_board_json(args.port, "/slot.json")
+    if not st or st.get("active") != target:
+        sys.exit("slot.json does not point at slot_%s: %s" % (target, st))
     print("migrated. Reset the board (mpremote reset) and watch the log; the old root files stay until clean-root.")
 
 
@@ -335,8 +403,9 @@ def cmd_usb_install(args):
         sys.exit("board has no /slot.json: run migrate first")
     target = "b" if st.get("active") == "a" else "a"
     m, feed, files = build(args.version, args.channel, seed=load_seed())
+    check_board(args.port, m, feed, files, _slot_bytes(board_listing(args.port), target))
     print("slot_%s <- %s (%d files), on trial" % (target, m["version"], len(files)))
-    install_slot(args.port, target, feed, files, trials=3)
+    install_slot(args.port, target, feed, files, trials=3, version=m["version"])
 
 
 def cmd_status(args):
@@ -348,6 +417,13 @@ def cmd_status(args):
 
 def cmd_clean_root(args):
     listing = board_listing(args.port)
+    st = read_board_json(args.port, "/slot.json")
+    with open(os.path.join(FIRMWARE, "slot_main.py"), "rb") as fh:
+        main_py = fh.read()
+    if (not st or st.get("active") not in ("a", "b") or not listing.get("/slotboot.py") or not listing.get("/boot.py")
+            or listing.get("/main.py") != (len(main_py), hashlib.sha256(main_py).hexdigest())
+            or not listing.get("/slot_%s/manifest.json" % st["active"])):
+        sys.exit("not a migrated board (frozen layer, slot.json, active slot manifest): nothing deleted")
     victims = sorted(p for p in listing if p.count("/") == 1 and p[1:] not in KEEP_AT_ROOT
                      and listing[p] is not None and p.endswith((".py", ".mpy")))
     if not victims:
@@ -378,13 +454,17 @@ def main(argv=None):
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--bind", default="0.0.0.0")
     s.set_defaults(fn=cmd_serve)
-    for name, fn in (("backup", cmd_backup), ("migrate", cmd_migrate), ("usb-install", cmd_usb_install),
+    for name, fn in (("backup", cmd_backup), ("restore", cmd_restore), ("migrate", cmd_migrate),
+                     ("usb-install", cmd_usb_install),
                      ("status", cmd_status), ("clean-root", cmd_clean_root)):
         p = sub.add_parser(name)
         p.add_argument("--port", default="/dev/ttyACM0")
         p.set_defaults(fn=fn)
         if name == "backup":
             p.add_argument("--dest", required=True)
+        if name == "restore":
+            p.add_argument("--src", required=True)
+            p.add_argument("--wipe", action="store_true")
         if name in ("migrate", "usb-install"):
             p.add_argument("--version", required=True)
             p.add_argument("--channel", default="beta", choices=("stable", "beta"))

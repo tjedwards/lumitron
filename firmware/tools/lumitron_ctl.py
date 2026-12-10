@@ -16,6 +16,8 @@ tools/lumitron_ctl.py -- Command-line control of a panel running the coordinator
   python3 tools/lumitron_ctl.py --host ... push-config lumitron.json
   python3 tools/lumitron_ctl.py --host ... check-config lumitron.json   (validate only, nothing written)
   python3 tools/lumitron_ctl.py --host ... scenes          (scene catalogue: title, kind)
+  python3 tools/lumitron_ctl.py --host ... update check|install|dismiss   (OTA, protocol/OTA.md section 11)
+  python3 tools/lumitron_ctl.py --host ... update settings [--auto notify] [--channel beta]
 
 --host defaults to $LUMITRON_HOST; --token to $LUMITRON_TOKEN (only needed when the panel's
 local_secrets.py sets CONTROL_TOKEN). This is the reference client for the PC daemon (host/, protocol/PROTOCOL.md).
@@ -160,6 +162,10 @@ def main():
     p = sub.add_parser("check-config")
     p.add_argument("file")
     sub.add_parser("scenes")
+    p = sub.add_parser("update")
+    p.add_argument("action", choices=["check", "install", "dismiss", "settings"])
+    p.add_argument("--auto", choices=["auto", "notify", "off"])
+    p.add_argument("--channel", choices=["stable", "beta"])
     a = ap.parse_args()
 
     if a.cmd == "discover":
@@ -199,6 +205,12 @@ def main():
                 obj["cfg"] = json.loads(a.cfg)
             if a.for_s is not None:
                 obj["for_s"] = a.for_s
+        elif a.cmd == "update":
+            obj["action"] = a.action
+            if a.auto:
+                obj["auto"] = a.auto
+            if a.channel:
+                obj["channel"] = a.channel
         elif a.cmd == "event":
             obj["name"] = a.name
             if a.value is not None:

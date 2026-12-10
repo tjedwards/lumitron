@@ -42,6 +42,8 @@ FEED_MID = b',"sig":"'
 
 _wdt = None
 state = None              # slot.json as loaded by boot()
+_t0 = None                # when run() started the app
+_settled = False          # past EARLY_CRASH_MS (latched: ticks_ms wraps after ~6 days) or reported healthy
 
 if hasattr(time, "ticks_ms"):
     ticks_ms = time.ticks_ms
@@ -123,8 +125,23 @@ def load_state():
             if m is not None and (best is None or _vkey(m.get("version")) > _vkey(best[1].get("version"))):
                 best = (s, m)
         if best:
-            return {"active": best[0], "prev": None, "trials_left": None, "bad": [], "event": None, "hold": False}
+            other = _other(best[0])
+            prev = other if slot_manifest(other) is not None else None
+            return {"active": best[0], "prev": prev, "trials_left": None, "bad": [], "event": None, "hold": False}
     return st
+
+
+def _other(s):
+    return "b" if s == "a" else "a"
+
+
+def _fallback(st):
+    """The slot to fall back to: prev, else the other slot if complete and not on the bad list."""
+    if st["prev"] is not None:
+        return st["prev"]
+    o = _other(st["active"])
+    m = slot_manifest(o)
+    return o if m is not None and m.get("version") not in st["bad"] else None
 
 
 def _vkey(v):
@@ -159,6 +176,7 @@ def rollback(st, kind="rolled_back"):
     st["active"], st["prev"] = st["prev"], None
     st["trials_left"] = None
     st["event"] = {"kind": kind, "version": v}
+    _crashes(0)  # the slot we fall back to gets its own CRASH_LOOP tries
     return st
 
 
@@ -226,6 +244,8 @@ def boot(button=None):
         st["trials_left"] = None
         st["hold"] = True
         changed = True
+    if st["prev"] is None and slot_manifest(st["active"]) is None:
+        st["prev"] = _fallback(st)  # active slot broken, prev unknown: the other slot if it's complete
     prev_ok = st["prev"] is not None and slot_manifest(st["prev"]) is not None
     if prev_ok and (slot_manifest(st["active"]) is None
                     or (st["trials_left"] is not None and st["trials_left"] <= 0)):
@@ -246,8 +266,11 @@ def boot(button=None):
 # --- main.py ----------------------------------------------------------------------------------
 def feed():
     """The app calls this every second. Once a watchdog exists it is fed for the rest of the boot."""
+    global _settled
     if _wdt is not None:
         _wdt.feed()
+    if not _settled and _t0 is not None and ticks_diff(ticks_ms(), _t0) >= EARLY_CRASH_MS:
+        _settled = True
 
 
 def disarm():
@@ -281,6 +304,8 @@ def _crashes(n=None):
 
 def healthy():
     """Called by the app once healthy on every boot: the crash-loop counter starts again."""
+    global _settled
+    _settled = True
     if _crashes():
         _crashes(0)
 
@@ -298,19 +323,21 @@ def commit():
 
 def run():
     """Run the active slot's app. Returns only to drop to the REPL."""
-    global _wdt
+    global _wdt, _t0, _settled
     st = state if state is not None else boot(False)
     entry = ENTRY
     if st is not None:
         m = slot_manifest(st["active"])
         if m is None or m.get("mpy") != MPY:
-            p = st["prev"]
+            p = _fallback(st)
             pm = slot_manifest(p) if p else None
             if pm is not None and pm.get("mpy") == MPY:
                 print("[slotboot] slot %s needs mpy %r, this is %r: back to slot %s" % (
                     st["active"], m and m.get("mpy"), MPY, p))
+                st["prev"] = p
                 write_state(rollback(st, "abi"))
-                machine.reset()
+                if machine is not None:
+                    machine.reset()
                 return
             print("[slotboot] no slot matches this MicroPython (mpy %r): staying at the REPL" % MPY)
             _led((24, 0, 40))  # violet: ABI mismatch, app not running
@@ -322,7 +349,8 @@ def run():
             if machine is not None:
                 _wdt = machine.WDT(timeout=WDT_MS)
             print("[slotboot] slot %s on trial (%d boot(s) left after this)" % (st["active"], st["trials_left"]))
-    t0 = ticks_ms()
+    t0 = _t0 = ticks_ms()
+    _settled = False
     try:
         __import__(entry).main()
     except KeyboardInterrupt:
@@ -334,7 +362,7 @@ def run():
             sys.print_exception(e)
         else:
             print("[slotboot] app crashed: %r" % (e,))
-        early = ticks_diff(ticks_ms(), t0) < EARLY_CRASH_MS
+        early = not _settled and 0 <= ticks_diff(ticks_ms(), t0) < EARLY_CRASH_MS
         crashes = _crashes() + 1 if early else 0
         try:
             cur = load_state()
@@ -351,8 +379,10 @@ def run():
         except Exception:
             pass
         _crashes(crashes)
+        disarm()  # Ctrl-C in the delay below lands at the REPL: no 60 s watchdog may be left running there
         print("[slotboot] restarting in %d s (Ctrl-C for the REPL)" % (RESET_DELAY_MS // 1000))
         time.sleep_ms(RESET_DELAY_MS) if hasattr(time, "sleep_ms") else time.sleep(RESET_DELAY_MS / 1000)
-        machine.reset()
+        if machine is not None:
+            machine.reset()
         return
     disarm()

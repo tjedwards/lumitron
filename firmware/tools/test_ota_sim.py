@@ -796,6 +796,147 @@ class TestUpdater(Base):
         self.assertLess(len(json.dumps(up.status())), 330)
 
 
+class TestReviewFixes(Base):
+    """Cases from the G4b review."""
+
+    def _patch(self, mod, name, value):
+        old = getattr(mod, name)
+        setattr(mod, name, value)
+        self.addCleanup(setattr, mod, name, old)
+
+    def test_ctrl_c_in_crash_delay_leaves_no_armed_watchdog(self):
+        b = self.migrated()
+        b.install_slot("b", "0.4.1", files=files_for("0.4.1", crash=True))
+        b.write_state(active="b", prev="a", trials_left=3)
+
+        def sleep(_s):
+            raise KeyboardInterrupt()
+        self._patch(slotboot, "time", types.SimpleNamespace(sleep=sleep, time=slotboot.time.time))
+        with self.assertRaises(KeyboardInterrupt):
+            b.boot()
+        self.assertEqual(FakeWDT.instances[-1].timeout, slotboot.WDT_OFF_MS)
+
+    def test_late_crash_after_ticks_wrap_is_not_a_boot_crash(self):
+        b = self.migrated()
+        b.install_slot("b", "0.4.1")
+        b.write_state(active="b", prev="a")
+        b.app_behaviour = "crash"
+        self._patch(slotboot, "ticks_diff", lambda a, c: -5)  # what ticks_diff gives 6-12 days after start
+        self.assertEqual(b.boot(), "reset")
+        self.assertIsNone(b.state()["trials_left"])  # not put on probation
+        self.assertEqual(slotboot._crashes(), 0)
+
+    def test_rollback_resets_crash_counter(self):
+        b = self.migrated()
+        b.install_slot("b", "0.4.1", files=files_for("0.4.1", crash=True))
+        b.write_state(active="b", prev="a", trials_left=3)
+        for _ in range(3):
+            b.boot()
+        self.assertEqual(slotboot._crashes(), 3)
+        self.assertEqual(b.boot(), "ran")
+        self.assertEqual(b.running_version(), ("a", "0.4.0"))
+        self.assertEqual(slotboot._crashes(), 0)  # slot a gets its own CRASH_LOOP tries
+
+    def test_incomplete_active_without_prev_boots_other_complete_slot(self):
+        b = self.migrated()
+        b.install_slot("b", "0.4.1")
+        b.write_state(active="b", prev=None)
+        os.remove(b.root + "slot_b/manifest.json")
+        self.assertEqual(b.boot(), "ran")
+        self.assertEqual(b.running_version(), ("a", "0.4.0"))
+        b2 = self.migrated()
+        b2.install_slot("b", "0.4.1")
+        b2.write_state(active="a", prev=None, bad=["0.4.1"])
+        os.remove(b2.root + "slot_a/manifest.json")
+        self.assertEqual(b2.state()["active"], "a")
+        b2.boot()
+        self.assertEqual(b2.state()["active"], "a")  # never falls back onto a known-bad version
+
+    def test_missing_slot_json_remembers_other_slot_as_prev(self):
+        b = self.migrated()
+        b.install_slot("b", "0.4.1")
+        os.remove(b.root + "slot.json")
+        slotboot.ROOT = b.root
+        self.assertEqual((slotboot.load_state()["active"], slotboot.load_state()["prev"]), ("b", "a"))
+
+    def test_updater_uptime_survives_ticks_wrap(self):
+        b = self.migrated()
+        up = b.updater()
+        self._patch(updater, "ticks_diff", lambda a, c: -1)
+        self.assertEqual(up._uptime_ms(), 1 << 28)
+        self._patch(updater, "ticks_diff", lambda a, c: 5)
+        self.assertEqual(up._uptime_ms(), 1 << 28)  # latched
+
+    def test_broken_tick_on_trial_still_restarts(self):
+        b = self.migrated()
+        b.install_slot("b", "0.4.1")
+        b.write_state(active="b", prev="a", trials_left=2)
+        up = b.updater()
+
+        def bad_tick():
+            raise AttributeError("broken release")
+        up.tick = bad_tick
+        up._uptime_ms = lambda: updater.UNHEALTHY_MS + 1
+
+        async def no_sleep(_ms):
+            return None
+        self._patch(updater, "sleep_ms", no_sleep)
+        with self.assertRaises(SimReset):
+            asyncio.run(up.run())
+
+    def test_status_and_led_do_not_read_flash(self):
+        b = self.migrated()
+        b.write_state(active="a", event={"kind": "rolled_back", "version": "0.4.1"})
+        up = b.updater()
+
+        def boom():
+            raise AssertionError("slot.json read")
+        self._patch(slotboot, "load_state", boom)
+        self.assertEqual(up.led_states(), ["rolled_back"])
+        self.assertEqual(up.status()["event"]["version"], "0.4.1")
+
+    def test_rail_drop_during_check_writes_nothing(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater()
+        orig = up.check
+
+        async def check():
+            r = await orig()
+            b.rail = "usb"
+            return r
+        up.check = check
+        up.request("install")
+        run_jobs(up)
+        self.assertEqual(up.reason, "rail usb")
+        self.assertFalse(os.path.exists(b.root + "slot_b"))
+
+    def test_channel_change_clears_available(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater()
+        up.request("check")
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("available", "0.4.1"))
+        up.request("settings", {"channel": "stable"})
+        self.assertEqual((up.state, up.available), ("idle", None))
+
+    def test_slow_server_times_out(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater()
+        self._patch(updater, "ticks_diff", lambda a, c: updater.FILE_DEADLINE_MS + 1)
+        up.request("check")
+        run_jobs(up)
+        self.assertEqual((up.state, up.reason), ("failed", "timeout feed"))
+
+    def test_bool_schema_rejected(self):
+        m, _, _ = make_feed("0.4.1")
+        m["schema"] = True
+        with self.assertRaises(updater.Fail):
+            updater.check_manifest(m, "beta")
+
+
 class TestPowerLoss(Base):
     def _install_with_cut(self, at, after=False):
         b = self.migrated()

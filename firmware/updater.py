@@ -44,6 +44,7 @@ BLOCK = 4096
 REASON_MAX = 60
 UNHEALTHY_MS = 15 * 60000     # a trial that isn't healthy by then restarts to use up a boot
 HTTP_TIMEOUT_S = 15
+FILE_DEADLINE_MS = 120000     # one file (or the feed) must arrive within this
 TRIALS = 3
 HEALTH_UPTIME_MS = 60000
 FIRST_CHECK_MS = 120000
@@ -125,7 +126,7 @@ def split_feed(raw):
 
 def check_manifest(m, channel):
     """Structure + this-panel checks after the signature verified. Raise Fail(reason)."""
-    if not isinstance(m, dict) or m.get("schema") != SCHEMA:
+    if not isinstance(m, dict) or m.get("schema") != SCHEMA or isinstance(m.get("schema"), bool):
         raise Fail("schema")
     if m.get("product") != PRODUCT:
         raise Fail("product")
@@ -154,7 +155,7 @@ def check_manifest(m, channel):
     if not files_base_ok(m.get("files_base")):
         raise Fail("files_base")
     mb = m.get("min_boot")
-    if not isinstance(mb, int) or mb > slotboot.BOOT_VERSION:
+    if not isinstance(mb, int) or isinstance(mb, bool) or mb > slotboot.BOOT_VERSION:
         raise Fail("boot layer too old")
 
 
@@ -188,6 +189,13 @@ def _hex(h):
     return binascii.hexlify(h.digest()).decode()
 
 
+def _deadline(t0, what):
+    """A slow-drip server can't hold one request open for ever (each read has its own 15 s timeout)."""
+    d = ticks_diff(ticks_ms(), t0)
+    if d < 0 or d > FILE_DEADLINE_MS:
+        raise Fail("timeout " + what)
+
+
 class Updater:
     def __init__(self, coord, root=None, http=None, reset=None, settings=None, abi=None, clock=None):
         self.coord = coord
@@ -208,6 +216,7 @@ class Updater:
         self.progress = None
         self.busy = False
         self.t0 = ticks_ms()
+        self._long_up = False            # uptime past 2^28 ms, latched (ticks_diff goes negative after ~6 days)
         self._wifi_seen = False
         self._healthy = False
         self._auto_day = None
@@ -216,7 +225,9 @@ class Updater:
         st = self._slots()
         self.slot = st["active"] if st else None
         self.trial = bool(st and st["trials_left"] is not None)
-        m = slotboot.slot_manifest(self.slot) if self.slot else None
+        self._event = st["event"] if st else None   # cached: the status LED asks 4x a second
+        self._hold = bool(st and st["hold"])
+        m = self._with_root(slotboot.slot_manifest, self.slot) if self.slot else None
         self.version = m.get("version") if m and isinstance(m.get("version"), str) else "dev"
         self._disabled = self._why_disabled()
         if self._disabled:
@@ -268,11 +279,15 @@ class Updater:
         return lumitron_time.local_time(), int(time.time())
 
     def _uptime_ms(self):
-        return ticks_diff(ticks_ms(), self.t0)
+        if not self._long_up:
+            d = ticks_diff(ticks_ms(), self.t0)
+            if 0 <= d < 1 << 28:
+                return d
+            self._long_up = True  # tick() looks every second, so this latches long before the wrap
+        return 1 << 28
 
     def event(self):
-        st = self._slots()
-        return st["event"] if st else None
+        return self._event
 
     def led_states(self):
         """Extra status LED pulses (lumitron_led): rolled_back, abi."""
@@ -285,7 +300,6 @@ class Updater:
         return s
 
     def status(self):
-        st = self._slots()
         return {
             "state": self.state,
             "available": self.available,
@@ -295,8 +309,8 @@ class Updater:
             "auto": self.settings["auto"],
             "slot": self.slot,
             "trial": self.trial,
-            "event": st["event"] if st else None,
-            "hold": bool(st and st["hold"]),
+            "event": self._event,
+            "hold": self._hold,
             "key": self.key_name,
         }
 
@@ -309,11 +323,12 @@ class Updater:
             if st and st["event"] is not None:
                 st["event"] = None
                 self._with_root(slotboot.write_state, st)
+            self._event = None
             if self.state == "failed":
                 self.state, self.reason = "idle", None
             return self.status()
         if action not in ("check", "install"):
-            raise ValueError("action must be check, install or dismiss")
+            raise ValueError("action must be check, install, dismiss or settings")
         if self._disabled:
             raise ValueError("updates disabled: " + self._disabled)
         if self.trial:
@@ -356,6 +371,8 @@ class Updater:
             self.settings["channel"] = new["channel"]
             self.available = None
             self.abi_blocked = None
+            if self.state in ("available", "failed"):
+                self.state, self.reason = "idle", None
         return self.status()
 
     def _start(self, action, manual):
@@ -382,6 +399,8 @@ class Updater:
                 self.tick()
             except Exception as e:
                 print("[ota] tick error: %r" % (e,))
+                if self.trial and self._uptime_ms() >= UNHEALTHY_MS:  # a broken tick() can't commit: use up a boot
+                    self._do_reset()
 
     def _wifi_up(self):
         net = getattr(self.coord, "net", None)
@@ -391,13 +410,20 @@ class Updater:
         import lumitron_net
         return bool(lumitron_net.WIFI_SSID) and self.coord.config.get("wifi", True)
 
-    def _health(self):
-        """None if healthy, else what is missing (protocol/OTA.md section 5.4)."""
+    def _app_health(self):
+        """None if the app itself runs (ends the frozen layer's crash-loop count), else what is missing."""
         c = self.coord
         if c.scene_seq <= 0 or self._uptime_ms() < HEALTH_UPTIME_MS:
             return "starting"
         if c.scene_error is not None or getattr(c, "_idle", False):
             return "scene error"
+        return None
+
+    def _health(self):
+        """None if healthy enough to commit a trial, else what is missing (protocol/OTA.md section 5.4)."""
+        why = self._app_health()
+        if why:
+            return why
         if self._wifi_wanted() and not self._wifi_seen:
             return "no wifi"
         try:
@@ -412,7 +438,7 @@ class Updater:
         up = self._uptime_ms()
         if self._wifi_up():
             self._wifi_seen = True
-        if not self._healthy and self._health() is None:
+        if not self._healthy and self._app_health() is None:
             self._healthy = True
             self._with_root(slotboot.healthy)
         if self.trial:
@@ -470,6 +496,7 @@ class Updater:
         if st and st["hold"]:
             st["hold"] = False
             self._with_root(slotboot.write_state, st)
+        self._hold = False
 
     async def check(self):
         """Fetch + verify the feed. Returns (raw, manifest) of a newer installable version, else (None, None)."""
@@ -491,7 +518,8 @@ class Updater:
         except Exception:
             raise Fail("bad manifest")
         check_manifest(m, self.settings["channel"])
-        self.last_check = self._now()[1] + EPOCH_OFFSET
+        if self._clock or lumitron_time.time_valid():  # no year-2000 timestamps before NTP
+            self.last_check = self._now()[1] + EPOCH_OFFSET
         v = m["version"]
         mine = version_key(self.version)
         if mine is not None and version_key(v) <= mine:
@@ -511,6 +539,7 @@ class Updater:
         """Reason an install can't start now, or None."""
         if not lumitron_time.time_valid():
             return "no time"
+        self.coord.power.poll()  # the check took seconds: the PC may have gone to sleep meanwhile
         if self.coord.power.rail != "main":
             return "rail usb"
         if not manual:
@@ -534,6 +563,7 @@ class Updater:
         files = m["files"]
         need = sum(-(-f["size"] // BLOCK) * BLOCK for f in files) + -(-len(raw) // BLOCK) * BLOCK + SPACE_MARGIN
         self.state = "downloading"
+        self._rail_ok()
         self._wipe(d)
         free = self._free_bytes()
         if free is not None and free < need:
@@ -562,7 +592,8 @@ class Updater:
                 fo.write(raw)
             os.rename(tmp, d + "/manifest.json")
         except BaseException:
-            self._wipe(d)
+            if self.coord.power.rail == "main":  # no flash writes on USB standby power; the next install wipes
+                self._wipe(d)
             raise
         st = self._slots()
         st["prev"], st["active"] = st["active"], target
@@ -628,12 +659,14 @@ class Updater:
         h = hashlib.sha256()
         n = 0
         buf = bytearray(CHUNK)
+        t0 = ticks_ms()
         try:
             with open(dst, "wb") as fo:
                 while True:
                     k = stream.readinto(buf)
                     if not k:
                         break
+                    _deadline(t0, f["path"])
                     n += k
                     if n > f["size"]:
                         raise Fail("too long " + f["path"])
@@ -652,11 +685,13 @@ class Updater:
         stream, close = self._open(url)
         out = bytearray()
         buf = bytearray(CHUNK)
+        t0 = ticks_ms()
         try:
             while True:
                 k = stream.readinto(buf)
                 if not k:
                     break
+                _deadline(t0, "feed")
                 out.extend(memoryview(buf)[:k])
                 if len(out) > cap:
                     raise Fail("feed too big")

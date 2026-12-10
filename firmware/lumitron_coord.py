@@ -104,7 +104,7 @@ KEEP_MODULES = (
     "lumitron_control", "lumitron_picture", "lumitron_led", "ov_clock", "ov_orient", "json", "math", "random", "array", "socket",
     "struct", "select", "errno", "updater", "slotboot", "ota_ed25519",
 )
-WDT_FEED_MS = 1000           # feed the frozen layer's trial watchdog (slotboot, 30 s timeout) this often
+WDT_FEED_MS = 1000           # feed the frozen layer's trial watchdog (slotboot, 60 s timeout) this often
 
 
 def _env(name, default=None):
