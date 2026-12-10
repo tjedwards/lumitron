@@ -324,7 +324,7 @@ class LGC6Daemon:
                 )
             return cached
 
-        if fast:
+        if fast or not self.display.has(Capability.INPUT_READ):
             return True
 
         try:
@@ -1660,7 +1660,10 @@ class LGC6Daemon:
             self._tv_conn_task.cancel()
         if self._tv:
             await self._tv.close()
-        await self.display.close()
+        try:
+            await self.display.close()
+        except Exception as e:
+            logger.warning("Display backend close failed: %s", e)
 
         self._release_sleep_delay_lock()
         self._release_shutdown_delay_lock()

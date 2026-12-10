@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,8 +81,8 @@ class ProtocolTests(unittest.TestCase):
 
     def test_methods_are_coroutines(self):
         for meth in {m for ms in CAPABILITY_METHODS.values() for m in ms} | {"close"}:
-            self.assertTrue(asyncio.iscoroutinefunction(getattr(DisplayBase, meth)), meth)
-            self.assertTrue(asyncio.iscoroutinefunction(getattr(LGWebOSDisplay, meth)), meth)
+            self.assertTrue(inspect.iscoroutinefunction(getattr(DisplayBase, meth)), meth)
+            self.assertTrue(inspect.iscoroutinefunction(getattr(LGWebOSDisplay, meth)), meth)
 
 
 class NoneBackendTests(unittest.IsolatedAsyncioTestCase):
@@ -392,6 +394,9 @@ class ProfileTests(unittest.TestCase):
         edid = EDIDInfo(manufacturer="HPN", product_code=0x1234, model="OMEN 27qs")
         self.assertIs(best_match(generic + [p], edid), p)  # more specific wins
         self.assertIs(best_match(generic + [p], EDIDInfo(manufacturer="DEL")), generic[0])
+        star = parse_profile({"name": "any", "match": {"model": "*"}})
+        self.assertEqual(star.match.specificity, 0)  # a bare wildcard doesn't outrank the generic profile
+        self.assertIs(best_match(generic + [star], EDIDInfo(model="x")), generic[0])
 
     def test_errors(self):
         for bad in (
@@ -402,6 +407,13 @@ class ProfileTests(unittest.TestCase):
             {"name": "x", "capabilities": {"teleport": True}},
             {"name": "x", "capabilities": {"standby": "no"}},
             {"name": "x", "match": "HPN"},
+            {"name": "x", "schema": True},
+            {"name": "x", "schema": 1.0},
+            {"name": "x", "match": {"manufacturer": 123}},
+            {"name": "x", "vcp": {"brightness": {"code": 0x10, "min": 50, "max": 50}}},
+            {"name": "x", "ddc": {"retries": 5000}},
+            {"name": "x", "capabilities": {"standby": True}},
+            {"name": "x", "capabilities": {"notify": True}},
         ):
             with self.assertRaises(ProfileError, msg=bad):
                 parse_profile(bad)
@@ -435,6 +447,123 @@ class CliGateTests(unittest.TestCase):
         self.assertIn("backend = 'none'", out.call_args[0][0])
         self.assertFalse(cli._tv_disabled_by_backend(cfg_with("auto", "")))  # old "No TV configured" path
         self.assertFalse(cli._tv_disabled_by_backend(cfg_with("auto", "192.0.2.1")))
+        with mock.patch("builtins.print"):
+            self.assertTrue(cli._tv_disabled_by_backend(cfg_with("none", "")))  # explicit none, no ip
+
+    def test_status_with_explicit_none_succeeds(self):
+        from lumitron_host import cli
+
+        with mock.patch("builtins.print"), mock.patch.object(cli.urllib.request, "urlopen", side_effect=OSError):
+            self.assertEqual(asyncio.run(cli._run_status(cfg_with("none", ""))), 0)
+
+
+class FakeWriter:
+    def __init__(self):
+        self.data = b""
+
+    def write(self, b):
+        self.data += b
+
+    async def drain(self):
+        return None
+
+    def close(self):
+        return None
+
+    async def wait_closed(self):
+        return None
+
+    def is_closing(self):
+        return False
+
+    def get_extra_info(self, *_a, **_kw):
+        return None
+
+
+class VolumeDisplay(FakeDisplay):
+    async def set_volume(self, level, timeout_s=2.0):
+        self.calls.append(f"set_volume:{level}")
+
+    async def set_mute(self, muted, timeout_s=2.0):
+        self.calls.append(f"set_mute:{muted}")
+
+    async def get_input(self, timeout_s=2.0):
+        self.calls.append("get_input")
+        return "com.webos.app.hdmi2"
+
+
+class DaemonHttpAndInputTests(unittest.IsolatedAsyncioTestCase):
+    daemon = DaemonGatingTests.daemon
+
+    async def http(self, d, target: str) -> tuple[str, dict]:
+        reader = asyncio.StreamReader()
+        reader.feed_data(f"GET {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        reader.feed_eof()
+        w = FakeWriter()
+        await d._handle_http_client(reader, w)
+        head, _, body = w.data.decode().partition("\r\n\r\n")
+        return head.splitlines()[0], json.loads(body)
+
+    async def test_tv_endpoints_answer_409_without_capability(self):
+        d = self.daemon(NoneDisplay())
+        for target in ("/tv/volume?level=5", "/tv/mute?muted=1", "/tv/standby"):
+            line, body = await self.http(d, target)
+            self.assertIn("409", line, target)
+            self.assertEqual(body, {"error": "unsupported", "backend": "none"})
+
+    async def test_tv_volume_goes_through_display(self):
+        disp = VolumeDisplay({Capability.VOLUME})
+        d = self.daemon(disp)
+        d.tv_volume = d.tv_muted = None
+        line, body = await self.http(d, "/tv/volume?level=150")
+        self.assertIn("200", line)
+        self.assertEqual(body, {"volume": 100})
+        await self.http(d, "/tv/mute?muted=0")
+        self.assertEqual(disp.calls, ["set_volume:100", "set_mute:False"])
+        line, _ = await self.http(d, "/tv/standby")  # volume-only display: no standby
+        self.assertIn("409", line)
+
+    async def test_input_aware_reads_input_only_with_input_read(self):
+        for caps, expect_calls, expect in (
+            ({Capability.PANEL_BLANK, Capability.INPUT_READ}, ["get_input"], False),  # on HDMI_2, pc is HDMI_1
+            ({Capability.PANEL_BLANK}, [], True),
+        ):
+            disp = VolumeDisplay(caps)
+            d = self.daemon(disp)
+            d.cfg.power.input_aware = True
+            d.cfg.tv = TVConfig(ip="192.0.2.1", pc_input="HDMI_1")
+            self.assertEqual(await d._should_affect_tv(), expect)
+            self.assertEqual(disp.calls, expect_calls)
+
+    async def test_alert_toasts_with_notify(self):
+        disp = FakeDisplay({Capability.NOTIFY})
+        d = self.daemon(disp)
+        d.get_presence_info = lambda: {"present": False, "presence": "away"}
+
+        async def desktop(title, body):
+            return None
+
+        d._send_desktop_notification = desktop
+        self.assertEqual((await d._send_smart_alert("hi"))["channels"], ["desktop", "tv_toast"])
+        self.assertEqual(disp.calls, ["notify"])
+
+    async def test_no_webos_loop_for_other_backends(self):
+        d = self.daemon(NoneDisplay())
+        d.cfg.tv = TVConfig(ip="192.0.2.1")  # even with a TV ip, backend none opens no socket
+        with mock.patch("lumitron_host.daemon.WebOSClient") as client:
+            await d._tv_connection_loop()
+        client.assert_not_called()
+
+
+class RegisterBackendTests(unittest.TestCase):
+    def test_register_and_select(self):
+        from lumitron_host.displays import registry
+
+        self.addCleanup(registry._BACKENDS.pop, "fake", None)
+        register_backend(" Fake ", lambda cfg, **kw: FakeDisplay({Capability.BRIGHTNESS}))
+        self.assertIn("fake", available_backends())
+        d = create_display(cfg_with("fake", ""), transport=object())
+        self.assertEqual(d.capabilities, frozenset({Capability.BRIGHTNESS}))
 
 
 if __name__ == "__main__":

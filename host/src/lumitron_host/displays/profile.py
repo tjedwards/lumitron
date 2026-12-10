@@ -83,10 +83,11 @@ class ProfileMatch:
 
     @property
     def specificity(self) -> int:
-        return sum(1 for v in (self.manufacturer, self.model, self.product_code) if v not in ("", None))
+        model = self.model.strip().rstrip("*")  # a bare "*" is a wildcard, not a constraint
+        return sum(1 for v in (self.manufacturer.strip(), model, self.product_code) if v not in ("", None))
 
     def matches(self, edid: EDIDInfo) -> bool:
-        if self.manufacturer and self.manufacturer.upper() != edid.manufacturer.strip().upper():
+        if self.manufacturer.strip() and self.manufacturer.strip().upper() != edid.manufacturer.strip().upper():
             return False
         if self.product_code is not None and self.product_code != edid.product_code:
             return False
@@ -164,6 +165,22 @@ def _int(v: Any, where: str, lo: int = 0, hi: int = 0xFFFF) -> int:
     return v
 
 
+def _str(v: Any, where: str) -> str:
+    if not isinstance(v, str):
+        raise ProfileError(f"{where}: expected a string, got {v!r}")
+    return v.strip()
+
+
+# Capabilities a DDC/CI profile can switch on, and the [vcp.*] table each one needs.
+_DDC_CAPABILITY_TABLES: dict[Capability, str] = {
+    Capability.BRIGHTNESS: "brightness",
+    Capability.INPUT_READ: "input",
+    Capability.INPUT_SWITCH: "input",
+    Capability.STANDBY: "power",
+}
+_DDC_TIMING_LIMITS = {"retries": 10}  # others are milliseconds, 0..60000
+
+
 def _table(raw: dict[str, Any], key: str, where: str) -> dict[str, Any] | None:
     v = raw.get(key)
     if v is None:
@@ -175,7 +192,7 @@ def _table(raw: dict[str, Any], key: str, where: str) -> dict[str, Any] | None:
 
 def parse_profile(raw: dict[str, Any]) -> DisplayProfile:
     schema = raw.get("schema", SCHEMA_VERSION)
-    if schema != SCHEMA_VERSION:
+    if isinstance(schema, bool) or not isinstance(schema, int) or schema != SCHEMA_VERSION:
         raise ProfileError(f"unsupported profile schema {schema!r} (expected {SCHEMA_VERSION})")
     name = raw.get("name")
     if not isinstance(name, str) or not name.strip():
@@ -184,15 +201,15 @@ def parse_profile(raw: dict[str, Any]) -> DisplayProfile:
     m = _table(raw, "match", "") or {}
     pc = m.get("product_code")
     match = ProfileMatch(
-        manufacturer=str(m.get("manufacturer", "")).strip(),
-        model=str(m.get("model", "")).strip(),
+        manufacturer=_str(m.get("manufacturer", ""), "match.manufacturer"),
+        model=_str(m.get("model", ""), "match.model"),
         product_code=None if pc is None else _int(pc, "match.product_code"),
     )
 
     d = _table(raw, "ddc", "") or {}
     defaults = DDCTiming()
     ddc = DDCTiming(**{
-        k: _int(d.get(k, getattr(defaults, k)), f"ddc.{k}", 0, 60_000)
+        k: _int(d.get(k, getattr(defaults, k)), f"ddc.{k}", 0, _DDC_TIMING_LIMITS.get(k, 60_000))
         for k in ("min_interval_ms", "ack_delay_ms", "retries", "retry_delay_ms", "debounce_ms")
     })
 
@@ -206,6 +223,8 @@ def parse_profile(raw: dict[str, Any]) -> DisplayProfile:
             min=_int(b.get("min", 0), "vcp.brightness.min"),
             max=None if mx is None else _int(mx, "vcp.brightness.max"),
         )
+        if brightness.max is not None and brightness.min >= brightness.max:
+            raise ProfileError("vcp.brightness: min must be below max")
     if (i := _table(vcp, "input", "vcp.")) is not None:
         values = i.get("values", {})
         if not isinstance(values, dict):
@@ -234,6 +253,12 @@ def parse_profile(raw: dict[str, Any]) -> DisplayProfile:
             raise ProfileError(f"capabilities.{k}: unknown capability") from None
         if not isinstance(v, bool):
             raise ProfileError(f"capabilities.{k}: expected true/false")
+        if v:
+            table = _DDC_CAPABILITY_TABLES.get(cap)
+            if table is None:
+                raise ProfileError(f"capabilities.{k}: not something DDC/CI can do")
+            if _table(vcp, table, "vcp.") is None:
+                raise ProfileError(f"capabilities.{k} = true needs a [vcp.{table}] table")
         overrides[cap] = v
 
     return DisplayProfile(

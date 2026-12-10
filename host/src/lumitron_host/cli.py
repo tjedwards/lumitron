@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .config import DEFAULT_CONFIG_PATH, AppConfig
 from .daemon import LGC6Daemon
-from .displays import resolve_backend_name
+from .displays import available_backends, resolve_backend_name
 from .kde import DisplayManager, PowerInhibitor
 from .migrate import config_stranded, migrate_install, migrate_user_dirs, stop_old_service
 from .webos import (
@@ -50,8 +50,11 @@ def _install_desktop_entry(src: Path, dst_dir: Path, exe: Path) -> Path:
 
 
 def _tv_disabled_by_backend(cfg: AppConfig) -> bool:
-    """[tv] ip is set but [display] backend selects something else: say so (auto + empty ip keeps the old path)."""
-    if not cfg.tv.configured or resolve_backend_name(cfg) == "lg_webos":
+    """[display] backend selects something other than the TV: say so (auto + empty ip keeps the old path)."""
+    if resolve_backend_name(cfg) == "lg_webos":
+        return False
+    requested = (cfg.display.backend or "").strip().lower()
+    if not cfg.tv.configured and requested not in available_backends():  # auto (or unknown -> auto)
         return False
     print(f"TV control is off: [display] backend = {cfg.display.backend!r} in {cfg.config_path}.")
     return True

@@ -18,7 +18,7 @@ Capability split (roadmap section 0, "Displays"):
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any, ClassVar, Protocol, TypedDict, runtime_checkable
+from typing import Any, Protocol, TypedDict, runtime_checkable
 
 
 class Capability(StrEnum):
@@ -97,7 +97,7 @@ class DisplayBase:
     capability (see `CAPABILITY_METHODS`).
     """
 
-    name: ClassVar[str] = "base"
+    name: str = "base"
     capabilities: frozenset[Capability] = frozenset()
 
     def has(self, cap: Capability) -> bool:
