@@ -31,10 +31,11 @@ QtObject {
     readonly property var clockItem: ({ "name": "clock", "title": "Clock", "kind": "overlay", "isOverlay": true,
                                         "thumb": "lumitron_assets/clock.png", "color": "#ffaa5a" })
     // the scene on the panel now (or the one it is switching to): the clock's "this scene" layer
-    // (not the hidden full-screen "clock" scene, which hides the overlay)
+    // (not the hidden full-screen "clock" scene, which hides the overlay, nor the hidden
+    // share-code "picture" scene, which isn't in the scene list)
     readonly property string playingScene: {
         var s = switching.status === "switching" && switching.target ? switching.target : (reported.scene || st.selection || "");
-        return s === "clock" ? "" : s;
+        return (s === "clock" || s === "picture") ? "" : s;
     }
     readonly property var inspected: inspectedKey === "overlay:clock" ? clockItem
         : (scenes.find((s) => s.name === inspectedKey) || scenes[0] || null)
