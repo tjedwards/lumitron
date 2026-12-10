@@ -25,7 +25,8 @@
           "screen",
           "clock",
           "mouse",
-          "blank"
+          "blank",
+          "picture"
         ],
         "rail": "main",
         "budget_ma": 2096,
@@ -45,6 +46,7 @@
         "presence": null,
         "led": "ok",
         "manual_dim": null,
+        "picture": null,
         "ok": true,
         "id": 1,
         "v": 1
@@ -72,7 +74,8 @@
           "screen",
           "clock",
           "mouse",
-          "blank"
+          "blank",
+          "picture"
         ],
         "rail": "main",
         "budget_ma": 2096,
@@ -92,6 +95,7 @@
         "presence": null,
         "led": "ok",
         "manual_dim": null,
+        "picture": null,
         "ok": true,
         "id": 2,
         "v": 1
@@ -326,6 +330,34 @@
         "v": 1,
         "ok": false,
         "error": "unknown cmd"
+      }
+    },
+    {
+      "name": "picture_dismiss",
+      "request": {
+        "id": 19,
+        "cmd": "picture",
+        "action": "dismiss"
+      },
+      "reply": {
+        "picture": null,
+        "ok": true,
+        "id": 19,
+        "v": 1
+      }
+    },
+    {
+      "name": "picture_replay_none",
+      "request": {
+        "id": 20,
+        "cmd": "picture",
+        "action": "replay"
+      },
+      "reply": {
+        "ok": false,
+        "error": "no picture",
+        "id": 20,
+        "v": 1
       }
     },
     {

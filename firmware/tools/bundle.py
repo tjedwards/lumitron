@@ -59,6 +59,7 @@ SCENE_MODULES = [
     "demo_screenshot.py",
     "demo_clock.py",
     "demo_mouse.py",
+    "lumitron_picture.py",   # the hidden `picture` scene (share codes); also imported by lumitron_control
 ]
 
 BUNDLE_MODULES = RUNTIME_MODULES + SCENE_MODULES

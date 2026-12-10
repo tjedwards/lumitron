@@ -138,8 +138,12 @@ class ProtocolFixtureTests(unittest.TestCase):
             client = LumitronClient(tcp_port=port)
             replies = []
             for c in cases:
-                body = json.dumps(c["body"]).encode() if "body" in c else None
-                replies.append(await client.tcp_command("127.0.0.1", c["header"]["cmd"], body))
+                if "body_hex" in c:      # binary body (show_picture)
+                    body = bytes.fromhex(c["body_hex"])
+                else:
+                    body = json.dumps(c["body"]).encode() if "body" in c else None
+                extra = {k: v for k, v in c["header"].items() if k != "cmd"}
+                replies.append(await client.tcp_command("127.0.0.1", c["header"]["cmd"], body, extra=extra))
             server.close()
             await server.wait_closed()
             return seen, replies
@@ -150,8 +154,22 @@ class ProtocolFixtureTests(unittest.TestCase):
             if "body" in c:
                 expect["len"] = len(body)
                 self.assertEqual(json.loads(body), c["body"], c["name"])
+            if "body_hex" in c:
+                expect["len"] = len(body)
+                self.assertEqual(body.hex(), c["body_hex"], c["name"])
             self.assertEqual(hdr, expect, c["name"])
             self.assertEqual(reply, c["reply"], c["name"])
+
+    def test_show_picture_bodies_are_sharecode_bodies(self):
+        """The firmware's show_picture fixtures are format-1 bodies the host codec accepts."""
+        from lumitron_host import sharecode
+
+        for c in _load("tcp_5008.json")["cases"]:
+            if c["header"].get("cmd") == "show_picture":
+                with self.subTest(c["name"]):
+                    pic = sharecode.parse_body(bytes.fromhex(c["body_hex"]), explicit_only=True)
+                    self.assertEqual(sharecode.wire_body(pic).hex(), c["body_hex"])
+                    self.assertIn(c["header"]["fmt"], (sharecode.VERSION, 2))   # 2: the "unknown fmt" case
 
 
 if __name__ == "__main__":

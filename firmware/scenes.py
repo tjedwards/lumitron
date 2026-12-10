@@ -5,8 +5,9 @@ Each entry:
   module          Python module with `async def run(ctx)` (and TITLE / FRAME_MS / BRIGHTNESS)
   params          default ctx.params
   title           short display name for the PC manager (names stay the keys)
-  kind            "ambient" (plays on its own), "clock" (shows the time), or "live" (only
-                  meaningful while the PC streams to it: screen mirror, mouse)
+  kind            "ambient" (plays on its own), "clock" (shows the time), "live" (only
+                  meaningful while the PC streams to it: screen mirror, mouse), or "notify"
+                  (hidden: started by a command, never selectable; left out of the catalogue)
   max_brightness  scene's internally tuned maximum brightness (100 % on the slider;
                   matches the scene module's BRIGHTNESS constant)
   hdr             True if the scene drives HDR highlights above the normal LUT peak
@@ -49,6 +50,11 @@ SCENES = {
     "blank": {
         "module": "scenes", "params": {}, "title": "Blank", "kind": "ambient",
         "max_brightness": 0.0, "hdr": False, "needs_pc": False,
+    },
+    # Hidden: played only by TCP `show_picture` (share codes); not in the `scenes` catalogue
+    "picture": {
+        "module": "lumitron_picture", "params": {}, "title": "Picture", "kind": "notify",
+        "max_brightness": 0.15, "hdr": False, "needs_pc": False,
     },
 }
 

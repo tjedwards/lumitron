@@ -357,7 +357,7 @@ class Coordinator:
                 if sc is not None:
                     if not isinstance(sc, str):
                         return "selection.scene must be a string"
-                    if sc not in scenes.SCENES:
+                    if sc not in scenes.SCENES or scenes.SCENES[sc].get("kind") == "notify":
                         return "unknown scene in selection"
                 err = self._validate_overlays(sel.get("overlays"))
                 if err:
