@@ -331,7 +331,7 @@ class DaemonGatingTests(unittest.IsolatedAsyncioTestCase):
         d.get_presence_info = lambda: {"present": False, "presence": "away"}
 
         async def desktop(title, body):
-            return None
+            return True  # oslayer Notifier contract: True when a desktop channel exists
 
         d._send_desktop_notification = desktop
         self.assertEqual((await d._send_smart_alert("hi"))["channels"], ["desktop"])
@@ -541,7 +541,7 @@ class DaemonHttpAndInputTests(unittest.IsolatedAsyncioTestCase):
         d.get_presence_info = lambda: {"present": False, "presence": "away"}
 
         async def desktop(title, body):
-            return None
+            return True  # oslayer Notifier contract: True when a desktop channel exists
 
         d._send_desktop_notification = desktop
         self.assertEqual((await d._send_smart_alert("hi"))["channels"], ["desktop", "tv_toast"])

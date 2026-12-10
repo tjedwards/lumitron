@@ -1,11 +1,25 @@
 """Only the current owner of org.freedesktop.login1 may trigger the sleep / shutdown path."""
 
 import asyncio
+import sys
 import unittest
 
-from dbus_fast import Message, MessageType
+from lumitron_host.daemon import LGC6Daemon
 
-from lumitron_host.daemon import LOGIND_MANAGER, LOGIND_PATH, LGC6Daemon, logind_owner_change, logind_signal
+LINUX = sys.platform.startswith("linux")
+linux_only = unittest.skipUnless(LINUX, "logind / D-Bus (Linux adapter)")
+if LINUX:
+    from dbus_fast import Message, MessageType
+
+    from lumitron_host.oslayer.linux.power import (
+        LOGIND_MANAGER,
+        LOGIND_PATH,
+        LogindPowerEvents,
+        logind_owner_change,
+        logind_signal,
+    )
+else:  # the logind classes are skipped; keep the module importable
+    LOGIND_MANAGER, LOGIND_PATH = "org.freedesktop.login1.Manager", "/org/freedesktop/login1"
 
 OWNER = ":1.7"
 
@@ -21,6 +35,7 @@ def owner_changed(name="org.freedesktop.login1", new=":1.99", sender="org.freede
                    body=[name, OWNER, new])
 
 
+@linux_only
 class LogindSignal(unittest.TestCase):
     def test_genuine_signals_from_the_owner(self):
         self.assertEqual(logind_signal(signal("PrepareForSleep"), OWNER), "PrepareForSleep")
@@ -41,6 +56,7 @@ class LogindSignal(unittest.TestCase):
         self.assertIsNone(logind_signal(signal(body=()), OWNER))
 
 
+@linux_only
 class LogindOwnerChange(unittest.TestCase):
     def test_new_and_released_owner(self):
         self.assertEqual(logind_owner_change(owner_changed(new=":1.99")), ":1.99")
@@ -52,6 +68,7 @@ class LogindOwnerChange(unittest.TestCase):
         self.assertIsNone(logind_owner_change(signal()))
 
 
+@linux_only
 class HelperEdges(unittest.TestCase):
     def test_empty_owner_non_signal_and_well_known_sender(self):
         self.assertIsNone(logind_signal(signal(), ""))
@@ -66,11 +83,12 @@ class HelperEdges(unittest.TestCase):
         self.assertIsNone(logind_owner_change(msg))
 
 
+@linux_only
 class HandlerLifecycle(unittest.IsolatedAsyncioTestCase):
-    """`_handle_system_msg` across a logind restart: :1.7 -> gone -> :1.99."""
+    """`LogindPowerEvents._handle_system_msg` across a logind restart: :1.7 -> gone -> :1.99."""
 
     async def asyncSetUp(self):
-        self.d = LGC6Daemon.__new__(LGC6Daemon)  # no config, buses or TV: only the handler is under test
+        self.d = LogindPowerEvents(None)  # no buses: only the handler is under test
         self.d._logind_owner, self.d._logind_owner_seen = OWNER, False
         self.calls = []
 
@@ -80,7 +98,7 @@ class HandlerLifecycle(unittest.IsolatedAsyncioTestCase):
         async def shutdown(v):
             self.calls.append(("shutdown", v))
 
-        self.d._on_prepare_for_sleep, self.d._on_prepare_for_shutdown = sleep, shutdown
+        self.d._on_sleep, self.d._on_shutdown = sleep, shutdown
 
     async def deliver(self, msg):
         self.d._handle_system_msg(msg)

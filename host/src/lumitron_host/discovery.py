@@ -1,16 +1,16 @@
 """Shared LAN discovery helpers for Lumitron panels (unicast, ufw-friendly).
 
 Broadcast replies get dropped by ufw, so panels are found with unicast probes:
-first to the neighbours already in /proc/net/arp, then (when nothing answered)
-with a paced sweep of the local /24. A unicast request creates the conntrack
-entry that lets the panel's reply back in.
+first to the neighbours the OS already knows (``oslayer.current().lan.neighbour_ips()``:
+/proc/net/arp on Linux), then (when nothing answered) with a paced sweep of the
+local /24. A unicast request creates the conntrack entry that lets the panel's
+reply back in. Everything here is portable (no /proc, no hard-coded gateway).
 """
 
 from __future__ import annotations
 
 import asyncio
 import socket
-from pathlib import Path
 from typing import Callable, Iterable
 
 
@@ -27,24 +27,11 @@ def local_ipv4() -> str:
         return ""
 
 
-def read_arp_peers() -> list[str]:
-    """Read active LAN neighbor IPv4 addresses from /proc/net/arp (zero subprocesses)."""
-    ips: list[str] = []
-    try:
-        lines = Path("/proc/net/arp").read_text(encoding="utf-8").splitlines()
-        for line in lines[1:]:
-            parts = line.split()
-            if len(parts) < 4:
-                continue
-            ip, _hw_type, flags, mac = parts[0], parts[1], parts[2], parts[3]
-            if flags == "0x0" or mac == "00:00:00:00:00:00":
-                continue
-            if ip.startswith("127.") or ip.endswith(".255"):
-                continue
-            ips.append(ip)
-    except Exception:
-        pass
-    return ips
+def neighbour_ips() -> list[str]:
+    """LAN neighbours the OS already knows (ARP / neighbour cache); [] where unsupported."""
+    from . import oslayer
+
+    return oslayer.current().lan.neighbour_ips()
 
 
 def is_broadcast_or_auto(host: str) -> bool:

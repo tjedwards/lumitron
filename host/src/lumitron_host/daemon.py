@@ -6,26 +6,19 @@ import asyncio
 import json
 import logging
 import math
-import os
-import signal
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from dbus_fast import BusType, Message, MessageType
-from dbus_fast.aio import MessageBus
-
-from .audio import AudioManager, merge_sinks_with_config
-from .bluetooth import BluetoothManager
+from . import oslayer
+from .audio_sinks import merge_sinks_with_config
 from .lumitron import LumitronController, LumitronSuspended, Inputs
 from .lumitron_config import ConfigUnreadable
 from .config import AppConfig
-from .kde import DisplayManager, PowerInhibitor, activate_window_by_caption, install_kwin_corner_script
-from .mouse import MouseTracker, wait_for_pointer_activity
 from . import ui
+from .oslayer.base import DelayLock, IdleMonitor, KeepAwake, PowerEvents, ScreenLockMonitor
 from .screen import ScreenMirror
-from .wayland_idle import WaylandIdleMonitor
 from .displays import Capability, create_display
 from .displays.lg_webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down
 
@@ -41,45 +34,9 @@ HTTP_STATUS = {
     500: "500 Internal Server Error", 503: "503 Service Unavailable",
 }
 
-DBUS_NAME = "org.freedesktop.DBus"
-LOGIND_NAME = "org.freedesktop.login1"
-LOGIND_PATH = "/org/freedesktop/login1"
-LOGIND_MANAGER = "org.freedesktop.login1.Manager"
-LOGIND_SIGNALS = ("PrepareForSleep", "PrepareForShutdown")
-
-
-def logind_signal(msg: Message, owner: str | None) -> str | None:
-    """The member of a genuine logind PrepareForSleep / PrepareForShutdown signal, else None.
-
-    Any local process can emit a signal with logind's interface and path, so only the current
-    owner (unique name) of org.freedesktop.login1 is trusted; with no known owner nothing is.
-    """
-    if (
-        owner
-        and msg.message_type == MessageType.SIGNAL
-        and msg.sender == owner
-        and msg.path == LOGIND_PATH
-        and msg.interface == LOGIND_MANAGER
-        and msg.member in LOGIND_SIGNALS
-        and msg.body
-    ):
-        return msg.member
-    return None
-
-
-def logind_owner_change(msg: Message) -> str | None:
-    """logind's new unique name from a NameOwnerChanged signal ("" = gone), or None if not one."""
-    if (
-        msg.message_type == MessageType.SIGNAL
-        and msg.sender == DBUS_NAME
-        and msg.path == "/org/freedesktop/DBus"
-        and msg.interface == DBUS_NAME
-        and msg.member == "NameOwnerChanged"
-        and len(msg.body) == 3
-        and msg.body[0] == LOGIND_NAME
-    ):
-        return msg.body[2]
-    return None
+async def wait_for_pointer_activity(min_travel: int = 12) -> bool:
+    """Block until the pointer moves / clicks (False at once if no pointer can be read)."""
+    return await oslayer.current().wait_for_pointer_activity(min_travel)
 
 
 def _no_nan(name: str) -> Any:
@@ -115,6 +72,11 @@ async def _drain_stderr(proc: asyncio.subprocess.Process, label: str) -> None:
         pass  # pipe closed under us when the child is killed
 
 
+def _error_status(e: Exception, default: str = "500 Internal Server Error") -> str:
+    """HTTP status line for a failed route: 501 when this OS doesn't support the feature."""
+    return "501 Not Implemented" if isinstance(e, NotImplementedError) else default
+
+
 def _for_s(data: dict[str, Any]) -> float | None:
     """``for_s`` from a JSON body: absent / null = until cleared, else seconds > 0."""
     v = data.get("for_s")
@@ -128,26 +90,28 @@ def _for_s(data: dict[str, Any]) -> float | None:
 class LGC6Daemon:
     def __init__(self, cfg: AppConfig):
         self.cfg = cfg
-        self.session_bus: MessageBus | None = None
-        self.system_bus: MessageBus | None = None
-        self.display_mgr = DisplayManager(cfg.corner.dim_percent)
-        self.audio_mgr = AudioManager()
-        self.bt_mgr = BluetoothManager()
-        self.mouse_tracker = MouseTracker(cfg.mouse)
+        self.os = oslayer.current()
+        self.power: PowerEvents | None = None
+        self.lock_monitor: ScreenLockMonitor | None = None
+        self.notifier = self.os.notifier()
+        self.display_mgr = self.os.display_dimmer(cfg.corner.dim_percent)
+        self.audio_mgr = self.os.audio()
+        self.bt_mgr = self.os.bluetooth()
+        self.mouse_tracker = self.os.pointer_tracker(cfg.mouse)
         self.screen_mirror = ScreenMirror(
             cfg.screen,
             on_select_start=self._on_screen_select_start,
             notify=self._send_desktop_notification,
         )
         self.lumitron = LumitronController(self._lumitron_inputs)
-        self.inhibitor: PowerInhibitor | None = None
+        self.inhibitor: KeepAwake | None = None
 
-        self._sleep_delay_fd: int | None = None
-        self._shutdown_delay_fd: int | None = None
+        self._sleep_delay: DelayLock | None = None
+        self._shutdown_delay: DelayLock | None = None
         self._http_server: asyncio.AbstractServer | None = None
         self._stop_event = asyncio.Event()
         self._lock_timer_task: asyncio.Task[None] | None = None
-        self._idle_monitor: WaylandIdleMonitor | None = None
+        self._idle_monitor: IdleMonitor | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self._tv_conn_task: asyncio.Task[None] | None = None
         self._popup_proc: asyncio.subprocess.Process | None = None
@@ -426,79 +390,37 @@ class LGC6Daemon:
                 self.panel_off_reason = None
             return ok
 
-    # --- systemd-logind Delay Inhibitor & Suspend/Shutdown ---
-
-    async def _inhibit_delay(self, what: str, why: str) -> int | None:
-        """Take a logind delay inhibitor; returns its fd (closing it releases the lock)."""
-        if not self.system_bus:
-            return None
-        try:
-            reply = await self.system_bus.call(
-                Message(
-                    destination="org.freedesktop.login1",
-                    path="/org/freedesktop/login1",
-                    interface="org.freedesktop.login1.Manager",
-                    member="Inhibit",
-                    signature="ssss",
-                    body=[what, "LG C6 Integration", why, "delay"],
-                )
-            )
-            if reply and reply.message_type == MessageType.METHOD_RETURN and reply.unix_fds:
-                fd = int(reply.unix_fds[0])
-                logger.debug("Acquired systemd %s delay lock (fd=%d)", what, fd)
-                return fd
-        except Exception as e:
-            logger.warning("Could not acquire systemd %s delay lock: %s", what, e)
-        return None
+    # --- Sleep / Shutdown (logind on Linux) and their delay locks ---
 
     @staticmethod
-    def _close_fd(fd: int | None, what: str) -> None:
-        if fd is not None:
-            try:
-                os.close(fd)
-                logger.debug("Released systemd %s delay lock", what)
-            except OSError:
-                pass
+    def _release(lock: DelayLock | None) -> None:
+        if lock is not None:
+            lock.release()
 
     async def _acquire_sleep_delay_lock(self) -> None:
-        if self._sleep_delay_fd is None:
-            self._sleep_delay_fd = await self._inhibit_delay(
+        if self._sleep_delay is None and self.power is not None:
+            self._sleep_delay = await self.power.acquire_delay(
                 "sleep", "Put the TV into standby and Lumitron on USB power before suspend"
             )
 
     def _release_sleep_delay_lock(self) -> None:
-        self._close_fd(self._sleep_delay_fd, "sleep")
-        self._sleep_delay_fd = None
+        self._release(self._sleep_delay)
+        self._sleep_delay = None
 
     async def _acquire_shutdown_delay_lock(self) -> None:
-        if self._shutdown_delay_fd is None:
-            self._shutdown_delay_fd = await self._inhibit_delay(
+        if self._shutdown_delay is None and self.power is not None:
+            self._shutdown_delay = await self.power.acquire_delay(
                 "shutdown", "Put Lumitron on USB power before shutdown"
             )
 
     def _release_shutdown_delay_lock(self) -> None:
-        self._close_fd(self._shutdown_delay_fd, "shutdown")
-        self._shutdown_delay_fd = None
+        self._release(self._shutdown_delay)
+        self._shutdown_delay = None
 
     async def _is_system_shutting_down(self) -> bool:
-        if not self.system_bus:
+        if self.power is None:
             return False
-        try:
-            reply = await self.system_bus.call(
-                Message(
-                    destination="org.freedesktop.login1",
-                    path="/org/freedesktop/login1",
-                    interface="org.freedesktop.DBus.Properties",
-                    member="Get",
-                    signature="ss",
-                    body=["org.freedesktop.login1.Manager", "PreparingForShutdown"],
-                )
-            )
-            if reply and reply.message_type == MessageType.METHOD_RETURN and reply.body:
-                return bool(reply.body[0].value)
-        except Exception as e:
-            logger.debug("PreparingForShutdown check failed: %s", e)
-        return False
+        return await self.power.is_shutting_down()
 
     def _sync_mouse_pause(self) -> None:
         self.mouse_tracker.set_paused(self.screen_locked or self.suspending)
@@ -507,6 +429,11 @@ class LGC6Daemon:
     async def _set_mouse_streaming(self, want: bool) -> None:
         """Lumitron selection changed to / away from the mouse scene.
         Not saved to config.toml: the selection (lumitron.json) is the persisted state."""
+        if want and not self.os.caps.pointer:  # else NotImplementedError on every controller tick
+            if not getattr(self, "_mouse_unsupported_logged", False):
+                logger.info("Mouse streaming is not supported on %s; skipping", self.os.name)
+                self._mouse_unsupported_logged = True
+            return
         await self.mouse_tracker.set_enabled(want)
 
     async def _on_screen_select_start(self) -> None:
@@ -528,8 +455,8 @@ class LGC6Daemon:
             # begin_sleep() silences its control loop before anything else can run.
             self.lumitron.begin_sleep()
             lumitron_task = asyncio.create_task(self.lumitron.on_sleep("sleep"))
-            # Own this inhibitor fd: a quick PrepareForSleep(False) may take a new one meanwhile
-            delay_fd, self._sleep_delay_fd = self._sleep_delay_fd, None
+            # Own this delay lock: a quick PrepareForSleep(False) may take a new one meanwhile
+            delay, self._sleep_delay = self._sleep_delay, None
             self.suspending = True
             self._cancel_manual_off_wake_watch()
             self._sync_mouse_pause()
@@ -545,7 +472,7 @@ class LGC6Daemon:
                 logger.warning("Lumitron sleep event failed: %s", e)
             if self._tv:
                 await self._tv.close()
-            self._close_fd(delay_fd, "sleep")
+            self._release(delay)
         else:
             self.suspending = False
             self._sync_mouse_pause()
@@ -561,13 +488,13 @@ class LGC6Daemon:
     async def _on_prepare_for_shutdown(self, shutting_down: bool) -> None:
         if shutting_down:
             self.lumitron.begin_sleep()
-            delay_fd, self._shutdown_delay_fd = self._shutdown_delay_fd, None
+            delay, self._shutdown_delay = self._shutdown_delay, None
             logger.info("System shutting down (PrepareForShutdown=True)")
             try:
                 await self.lumitron.on_sleep("shutdown")
             except Exception as e:
                 logger.warning("Lumitron shutdown event failed: %s", e)
-            self._close_fd(delay_fd, "shutdown")
+            self._release(delay)
         else:
             logger.info("Shutdown cancelled (PrepareForShutdown=False)")
             self.lumitron.on_resume()
@@ -599,28 +526,19 @@ class LGC6Daemon:
             "parked_seconds": int(now - self.parked_since) if self.parked_since is not None else 0,
         }
 
-    async def _send_desktop_notification(self, title: str, body: str) -> None:
-        if not self.session_bus:
-            return
+    async def _send_desktop_notification(self, title: str, body: str) -> bool:
+        """True if this OS has a desktop notification channel (it never raises)."""
         try:
-            await self.session_bus.call(
-                Message(
-                    destination="org.freedesktop.Notifications",
-                    path="/org/freedesktop/Notifications",
-                    interface="org.freedesktop.Notifications",
-                    member="Notify",
-                    signature="susssasa{sv}i",
-                    body=["LG C6", 0, "video-display", title, body, [], {}, 5000],
-                )
-            )
+            return await self.notifier.notify(title, body)
         except Exception as e:
             logger.debug("Desktop notification failed: %s", e)
+            return False
 
     async def _send_smart_alert(self, message: str, wake: bool = False) -> dict[str, Any]:
         pinfo = self.get_presence_info()
         channels: list[str] = []
-        await self._send_desktop_notification("LG C6 Alert", message)
-        channels.append("desktop")
+        if await self._send_desktop_notification("LG C6 Alert", message):
+            channels.append("desktop")
         if not pinfo["present"]:
             if wake and self.panel_off_by_daemon:
                 await self._turn_panel_on("alert")
@@ -731,11 +649,15 @@ class LGC6Daemon:
         if self._idle_task:
             self._idle_task.cancel()
             self._idle_task = None
+        self._start_idle_monitor()
+
+    def _start_idle_monitor(self) -> None:
         if self.cfg.power.idle_screen_off_s > 0:
-            self._idle_monitor = WaylandIdleMonitor(
+            self._idle_monitor = self.os.idle_monitor(
                 timeout_ms=self.cfg.power.idle_screen_off_s * 1000,
                 on_idle=self._on_wayland_idle,
                 on_resume=self._on_wayland_resume,
+                poll_interval_s=self.cfg.power.idle_poll_interval_s,
             )
             self._idle_task = asyncio.create_task(self._idle_monitor.run())
 
@@ -790,7 +712,10 @@ class LGC6Daemon:
 
     async def _get_audio_state(self) -> dict[str, Any]:
         sinks, default_sink = await self.audio_mgr.list_sinks()
-        return merge_sinks_with_config(sinks, default_sink, self.cfg.audio)
+        return {
+            **merge_sinks_with_config(sinks, default_sink, self.cfg.audio),
+            "available": bool(getattr(self.audio_mgr, "available", True)),
+        }
 
     async def _update_audio_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         changed = False
@@ -1167,7 +1092,7 @@ class LGC6Daemon:
                     audio_state = await self._get_audio_state()
                     body = (json.dumps(audio_state) + "\n").encode("utf-8")
                 except Exception as e:
-                    status = "400 Bad Request" if isinstance(e, ValueError) else "500 Internal Server Error"
+                    status = _error_status(e, "400 Bad Request" if isinstance(e, ValueError) else "500 Internal Server Error")
                     body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
                 ctype = "application/json"
             elif path == "/audio/mute":
@@ -1189,7 +1114,7 @@ class LGC6Daemon:
                     audio_state = await self._get_audio_state()
                     body = (json.dumps(audio_state) + "\n").encode("utf-8")
                 except Exception as e:
-                    status = "500 Internal Server Error"
+                    status = _error_status(e)
                     body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
                 ctype = "application/json"
             elif path == "/audio/config":
@@ -1231,7 +1156,7 @@ class LGC6Daemon:
                         bt_state = await self.bt_mgr.get_state()
                     body = (json.dumps(bt_state) + "\n").encode("utf-8")
                 except Exception as e:
-                    status = "500 Internal Server Error"
+                    status = _error_status(e)
                     body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
                 ctype = "application/json"
             elif path == "/mouse":
@@ -1254,7 +1179,7 @@ class LGC6Daemon:
                         mouse_state = self.mouse_tracker.get_state()
                     body = (json.dumps(mouse_state) + "\n").encode("utf-8")
                 except Exception as e:
-                    status = "500 Internal Server Error"
+                    status = _error_status(e)
                     body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
                 ctype = "application/json"
             elif path == "/screen":
@@ -1348,6 +1273,8 @@ class LGC6Daemon:
                     "mouse": self.mouse_tracker.get_state(),
                     "screen": self.screen_mirror.get_state(),
                     "lumitron": self.lumitron.get_state(),
+                    "platform": self.os.name,
+                    "capabilities": self.os.caps._asdict(),
                 }
                 body = (json.dumps(payload) + "\n").encode("utf-8")
                 ctype = "application/json"
@@ -1467,7 +1394,7 @@ class LGC6Daemon:
 
         rc, _ = await run("systemctl", "--user", "is-active", "--quiet", LUMITRON_UI_UNIT)
         if rc == 0:
-            ok = await activate_window_by_caption(LUMITRON_UI_CAPTION)
+            ok = await self.os.activate_window(LUMITRON_UI_CAPTION)
             return 200, {"ok": True, "action": "activated" if ok else "running", "unit": LUMITRON_UI_UNIT}
         argv = ui.systemd_unit_argv(LUMITRON_UI_UNIT, "manager", ["--tab", tab] if tab else [])
         rc, err = await run(*argv)
@@ -1476,104 +1403,25 @@ class LGC6Daemon:
         logger.info("Started the Lumitron Manager (%s)", LUMITRON_UI_UNIT)
         return 200, {"ok": True, "action": "spawned", "unit": LUMITRON_UI_UNIT}
 
-    # --- D-Bus Setup & Main Lifecycle ---
+    # --- OS Setup & Main Lifecycle ---
 
-    def _handle_system_msg(self, msg: Message) -> None:
-        new_owner = logind_owner_change(msg)
-        if new_owner is not None:
-            logger.info("logind owner changed: %s -> %s", self._logind_owner, new_owner or "(none)")
-            self._logind_owner = new_owner or None
-            self._logind_owner_seen = True
-            return
-        member = logind_signal(msg, self._logind_owner)
-        if member == "PrepareForSleep":
-            asyncio.create_task(self._on_prepare_for_sleep(bool(msg.body[0])))
-        elif member == "PrepareForShutdown":
-            asyncio.create_task(self._on_prepare_for_shutdown(bool(msg.body[0])))
-        elif msg.message_type == MessageType.SIGNAL and msg.interface == LOGIND_MANAGER and msg.member in LOGIND_SIGNALS:
-            logger.warning("Ignored %s from %s (logind is %s)", msg.member, msg.sender, self._logind_owner)
-
-    async def _setup_dbus(self) -> None:
-        self.session_bus = await MessageBus(bus_type=BusType.SESSION).connect()
-        self.system_bus = await MessageBus(bus_type=BusType.SYSTEM, negotiate_unix_fd=True).connect()
-        self.bt_mgr.system_bus = self.system_bus
-        self.inhibitor = PowerInhibitor(self.cfg.corner, self.session_bus, self.system_bus)
-
-        await self.session_bus.call(
-            Message(
-                destination="org.freedesktop.DBus",
-                path="/org/freedesktop/DBus",
-                interface="org.freedesktop.DBus",
-                member="AddMatch",
-                signature="s",
-                body=["type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'"],
-            )
-        )
-
-        def _on_session_msg(msg: Message) -> None:
-            if (
-                msg.message_type == MessageType.SIGNAL
-                and msg.interface == "org.freedesktop.ScreenSaver"
-                and msg.member == "ActiveChanged"
-                and msg.body
-            ):
-                asyncio.create_task(self._on_screensaver_active_changed(bool(msg.body[0])))
-
-        self.session_bus.add_message_handler(_on_session_msg)
-
-        # Sleep / shutdown signals power the TV off and on, so trust only logind's current owner:
-        # track its unique name. The handler goes in first and NameOwnerChanged is matched before
-        # GetNameOwner, so a logind restart during startup is never missed or overwritten.
-        def _add_system_match(rule: str) -> Any:
-            return self.system_bus.call(
-                Message(
-                    destination=DBUS_NAME,
-                    path="/org/freedesktop/DBus",
-                    interface=DBUS_NAME,
-                    member="AddMatch",
-                    signature="s",
-                    body=[rule],
-                )
-            )
-
-        self._logind_owner = None
-        self._logind_owner_seen = False
-        self.system_bus.add_message_handler(self._handle_system_msg)
-        await _add_system_match(
-            f"type='signal',sender='{DBUS_NAME}',path='/org/freedesktop/DBus',interface='{DBUS_NAME}',"
-            f"member='NameOwnerChanged',arg0='{LOGIND_NAME}'"
-        )
-        reply = await self.system_bus.call(
-            Message(
-                destination=DBUS_NAME,
-                path="/org/freedesktop/DBus",
-                interface=DBUS_NAME,
-                member="GetNameOwner",
-                signature="s",
-                body=[LOGIND_NAME],
-            )
-        )
-        if self._logind_owner_seen:
-            pass  # a NameOwnerChanged received meanwhile is newer than this reply
-        elif reply.message_type == MessageType.METHOD_RETURN and reply.body:
-            self._logind_owner = reply.body[0]
-        else:
-            logger.warning("logind is not on the system bus; ignoring sleep/shutdown signals until it is")
-        for member in LOGIND_SIGNALS:
-            await _add_system_match(
-                f"type='signal',sender='{LOGIND_NAME}',path='{LOGIND_PATH}',"
-                f"interface='{LOGIND_MANAGER}',member='{member}'"
-            )
-
+    async def _setup_os(self) -> None:
+        """OS resources (Linux: session + system D-Bus), keep-awake, the lock watch, sleep/shutdown
+        events and their delay locks, in that order."""
+        await self.os.start()
+        self.inhibitor = self.os.keep_awake(self.cfg.corner)
+        self.lock_monitor = self.os.lock_monitor()
+        await self.lock_monitor.start(self._on_screensaver_active_changed)
+        self.power = self.os.power_events()
+        await self.power.start(self._on_prepare_for_sleep, self._on_prepare_for_shutdown)
         await self._acquire_sleep_delay_lock()
         await self._acquire_shutdown_delay_lock()
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, self._stop_event.set)
+        self.os.install_stop_handler(loop, self._stop_event.set)
 
-        await self._setup_dbus()
+        await self._setup_os()
 
         # The HTTP API serves the CLI, the Lumitron Manager and /status too: always on (loopback only)
         try:
@@ -1586,20 +1434,14 @@ class LGC6Daemon:
         except OSError as e:
             logger.error("Could not listen on 127.0.0.1:%d: %s", self.cfg.corner.http_port, e)
         if self.cfg.corner.enabled:
-            install_kwin_corner_script(self.cfg.corner, disable_legacy=True)
+            self.os.hot_corner().install(self.cfg.corner, disable_legacy=True)
 
         self._tv_conn_task = asyncio.create_task(self._tv_connection_loop())
 
         if self.cfg.power.wake_on_boot:
             asyncio.create_task(self._wake_tv("startup"))
 
-        if self.cfg.power.idle_screen_off_s > 0:
-            self._idle_monitor = WaylandIdleMonitor(
-                timeout_ms=self.cfg.power.idle_screen_off_s * 1000,
-                on_idle=self._on_wayland_idle,
-                on_resume=self._on_wayland_resume,
-            )
-            self._idle_task = asyncio.create_task(self._idle_monitor.run())
+        self._start_idle_monitor()
 
         # Mouse streaming follows the `mouse` scene selection (the controller calls this on changes)
         self.lumitron.on_mouse_want = self._set_mouse_streaming
@@ -1661,7 +1503,8 @@ class LGC6Daemon:
 
         self._release_sleep_delay_lock()
         self._release_shutdown_delay_lock()
-        if self.session_bus:
-            self.session_bus.disconnect()
-        if self.system_bus:
-            self.system_bus.disconnect()
+        if self.power:
+            await self.power.stop()
+        if self.lock_monitor:
+            await self.lock_monitor.stop()
+        await self.os.close()

@@ -587,9 +587,11 @@ class ConfigStore:
         except OSError:
             mode = 0o600  # it holds the panel token
         tmp = self.path.with_name(f".{self.path.name}.tmp-{os.getpid()}")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        # O_BINARY: on Windows a CRT fd opens in text mode and would write \r\n (breaking the sha)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), mode)
         try:
-            os.fchmod(fd, mode)  # a leftover tmp file keeps its old mode otherwise
+            if hasattr(os, "fchmod"):  # POSIX only; Windows has no file modes to keep
+                os.fchmod(fd, mode)  # a leftover tmp file keeps its old mode otherwise
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()

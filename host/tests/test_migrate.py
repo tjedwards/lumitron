@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,6 +7,10 @@ from pathlib import Path
 from lumitron_host import migrate
 
 
+LINUX_ONLY = unittest.skipUnless(sys.platform.startswith("linux"), "the lg-c6 migration is Linux-only (symlinks, systemd)")
+
+
+@LINUX_ONLY
 class MigrateDirsTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -53,6 +58,7 @@ class MigrateDirsTests(unittest.TestCase):
         self.assertFalse((self.home / ".config" / "lumitron").exists())
 
 
+@LINUX_ONLY
 class ConfigStrandedTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -86,6 +92,7 @@ class ConfigStrandedTests(unittest.TestCase):
         self.assertIsNone(migrate.config_stranded(self.home))
 
 
+@LINUX_ONLY
 class MigrateInstallTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from dbus_fast import MessageType, Variant
+if not sys.platform.startswith("linux"):
+    raise unittest.SkipTest("KDE ScreenBrightness over D-Bus (Linux adapter)")
 
-from lumitron_host import kde
-from lumitron_host.kde import DisplayManager
+from dbus_fast import MessageType, Variant  # noqa: E402
+
+from lumitron_host.oslayer.linux import kde  # noqa: E402
+from lumitron_host.oslayer.linux.kde import DisplayManager  # noqa: E402
 
 
 class FakeBus:
