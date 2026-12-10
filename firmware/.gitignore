@@ -1,0 +1,5 @@
+.micropico
+.vscode
+scratch/
+.attic/
+*.mpy

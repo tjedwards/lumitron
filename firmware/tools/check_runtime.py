@@ -1,0 +1,2488 @@
+#!/usr/bin/env python3
+"""
+tools/check_runtime.py -- Desktop regression checks for the shared runtime (no board needed).
+
+  python3 tools/check_runtime.py
+
+Checks, for every panel profile:
+  - demo_fire renders deterministically (same seed -> same output hash)
+  - the ACL keeps the lit-LED estimate inside the budget on the USB rail
+  - demo_mouse (scripted mouse input): deterministic, lit, within the USB budget,
+    closes its receiver; over real UDP it answers BPING with a plain BPONG,
+    counts mouse packets and frees its port when cancelled
+  - lumitron_time's DST handling across midnight and the March switch
+  - the status LED (lumitron_led): patterns, priority, byte order, the coordinator's states,
+    PC override / flash expiry, status_led_level, the `led` command
+  - Coordinator / control contract (Lumitron refactor Phase 1-2): single selection
+    playing forever, legacy config keys accepted+ignored (logged once), one-time
+    lumitron.json -> buddy_config.json fallback, play leases returning to selection on
+    expiry, `release` ending a lease immediately, no `usb_ok` gating on USB rail,
+    replace-mode `dim`, overlay leases restoring config, state shape, TCP `scenes` /
+    `check_config` / `put_config` / busy / token
+Exit code 0 = all passed.
+"""
+
+import asyncio
+import calendar
+import os
+import sys
+import time
+import types
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+os.environ["LUMITRON_HEADLESS"] = "1"
+
+import devices  # noqa: E402
+import lumitron_run  # noqa: E402
+import lumitron_time  # noqa: E402
+import demo_fire  # noqa: E402
+import demo_mouse  # noqa: E402
+from lumitron_power import Power  # noqa: E402
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("ok   " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def run_fire(profile, rail, frames=150, seed=7):
+    os.environ["LUMITRON_RAIL"] = rail
+    os.environ["LUMITRON_SEED"] = str(seed)
+    lumitron_run._NP = None  # fresh NeoPixel per profile
+    cfg = devices.get_device_config(profile)
+    ctx = lumitron_run.make_ctx("check", demo_fire.BRIGHTNESS, demo_fire.FRAME_MS, cfg=cfg, power=Power(cfg))
+    ctx.max_frames = frames
+    worst = [0.0]
+    budget = ctx.out.power.led_budget_ma()
+    orig = ctx.out.present
+
+    def present(raw=False):
+        r = orig(raw)
+        if ctx.out.led_ma - budget > worst[0]:
+            worst[0] = ctx.out.led_ma - budget
+        return r
+
+    ctx.out.present = present
+    try:
+        asyncio.run(demo_fire.run(ctx))
+    except lumitron_run.StopRun:
+        pass
+    return lumitron_run.frame_hash(ctx.out.nb), worst[0], budget
+
+
+def check_fire():
+    for profile in ("11x16", "21x31", "21x32"):
+        h1, _, _ = run_fire(profile, "main")
+        h2, _, _ = run_fire(profile, "main")
+        check(h1 == h2, "%s fire deterministic (%08x)" % (profile, h1))
+        _, over, budget = run_fire(profile, "usb")
+        check(over <= 0.0, "%s USB budget %d mA held (worst overshoot %.1f mA)" % (profile, budget, over))
+
+
+class FakeMouse:
+    """Stands in for lumitron_mouse.MouseReceiver: scripted motion, wheel and clicks."""
+
+    closed = 0
+
+    def __init__(self, port=0):
+        self.port = port
+        self.packets_received = 0
+        self.i = 0
+
+    def poll(self):
+        self.i += 1
+        i = self.i
+        dx = int(60 * demo_mouse.math.cos(i * 0.11))
+        dy = int(45 * demo_mouse.math.sin(i * 0.07))
+        clicks = 0
+        if i % 37 == 0:
+            clicks |= 1  # left: burst
+        if i % 53 == 0:
+            clicks |= 2  # right: next palette
+        if i == 120:
+            clicks |= 4  # middle: clear
+        wheel = 1 if i % 29 == 0 else 0
+        self.packets_received += 1
+        return dx, dy, wheel, 0, clicks, 1
+
+    def close(self):
+        FakeMouse.closed += 1
+
+
+MOUSE_ENV = ("LUMITRON_RAIL", "LUMITRON_SEED", "LUMITRON_FRAMES")
+
+
+def run_mouse(profile, rail, frames=150, seed=7, params=None, hdr_rel=1.0):
+    saved_env = {k: os.environ.get(k) for k in MOUSE_ENV}
+    os.environ["LUMITRON_RAIL"] = rail
+    os.environ["LUMITRON_SEED"] = str(seed)
+    lumitron_run._NP = None
+    cfg = devices.get_device_config(profile)
+    ctx = lumitron_run.make_ctx("check", demo_mouse.BRIGHTNESS, demo_mouse.FRAME_MS, params=params,
+                             cfg=cfg, power=Power(cfg))
+    ctx.max_frames = frames
+    ctx.out.hdr_rel = hdr_rel
+    stats = {"over": 0.0, "max": 0.0, "sum": 0.0, "lit": 0, "hdr_frames": 0, "hdr_peak": 0}
+    budget = ctx.out.power.led_budget_ma()
+    orig = ctx.out.present
+    orig_write = ctx.out.np.write
+
+    def write():
+        # HDR pixels are only in np.buf between the raise and the post-write restore
+        peak = max(ctx.out.nb)
+        if peak > ctx.out.lut[255]:
+            stats["hdr_frames"] += 1
+        stats["hdr_peak"] = max(stats["hdr_peak"], peak - ctx.out.lut[255])
+        return orig_write()
+
+    ctx.out.np.write = write
+
+    def present(raw=False):
+        r = orig(raw)
+        ma = ctx.out.led_ma
+        stats["over"] = max(stats["over"], ma - budget)
+        stats["max"] = max(stats["max"], ma)
+        stats["sum"] += ma
+        stats["lit"] = max(stats["lit"], sum(1 for v in ctx.out.nb if v))
+        return r
+
+    ctx.out.present = present
+    real = demo_mouse.lumitron_mouse.MouseReceiver
+    demo_mouse.lumitron_mouse.MouseReceiver = FakeMouse
+    closed = FakeMouse.closed
+    try:
+        asyncio.run(demo_mouse.run(ctx))
+    except lumitron_run.StopRun:
+        pass
+    finally:
+        demo_mouse.lumitron_mouse.MouseReceiver = real
+        restore_env(saved_env)
+    stats["closed"] = FakeMouse.closed - closed
+    stats["avg"] = stats["sum"] / max(1, ctx.frame_no)
+    return lumitron_run.frame_hash(ctx.out.nb), stats, budget
+
+
+def restore_env(saved):
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def check_mouse():
+    import scenes
+
+    entry = scenes.SCENES.get("mouse", {})
+    check(entry.get("module") == "demo_mouse" and scenes.DEFAULT_SCENE != "mouse",
+          "mouse scene registered, not the default selection")
+    for profile in ("11x16", "21x31", "21x32"):
+        h1, st, _ = run_mouse(profile, "main")
+        h2, _, _ = run_mouse(profile, "main")
+        check(h1 == h2 and st["lit"] > 0, "%s mouse deterministic (%08x), lit, ~%d mA avg / %d max LED"
+              % (profile, h1, st["avg"], st["max"]))
+        check(st["closed"] == 1, "%s mouse receiver closed on exit" % profile)
+        check(st["hdr_frames"] > 0 and st["hdr_peak"] > 60,
+              "%s mouse burst HDR core sparks rise above the LUT peak (%d frames, +%d PWM)"
+              % (profile, st["hdr_frames"], st["hdr_peak"]))
+        _, st0, _ = run_mouse(profile, "main", hdr_rel=0.0)
+        check(st0["hdr_peak"] <= 0, "%s mouse HDR 0 stays at the LUT peak (+%d PWM)" % (profile, st0["hdr_peak"]))
+        _, st, budget = run_mouse(profile, "usb", params={"brightness": 0.9})
+        check(st["over"] <= 0.0, "%s mouse USB budget %d mA held at brightness 0.9 (worst overshoot %.1f mA)"
+              % (profile, budget, st["over"]))
+    check_mouse_offline()
+    check_mouse_udp()
+
+
+class QuietMouse:
+    """Receiver that stays silent, then sends scripted packets: {frame: (dx, dy)} (n=1 each)."""
+
+    def __init__(self, port=0, script=None):
+        self.port = port
+        self.packets_received = 0
+        self.i = 0
+        self.script = QuietMouse.script
+
+    script = {}
+
+    def poll(self):
+        self.i += 1
+        pkt = self.script.get(self.i)
+        if pkt is None:
+            return 0, 0, 0, 0, 0, 0
+        self.packets_received += 1
+        return pkt[0], pkt[1], 0, 0, 0, 1
+
+    def close(self):
+        pass
+
+
+def run_mouse_quiet(profile, frames, script):
+    """Returns (positions per frame as (x, y, offline), edge-spark count, lit pixels, cols, rows)."""
+    saved_env = {k: os.environ.get(k) for k in MOUSE_ENV}
+    os.environ["LUMITRON_RAIL"] = "main"
+    os.environ["LUMITRON_SEED"] = "7"
+    lumitron_run._NP = None
+    cfg = devices.get_device_config(profile)
+    ctx = lumitron_run.make_ctx("check", demo_mouse.BRIGHTNESS, demo_mouse.FRAME_MS, params=None,
+                             cfg=cfg, power=Power(cfg))
+    ctx.max_frames = frames
+    pos = []
+    orig = ctx.out.present
+
+    def present(raw=False):
+        r = orig(raw)
+        seg = ctx.status_text.split("|")[1]  # " pos x,y[ OFFLINE] "
+        x, y = seg.split()[1].split(",")
+        pos.append((float(x), float(y), "OFFLINE" in seg))
+        return r
+
+    ctx.out.present = present
+    hits = [0]
+    real_hit = demo_mouse.Canvas.edge_sparks
+
+    def counting(self, *a):
+        hits[0] += 1
+        return real_hit(self, *a)
+
+    demo_mouse.Canvas.edge_sparks = counting
+    real = demo_mouse.lumitron_mouse.MouseReceiver
+    demo_mouse.lumitron_mouse.MouseReceiver = QuietMouse
+    QuietMouse.script = script
+    try:
+        asyncio.run(demo_mouse.run(ctx))
+    except lumitron_run.StopRun:
+        pass
+    finally:
+        demo_mouse.lumitron_mouse.MouseReceiver = real
+        demo_mouse.Canvas.edge_sparks = real_hit
+        restore_env(saved_env)
+    lit = sum(1 for v in ctx.out.nb if v)
+    return pos, hits[0], lit, cfg
+
+
+def check_mouse_offline():
+    """No packets for ~3 s: the cursor bounces inside the panel, edge hits spark, a packet resumes from there."""
+    for profile in ("11x16", "21x31", "21x32"):
+        pos, hits, lit, cfg = run_mouse_quiet(profile, 400, {})
+        cols, rows = cfg["cols"], cfg["rows"]
+        still = all(abs(p[0] - pos[0][0]) < 1e-9 and abs(p[1] - pos[0][1]) < 1e-9 for p in pos[:100])
+        check(still and not any(p[2] for p in pos[:100]),
+              "%s mouse holds still while packets are fresh (<3 s)" % profile)
+        first = next((i for i, p in enumerate(pos) if p[2]), -1)
+        check(110 <= first <= 130, "%s mouse goes offline after ~3 s (frame %d)" % (profile, first))
+        moved = len(set((round(p[0], 3), round(p[1], 3)) for p in pos[first:]))
+        check(moved > 100, "%s mouse position changes while offline (%d distinct)" % (profile, moved))
+        inside = all(0.0 <= p[0] <= cols - 1 and 0.0 <= p[1] <= rows - 1 for p in pos)
+        check(inside, "%s mouse bounce stays inside the panel" % profile)
+        check(hits >= 2, "%s mouse edge hits spawn sparks (%d bursts in 400 frames)" % (profile, hits))
+        check(lit > 0, "%s mouse cursor stays lit while offline (%d LEDs)" % (profile, lit))
+        # gentle: never more than ~1 cell per frame
+        step = max(max(abs(a[0] - b[0]), abs(a[1] - b[1])) for a, b in zip(pos[first:], pos[first + 1:]))
+        check(step < 1.0, "%s mouse bounce is gentle (max %.2f cells/frame)" % (profile, step))
+
+        # resume: a zero-motion packet at frame 250, then a small move at 255
+        pos, _, _, _ = run_mouse_quiet(profile, 270, {250: (0, 0), 255: (40, 0)})
+        before = pos[248]  # frame 249 (index 248) is the last silent frame
+        check(before[2], "%s mouse still offline before the packet" % profile)
+        at = pos[249]
+        check((not at[2]) and abs(at[0] - before[0]) < 1e-9 and abs(at[1] - before[1]) < 1e-9,
+              "%s mouse first packet resumes PC control at the bounce position (no jump)" % profile)
+        after = pos[253]
+        check((not after[2]) and abs(after[0] - at[0]) < 1e-9 and abs(after[1] - at[1]) < 1e-9,
+              "%s mouse stays under PC control (no bounce drift) after the hand-back" % profile)
+        moved_x = abs(pos[254][0] - after[0])
+        check(0.0 < moved_x < 3.0 and abs(pos[254][1] - after[1]) < 1e-9 and not pos[254][2],
+              "%s mouse motion continues from the bounce position (dx %.2f cells)" % (profile, moved_x))
+
+
+def check_mouse_udp():
+    """Real sockets: BPING -> plain BPONG, M packets counted, port freed on cancel."""
+    import socket
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("0.0.0.0", 0))
+    port = probe.getsockname()[1]  # a free port, not the real 5005
+    probe.close()
+    saved_env = {k: os.environ.get(k) for k in MOUSE_ENV}
+    os.environ["LUMITRON_RAIL"] = "main"
+    os.environ.pop("LUMITRON_SEED", None)
+    os.environ.pop("LUMITRON_FRAMES", None)
+    lumitron_run._NP = None
+    cfg = devices.get_device_config("21x31")
+    ctx = lumitron_run.make_ctx("check", demo_mouse.BRIGHTNESS, demo_mouse.FRAME_MS,
+                             params={"port": port}, cfg=cfg, power=Power(cfg))
+
+    async def go():
+        task = asyncio.create_task(demo_mouse.run(ctx))
+        cl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cl.setblocking(False)
+        reply = None
+        try:
+            for _ in range(100):
+                try:
+                    cl.sendto(b"BPING\n", ("127.0.0.1", port))
+                except OSError:
+                    pass
+                await asyncio.sleep(0.02)
+                try:
+                    reply = cl.recv(64)
+                    break
+                except OSError:
+                    pass
+            for _ in range(3):
+                cl.sendto(b"M 40 -30 0 1 1\n", ("127.0.0.1", port))
+            for _ in range(100):  # until the scene has drained all three (<= 2 s)
+                await asyncio.sleep(0.02)
+                if "pkts 3" in ctx.status_text:
+                    break
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            cl.close()
+        return reply
+
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        reply = asyncio.run(go())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        restore_env(saved_env)
+    check(reply is not None and reply.startswith(b"BPONG") and not reply.startswith(b"BPONG C"),
+          "mouse answers BPING with a plain BPONG (%r)" % (reply,))
+    check("pkts 3" in ctx.status_text, "mouse counted 3 UDP packets (%s)" % ctx.status_text.split("|")[-1].strip())
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("0.0.0.0", port))
+        freed = True
+    except OSError:
+        freed = False
+    finally:
+        s.close()
+    check(freed, "mouse UDP port %d freed after cancel" % port)
+
+
+def check_time():
+    bt = lumitron_time
+    saved = (bt.IS_MICROPYTHON, bt.time)
+    bt.IS_MICROPYTHON = True
+
+    def at(y, mo, d, h, mi):
+        utc = calendar.timegm((y, mo, d, h, mi, 0))
+        bt.time = types.SimpleNamespace(time=lambda: utc, localtime=time.gmtime, gmtime=time.gmtime)
+        return bt.local_time(tz_hours=-6, use_dst=True)
+
+    try:
+        t = at(2026, 7, 15, 5, 30)
+        check(t[:4] == (2026, 7, 15, 0) and t[8], "DST 23:30 std rolls to 00:30 next day")
+        t = at(2026, 1, 15, 5, 30)
+        check(t[:4] == (2026, 1, 14, 23) and not t[8], "winter time unchanged")
+        check(at(2026, 3, 8, 7, 59)[3:5] == (1, 59) and at(2026, 3, 8, 8, 0)[3:5] == (3, 0),
+              "DST starts 2:00 -> 3:00 on 2nd Sunday of March")
+    finally:
+        bt.IS_MICROPYTHON, bt.time = saved
+
+
+def check_fade_black():
+    """At level 0 the shadow lift must not leave a 1-PWM ghost (fades reach true black)."""
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    cfg = devices.get_device_config("21x31")
+    ctx = lumitron_run.make_ctx("check", 0.3, 25, cfg=cfg, power=Power(cfg))
+    fb = ctx.fb
+    for i in range(len(fb)):
+        fb[i] = 40  # dark grey: only lit at all because of the shadow lift
+    for lv in (1.0, 0.05, 0.0):
+        ctx.out.level = lv
+        ctx.out.present()
+        if lv == 0.0:
+            check(sum(ctx.out.nb) == 0, "level 0 is true black (no shadow-lift ghost)")
+        elif lv == 1.0:
+            check(sum(ctx.out.nb) > 0, "dark grey is lifted at full level")
+
+
+def check_power_hold():
+    """A PC 'usb' warning must survive while the main-rail sense pin still reads high."""
+    import lumitron_power
+
+    class Pin:
+        v = 1
+
+        def value(self):
+            return self.v
+
+    p = Power(devices.get_device_config("21x31"))
+    pin = Pin()
+    p._pin = pin
+    p.set_rail("main", "sense")
+    p._main_since = lumitron_power.ticks_ms() - 5000
+    p.set_rail("usb", "pc")
+    p.poll()
+    check(p.rail == "usb", "PC usb warning held while main still present")
+    pin.v = 0
+    p.poll()
+    pin.v = 1
+    p.poll()
+    p._main_since = lumitron_power.ticks_ms() - 5000
+    p.poll()
+    check(p.rail == "main", "main re-confirmed after the rail dropped and returned")
+
+
+def check_coordinator():
+    """Selection plays forever, crash containment, and module unloading in headless runs."""
+    import lumitron_coord
+    import scenes
+
+    # 1. Selected scene plays forever without timed auto-advance
+    os.environ["LUMITRON_COORD_S"] = "1.5"
+    os.environ["LUMITRON_RAIL"] = "main"
+    os.environ.pop("LUMITRON_SEED", None)
+    lumitron_run._NP = None
+    saved = sys.modules.copy()
+    for m in ("demo_fire", "demo_matrix"):
+        sys.modules.pop(m, None)
+    c = lumitron_coord.Coordinator({"selection": {"scene": "fire"}, "wifi": False, "control": False, "fade_ms": 150})
+    seen = []
+    orig = c.out.present
+
+    def present(raw=False):
+        seen.append((c.current, c.out.level))
+        return orig(raw)
+
+    c.out.present = present
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        asyncio.run(c.run())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        os.environ.pop("LUMITRON_COORD_S", None)
+    lv_fire = [lv for n, lv in seen if n == "fire"]
+    check(c.plays == 1 and len(seen) > 5 and all(n == "fire" for n, _ in seen),
+          "selection plays forever without auto-advance (plays=%d, frames=%d)" % (c.plays, len(seen)))
+    check(lv_fire and lv_fire[0] < 0.3 and max(lv_fire) == 1.0, "fade-in ramps from black to full")
+    check("demo_fire" not in sys.modules, "scene module unloaded on exit")
+    sys.modules.clear()
+    sys.modules.update(saved)
+
+    # 2. Crashing leased scene is contained and returns to selection
+    crash = types.ModuleType("crash_scene_check")
+
+    async def crash_run(ctx):
+        for _ in range(3):
+            await ctx.present()
+        raise RuntimeError("intentional test crash")
+
+    crash.run = crash_run
+    crash.TITLE = "CRASH"
+    scenes.SCENES["crash_check"] = {"module": "crash_scene_check", "params": {}, "title": "Crash", "kind": "ambient"}
+    os.environ["LUMITRON_COORD_S"] = "2.5"
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    saved = sys.modules.copy()
+    sys.modules["crash_scene_check"] = crash
+    sys.modules.pop("demo_fire", None)
+    c2 = lumitron_coord.Coordinator({"selection": {"scene": "fire"}, "wifi": False, "control": False, "fade_ms": 100})
+    order = []
+    orig2 = c2.out.present
+
+    def present2(raw=False):
+        if not order or order[-1] != c2.current:
+            order.append(c2.current)
+        return orig2(raw)
+
+    c2.out.present = present2
+
+    async def run_crash():
+        t = asyncio.create_task(c2.run())
+        while c2.current != "fire":
+            await asyncio.sleep(0.02)
+        c2.request_scene("crash_check", for_s=10)
+        await t
+
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        asyncio.run(run_crash())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        os.environ.pop("LUMITRON_COORD_S", None)
+    check("crash_check" in c2.failed_until, "crashing scene contained and marked failed")
+    check(order == ["fire", "crash_check", "fire"], "returned to selection after crash (%s)" % order)
+    check("demo_fire" not in sys.modules, "scene modules unloaded after crash recovery")
+    sys.modules.clear()
+    sys.modules.update(saved)
+    scenes.SCENES.pop("crash_check", None)
+
+
+def check_config_validation():
+    import io
+    import lumitron_coord
+
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    c = lumitron_coord.Coordinator({"wifi": False, "control": False})
+    good = {"selection": {"scene": "matrix"}, "dim": 0.8,
+            "overlays": {"clock": {"layout": "row"}}}
+    check(c.validate_config(good) is None, "valid selection config accepted")
+
+    # Legacy keys accepted and ignored, logged once
+    legacy = {"playlist": ["fire", {"scene": "matrix", "duration_s": 60}],
+              "shuffle": True,
+              "schedule": [{"from": "25:00", "to": "x"}],
+              "brightness_curve": [["bad", 99]],
+              "usb_scene": "nope",
+              "dim_cap": 0.4,
+              "dim": {"cap": 0.5}}
+    buf = io.StringIO()
+    real = sys.stdout
+    sys.stdout = buf
+    try:
+        r1 = c.validate_config(legacy)
+        log1 = buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+        r2 = c.validate_config(legacy)
+        log2 = buf.getvalue()
+    finally:
+        sys.stdout = real
+    check(r1 is None and r2 is None, "legacy keys accepted and ignored")
+    check("ignoring legacy config key" in log1 and log2 == "",
+          "legacy keys logged once and not repeated")
+
+    # Selection resolution precedence: selection.scene > legacy playlist > default ("forest")
+    check(lumitron_coord.resolve_selection({"selection": {"scene": "matrix"}, "playlist": ["fire"]}) == "matrix",
+          "selection.scene takes precedence over legacy playlist")
+    check(lumitron_coord.resolve_selection({"playlist": ["unknown", {"scene": "desert", "duration_s": 60}]}) == "desert",
+          "transition fallback uses first valid legacy playlist entry")
+    check(lumitron_coord.resolve_selection({"selection": {"scene": "nope"}, "playlist": ["fire"]}) == "fire",
+          "invalid selection.scene falls back to legacy playlist")
+    check(lumitron_coord.resolve_selection({}) == "forest"
+          and lumitron_coord.resolve_selection({"playlist": []}) == "forest",
+          "missing selection and playlist falls back to 'forest'")
+
+    # load_config with legacy-only file must not be shadowed by DEFAULTS
+    import json
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+        json.dump({"playlist": ["matrix", "fire"]}, tf)
+        tpath = tf.name
+    try:
+        loaded = lumitron_coord.load_config(tpath)
+        check(lumitron_coord.resolve_selection(loaded) == "matrix",
+              "load_config with legacy playlist resolves to first valid playlist scene")
+    finally:
+        os.unlink(tpath)
+
+    bad = ({"selection": 123}, {"selection": {"scene": "nope"}}, {"selection": {"scene": 42}},
+           {"fade_ms": "fast"}, {"dim": 3}, {"dim": True}, {"overlays": []}, [1, 2])
+    check(all(c.validate_config(b) for b in bad), "%d malformed configs rejected" % len(bad))
+    c._apply_config({"selection": {"scene": "fire"}, "fade_ms": "fast"})  # must not raise
+    check(c.selection == "forest", "unloadable config falls back to defaults")
+
+
+def check_config_fallback():
+    """One-time fallback: if lumitron.json is missing and buddy_config.json exists, load the old one;
+    lumitron.json wins when present, and put_config writes lumitron.json."""
+    import json
+    import shutil
+    import socket
+    import tempfile
+    import lumitron_control
+    import lumitron_coord
+
+    tmpdir = tempfile.mkdtemp(prefix="lumitron_cfg_")
+    new_path = os.path.join(tmpdir, "lumitron.json")
+    old_path = os.path.join(tmpdir, "buddy_config.json")
+    saved_cfg_env = os.environ.get("LUMITRON_CONFIG")
+    try:
+        with open(old_path, "w") as f:
+            json.dump({"selection": {"scene": "matrix"}, "dim": 0.7, "wifi": False, "control": False}, f)
+
+        loaded = lumitron_coord.load_config(new_path)
+        check(lumitron_coord.resolve_selection(loaded) == "matrix" and loaded.get("dim") == 0.7,
+              "config fallback: loads buddy_config.json when lumitron.json is missing")
+
+        os.environ["LUMITRON_CONFIG"] = new_path
+        os.environ["LUMITRON_RAIL"] = "main"
+        lumitron_run._NP = None
+        c = lumitron_coord.Coordinator()
+        old_hash = lumitron_coord.file_hash(old_path)
+        check(c.selection == "matrix" and abs(c._base_dim - 0.7) < 1e-9 and c.config_path == new_path
+              and old_hash is not None and c.config_hash == old_hash,
+              "config fallback: Coordinator boots from legacy buddy_config.json and hashes loaded file")
+
+        # put_config writes lumitron.json, after which lumitron.json takes precedence over buddy_config.json
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        ctl = lumitron_control.Control(c, udp_port=0, tcp_port=port)
+        body = json.dumps({"selection": {"scene": "desert"}, "dim": 0.5, "wifi": False, "control": False}).encode()
+
+        def push():
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                hdr = json.dumps({"cmd": "put_config", "len": len(body)}).encode() + b"\n"
+                s.sendall(hdr + body)
+                out = b""
+                while not out.endswith(b"\n"):
+                    ch = s.recv(4096)
+                    if not ch:
+                        break
+                    out += ch
+            finally:
+                s.close()
+            return json.loads(out)
+
+        async def go():
+            ctl.server = await asyncio.start_server(ctl._tcp_client, "127.0.0.1", port)
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, push)
+            ctl.server.close()
+            return res
+
+        real = sys.stdout
+        sys.stdout = open(os.devnull, "w")
+        try:
+            res = asyncio.run(go())
+        finally:
+            sys.stdout.close()
+            sys.stdout = real
+            ctl.close()
+        check(res.get("ok") and os.path.exists(new_path) and c.config_hash == lumitron_control.file_hash(new_path),
+              "config fallback: put_config writes lumitron.json and updates config_hash")
+        loaded2 = lumitron_coord.load_config(new_path)
+        check(lumitron_coord.resolve_selection(loaded2) == "desert" and loaded2.get("dim") == 0.5,
+              "config fallback: lumitron.json takes precedence over buddy_config.json once present")
+
+        # Corrupt lumitron.json must NOT silently fall back to buddy_config.json
+        with open(new_path, "w") as f:
+            f.write("{corrupt")
+        loaded3 = lumitron_coord.load_config(new_path)
+        check(lumitron_coord.resolve_selection(loaded3) == "forest",
+              "config fallback: corrupt lumitron.json uses defaults (no fallback to legacy file)")
+    finally:
+        if saved_cfg_env is None:
+            os.environ.pop("LUMITRON_CONFIG", None)
+        else:
+            os.environ["LUMITRON_CONFIG"] = saved_cfg_env
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def check_leases_release_and_usb():
+    """Lease expiry returns to selection; `release` ends a lease; no `usb_ok` gating."""
+    import lumitron_control
+    import lumitron_coord
+
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    c = lumitron_coord.Coordinator({"selection": {"scene": "fire"}, "wifi": False, "control": False, "fade_ms": 80})
+    ctl = lumitron_control.Control(c)
+    check(not hasattr(ctl, "cmd_next") and not hasattr(c, "request_next"),
+          "cmd_next / request_next removed")
+
+    # Pending lease cancelled by release before fade-out
+    check(c.request_scene("matrix", for_s=30) is None and c.pending is not None,
+          "leased play queues a pending scene")
+    res = ctl.cmd_release({})
+    check(res == {"released": True, "selection": {"scene": "fire"}}
+          and c.pending is None and c.switch_to is None,
+          "release drops pending lease and returns selection")
+    e = c._next_entry()
+    check(e is not None and e["scene"] == "fire" and not e["leased"] and e["for_s"] is None,
+          "next entry after release is selection playing forever")
+
+    # Idempotent release when no lease is active
+    res_idle = ctl.cmd_release({})
+    check(res_idle == {"released": False, "selection": {"scene": "fire"}} and c.switch_to is None,
+          "release without active lease is a no-op")
+
+    # Reload + leased play + release keeps the reload
+    c.request_reload()
+    c.request_scene("matrix", for_s=30)
+    ctl.cmd_release({})
+    check(c._reload and c.pending is None and c.switch_to == "reload",
+          "release after reload + leased play drops the lease but keeps the reload")
+    c._reload = False
+    c.switch_to = None
+
+    # No usb_ok gating: scenes that used to have usb_ok=False play on USB rail
+    c.current = "forest"
+    c.current_entry = lumitron_coord.make_entry("forest")
+    c.selection = "forest"
+    ev = ctl.cmd_event({"name": "sleep"})
+    check(ev == {"rail": "usb"} and c.power.rail == "usb" and c.switch_to is None,
+          "sleep switches to usb rail without fading out running scene")
+    check(c.request_scene("forest", for_s=10) is None
+          and c.request_scene("screen", for_s=10) is None
+          and c.request_scene("fire") is None,
+          "scenes are no longer refused on the usb rail")
+    c.pending = None
+    e_usb = c._next_entry()
+    check(e_usb is not None and e_usb["scene"] == "fire" and not e_usb["leased"],
+          "usb rail plays selection (no usb_scene fallback)")
+    # Verify UDP _handle dispatch for state / release / unknown next / dim cap rejection
+    import json
+    replies = []
+    ctl._send = lambda obj, addr: replies.append(obj)
+    ctl._handle(json.dumps({"id": 1, "cmd": "next"}).encode(), ("127.0.0.1", 9999))
+    ctl._handle(json.dumps({"id": 2, "cmd": "release"}).encode(), ("127.0.0.1", 9999))
+    ctl._handle(json.dumps({"id": 3, "cmd": "state"}).encode(), ("127.0.0.1", 9999))
+    ctl._handle(json.dumps({"id": 4, "cmd": "dim", "level": 0.5, "for_s": 10, "mode": "cap"}).encode(),
+                ("127.0.0.1", 9999))
+    check(replies[0].get("ok") is False and replies[0].get("error") == "unknown cmd",
+          "udp: `next` returns unknown cmd")
+    check(replies[1].get("ok") is True and replies[1].get("released") is False
+          and replies[1].get("selection") == {"scene": "fire"},
+          "udp: `release` returns ok + released + selection")
+    check(replies[2].get("ok") is True and replies[2].get("selection") == {"scene": "fire"}
+          and "playlist" not in replies[2] and "window" not in replies[2],
+          "udp: `state` returns selection and drops legacy fields")
+    check(replies[3].get("ok") is False, "udp: `dim` cap mode returns ok=False")
+    ctl.close()
+
+    # Live headless run 1: lease expiry returns to selection
+    os.environ["LUMITRON_COORD_S"] = "2.2"
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    saved = sys.modules.copy()
+    for m in ("demo_fire", "demo_matrix"):
+        sys.modules.pop(m, None)
+    c1 = lumitron_coord.Coordinator({"selection": {"scene": "fire"}, "wifi": False, "control": False, "fade_ms": 80})
+    seq1 = []
+    orig1 = c1.out.present
+
+    def present1(raw=False):
+        if not seq1 or seq1[-1] != c1.current:
+            seq1.append(c1.current)
+        return orig1(raw)
+
+    c1.out.present = present1
+
+    async def run_expiry():
+        t = asyncio.create_task(c1.run())
+        while c1.current != "fire":
+            await asyncio.sleep(0.02)
+        c1.request_scene("matrix", for_s=0.5)
+        await t
+
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        asyncio.run(run_expiry())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        os.environ.pop("LUMITRON_COORD_S", None)
+    check(seq1 == ["fire", "matrix", "fire"] and c1.selection == "fire",
+          "lease expiry returns to selection (%s)" % seq1)
+    sys.modules.clear()
+    sys.modules.update(saved)
+
+    # Live headless run 2: `release` ends a long lease immediately
+    os.environ["LUMITRON_COORD_S"] = "2.0"
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    saved = sys.modules.copy()
+    for m in ("demo_fire", "demo_matrix"):
+        sys.modules.pop(m, None)
+    c2 = lumitron_coord.Coordinator({"selection": {"scene": "fire"}, "wifi": False, "control": False, "fade_ms": 80})
+    ctl2 = lumitron_control.Control(c2)
+    seq2 = []
+    orig2 = c2.out.present
+
+    def present2(raw=False):
+        if not seq2 or seq2[-1] != c2.current:
+            seq2.append(c2.current)
+        return orig2(raw)
+
+    c2.out.present = present2
+
+    async def run_release():
+        t = asyncio.create_task(c2.run())
+        while c2.current != "fire":
+            await asyncio.sleep(0.02)
+        c2.request_scene("matrix", for_s=30)
+        while c2.current != "matrix":
+            await asyncio.sleep(0.02)
+        res_live = ctl2.cmd_release({})
+        while c2.current != "fire":
+            await asyncio.sleep(0.02)
+        c2.stop_at = lumitron_run.ticks_ms()
+        await t
+        return res_live
+
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        res_live = asyncio.run(run_release())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        os.environ.pop("LUMITRON_COORD_S", None)
+        ctl2.close()
+    check(res_live == {"released": True, "selection": {"scene": "fire"}}
+          and seq2 == ["fire", "matrix", "fire"],
+          "release ends an active 30s lease immediately (%s)" % seq2)
+    sys.modules.clear()
+    sys.modules.update(saved)
+
+
+def check_status_led():
+    """Phase 3 (3.7): solid base + intermittent pulse xN timeline, cycling, config overrides,
+    legacy status_led_level alias, command-received flash, and PC `led` override."""
+    import json
+    import lumitron_control
+    import lumitron_coord
+    import lumitron_led as L
+    from lumitron_run import ticks_add, ticks_ms
+
+    pl = L.pattern_level
+    b = ("blink", 100, 1000)
+    check(pl(("solid",), 12345) == 1.0 and pl(b, 0) == 1.0 and pl(b, 99) == 1.0
+          and pl(b, 100) == 0.0 and pl(b, 999) == 0.0 and pl(b, 1000) == 1.0,
+          "led: solid / blink levels")
+    br = ("breathe", 2000)
+    check(abs(pl(br, 0) - L.BREATHE_FLOOR) < 1e-9 and abs(pl(br, 1000) - 1.0) < 1e-9
+          and L.BREATHE_FLOOR < pl(br, 500) < 1.0, "led: breathe floor .. peak")
+    check(L.pick_base(["ok", "ok_pc", "error"]) == "error"
+          and L.pick_base(["ok", "ok_pc"]) == "ok_pc"
+          and L.pick_base(["ok"]) == "ok"
+          and L.pick_base([]) == "ok",
+          "led: base priority (error > ok_pc > ok)")
+    check(L.pick_pulses(["boot", "usb", "time", "wifi"]) == ("wifi", "time", "usb", "boot"),
+          "led: intermittent priority (wifi > time > usb > boot)")
+    check(L.encode((10, 20, 30), 1.0, "rgb") == bytes((10, 20, 30))
+          and L.encode((10, 20, 30), 1.0, "grb") == bytes((20, 10, 30)),
+          "led: rgb / grb byte order")
+    check(L.encode((6, 0, 3), 0.05) == bytes((1, 0, 1)) and L.encode((6, 0, 0), 0) == bytes(3)
+          and L.encode((300, 0, 0), 1.0) == bytes((255, 0, 0)),
+          "led: lit channels stay >= 1 while level > 0; 0 = off; clamped")
+    check(L.make_pattern("blink", 1000) == ("blink", 500, 1000) and L.make_pattern("solid") == ("solid",)
+          and L.make_pattern("flash")[0] == "flash", "led: PC patterns")
+    bad = 0
+    for args in (("strobe", None), ("blink", 10), ("breathe", 10 ** 6)):
+        try:
+            L.make_pattern(*args)
+        except ValueError:
+            bad += 1
+    check(bad == 3, "led: bad pattern / period rejected")
+
+    # Pattern timeline check: base ok_pc (aqua) + cycling wifi (orange x2) and usb (amber x3)
+    tl = L.StatusLed({"status_led": {"pin": 21, "order": "rgb"}})
+    tl.level = 1.0
+    t0 = 10000
+    tl.set_states(("ok_pc", "ok", "usb", "wifi"), t0)
+    c_aqua = L.encode(L.DEFAULT_STATES["ok_pc"]["color"], 1.0)
+    c_wifi = L.encode(L.DEFAULT_STATES["wifi"]["color"], 1.0)
+    c_usb = L.encode(L.DEFAULT_STATES["usb"]["color"], 1.0)
+    c_off = bytes(3)
+    step = L.PULSE_ON_MS + L.PULSE_GAP_MS
+    P = L.PULSE_PERIOD_MS
+    # Period 0: wifi (orange x2) then solid aqua
+    p0_ok = (
+        tl.output(t0 + 0) == c_wifi
+        and tl.output(t0 + L.PULSE_ON_MS) == c_off
+        and tl.output(t0 + step) == c_wifi
+        and tl.output(t0 + step + L.PULSE_ON_MS) == c_off
+        and tl.output(t0 + 2 * step) == c_aqua
+        and tl.output(t0 + P - 1) == c_aqua
+    )
+    # Period 1: usb (amber x3) then solid aqua
+    p1_ok = (
+        tl.output(t0 + P + 0) == c_usb
+        and tl.output(t0 + P + L.PULSE_ON_MS) == c_off
+        and tl.output(t0 + P + step) == c_usb
+        and tl.output(t0 + P + 2 * step) == c_usb
+        and tl.output(t0 + P + 2 * step + L.PULSE_ON_MS) == c_off
+        and tl.output(t0 + P + 3 * step) == c_aqua
+        and tl.output(t0 + 2 * P - 1) == c_aqua
+    )
+    # Period 2: cycles back to wifi (orange x2)
+    p2_ok = tl.output(t0 + 2 * P) == c_wifi and tl.output(t0 + 2 * P + 2 * step) == c_aqua
+    check(p0_ok and p1_ok and p2_ok and tl.animating(),
+          "led: timeline cycles wifi (orange x2) -> usb (amber x3) -> wifi over solid ok_pc base")
+
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    c = lumitron_coord.Coordinator({"selection": {"scene": "fire"}, "wifi": False, "control": False})
+    led = c.led
+    check(led.name() == "ok" and "boot" in led.pulses and led.last not in (None, bytes(3)),
+          "led: solid ok base + boot pulse when coordinator is built")
+    now = ticks_ms()
+    c._booted = True
+    base = lambda: L.pick_base(c.led_states(now))  # noqa: E731
+    pulses = lambda: L.pick_pulses(c.led_states(now))  # noqa: E731
+    check(base() == "ok" and "boot" not in pulses(), "led: ok base when booted without a PC")
+    c.control = types.SimpleNamespace(last_pc_ms=now)
+    check(base() == "ok_pc", "led: ok_pc after a recent request")
+    c.control.last_pc_ms = ticks_add(now, -lumitron_coord.PC_LINK_MS - 1)
+    check(base() == "ok" and c._pc_expired == c.control.last_pc_ms, "led: ok_pc contact expires")
+    c.control.last_pc_ms = now
+    c.power.set_rail("usb", "pc")
+    check(base() == "ok_pc" and "usb" in pulses(), "led: usb rail adds intermittent pulse over ok_pc base")
+    c.power.set_rail("main", "pc")
+    c._fail("fire")
+    check(base() == "error", "led: failed selected scene sets error base (beats ok_pc)")
+    c.failed_until["fire"] = ticks_add(now, -1)
+    c._prune_failed(now)
+    check(base() == "ok_pc" and not c.failed_until, "led: expired skips are dropped")
+    c.scene_error = {"scene": "fire", "error": "boom"}
+    check(base() == "error", "led: scene_error sets error base")
+    c.scene_error = None
+    c._idle = True
+    check(base() == "error", "led: idle (nothing playable) sets error base")
+    c._idle = False
+
+    # Solid state (no intermittent pulses): writes nothing more, PC override blinks and expires
+    led.set_states(("ok_pc", "ok"), now)
+    steady = led.output(now)
+    led.level = 1.0
+    steady_full = led.output(now)
+    c.set_led((0, 0, 40), L.make_pattern("blink", 200), 1.0)
+    t = ticks_ms()
+    check(led.name(t) == "override" and led.output(t) == bytes((0, 0, 40))
+          and led.output(ticks_add(t, 150)) == bytes(3), "led: PC override blinks")
+    check(led.output(ticks_add(t, 1100)) == steady_full and led.name(ticks_add(t, 1100)) == "ok_pc",
+          "led: override lease expires")
+    led.flash("config")
+    t = ticks_add(now, 5000)  # a flash's time starts when it is first shown
+    rgb = led.colors["config"]
+    ms = L.FLASH_MS["config"]
+    check(led.name(t) == "flash" and led.output(t) == L.encode(rgb, 1.0)
+          and led.output(ticks_add(t, ms - 1)) == L.encode(rgb, 1.0)
+          and led.output(ticks_add(t, ms)) == steady_full, "led: config flash, then back")
+    led.level = L.DEFAULT_LEVEL
+    led.show(now)
+    w0 = led.writes
+    for i in range(10):
+        led.show(ticks_add(now, i * 40))
+    check(led.writes == w0 and not led.animating(), "led: solid base with no pulses writes nothing more")
+
+    # Config: status_led.level + states overrides + legacy status_led_level alias
+    c._apply_config({"selection": {"scene": "fire"}, "wifi": False, "control": False, "status_led_level": 0})
+    check(led.output(now) == bytes(3), "led: legacy status_led_level 0 = off")
+    c._apply_config({
+        "selection": {"scene": "fire"}, "wifi": False, "control": False,
+        "status_led": {"level": 0.5, "states": {"ok": {"color": [10, 20, 30]}, "wifi": {"color": [200, 50, 0], "n": 4},
+                                                "time": {"n": 0}}},
+    })
+    led.set_states(("ok", "wifi", "time"), now)
+    check(abs(led.level - 0.5) < 1e-9 and led.colors["ok"] == (10, 20, 30)
+          and led.colors["wifi"] == (200, 50, 0) and led.counts["wifi"] == 4
+          and led.pulses == ("wifi",),
+          "led: status_led config overrides level, colors, and pulse count (n=0 disables pulse)")
+    check(c.validate_config({"status_led_level": 0.3}) is None
+          and c.validate_config({"status_led": {"level": 0.2, "states": {"wifi": {"color": [255, 96, 0], "n": 2}}}}) is None
+          and all(c.validate_config(x) for x in (
+              {"status_led_level": 2}, {"status_led_level": True}, {"status_led_level": "x"},
+              {"status_led": 0.5}, {"status_led": {"level": 2}},
+              {"status_led": {"states": {"wifi": {"color": [300, 0, 0]}}}},
+              {"status_led": {"states": {"wifi": {"n": -1}}}},
+              {"status_led": {"states": {"wifi": {"n": True}}}},
+          )),
+          "led: status_led and legacy status_led_level validated")
+    c._apply_config({"selection": {"scene": "fire"}, "wifi": False, "control": False})
+
+    # Command received one-shot white flash (action commands flash; read-only state polls do not)
+    ctl = lumitron_control.Control(c)
+    c.control = ctl
+    ctl._send = lambda obj, addr: None
+    led._flash = None
+    ctl._handle(json.dumps({"id": 1, "cmd": "state"}).encode(), ("127.0.0.1", 9999))
+    check(led._flash is None, "led: read-only state poll does not trigger cmd flash")
+    ctl._handle(json.dumps({"id": 2, "cmd": "dim", "level": 0.8}).encode(), ("127.0.0.1", 9999))
+    check(led.name() == "flash" and led._flash[0] == (255, 255, 255),
+          "led: accepted command triggers one-shot single white flash")
+    led._flash = None
+
+    ctl.cmd_led({"color": [0, 30, 0], "pattern": "breathe", "for_s": 5})
+    check(led.name() == "override" and ctl.state()["led"] == "override", "led: `led` command overrides")
+    errs = 0
+    for req in ({"color": "red"}, {"color": [1, 2]}, {"color": [True, 0, 0]}, {"color": [1, 2, 3.5]},
+                {"color": [1, 2, 3], "pattern": "strobe"}, {"color": [1, 2, 3], "period_ms": 5},
+                {"color": [1, 2, 3], "for_s": 0}):
+        try:
+            ctl.cmd_led(req)
+        except ValueError:
+            errs += 1
+    check(errs == 7, "led: malformed `led` commands rejected")
+    ctl.cmd_led({"color": None})
+    check(led.name() != "override", "led: color null clears the override")
+    ctl.cmd_led({"color": [999, -5, 7], "pattern": "flash", "period_ms": 5000})
+    check(led.name() == "flash" and led._flash[0] == (255, 0, 7), "led: flash command, clamped colour")
+    ctl.cmd_led({"color": None})
+    check(led.name() not in ("flash", "override"), "led: color null also ends a flash")
+    ctl.close()
+
+    off = L.StatusLed({"status_led": None})
+    off.set_states(("ok", "boot"), now)
+    off.flash("config")
+    off.set_override((1, 2, 3), ("solid",), 5)
+    check(off.name() is None and off._flash is None and off._override is None,
+          "led: a device without a status LED reports led null and keeps no state")
+
+
+def check_scene_catalog():
+    import scenes
+
+    kinds = {n: e.get("kind") for n, e in scenes.SCENES.items()}
+    check(all(isinstance(e.get("title"), str) and e["title"] for e in scenes.SCENES.values())
+          and all(k in ("ambient", "clock", "live") for k in kinds.values()),
+          "scenes: every entry has a title and a kind")
+    check(all("usb_ok" not in e and "duration_s" not in e for e in scenes.SCENES.values()),
+          "scenes: usb_ok and duration_s removed")
+    check(kinds.get("screen") == "live" and kinds.get("mouse") == "live" and kinds.get("clock") == "clock",
+          "scenes: screen / mouse are live, clock is clock")
+    check(kinds.get("blank") == "ambient" and scenes.SCENES["blank"]["module"] == "scenes",
+          "scenes: built-in blank scene registered as ambient")
+    tuned = {
+        "fire": 0.06, "matrix": 0.12, "forest": 0.30, "desert": 0.30,
+        "screen": 0.22, "clock": 0.05, "mouse": 0.12, "blank": 0.0,
+    }
+    check(all(isinstance(e.get("max_brightness"), (int, float)) and 0.0 <= e["max_brightness"] <= 0.98
+              for e in scenes.SCENES.values())
+          and all(abs(scenes.SCENES[n]["max_brightness"] - v) < 1e-9 for n, v in tuned.items()),
+          "scenes: every entry declares its tuned max_brightness")
+    hdr_scenes = {n for n, e in scenes.SCENES.items() if e.get("hdr")}
+    pc_scenes = {n for n, e in scenes.SCENES.items() if e.get("needs_pc")}
+    check(hdr_scenes == {"forest", "desert", "mouse"},
+          "scenes: hdr true only for forest, desert and mouse (%s)" % sorted(hdr_scenes))
+    check(pc_scenes == {"screen", "mouse"}, "scenes: needs_pc true only for screen and mouse (%s)" % sorted(pc_scenes))
+
+
+def check_brightness_model():
+    """Phase 3 (3.5): global/per-scene relative brightness, Output.scale clamping, live update, parallax HDR."""
+    import lumitron_coord
+    import lumitron_out
+    import scenes
+
+    # 1. Output.scale formula: clamp(brightness * rel * exposure * level * dim, 0, 0.98) * acl
+    cfg = devices.get_device_config("21x31")
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    ctx = lumitron_run.make_ctx("br", 0.5, 40, cfg=cfg, power=Power(cfg))
+    out = ctx.out
+    out.rel = 0.8
+    out.exposure = 1.2
+    out.level = 0.5
+    out.dim = 0.75
+    out.acl = 0.5
+    expected = min(lumitron_out.MAX_LUT_SCALE, 0.5 * 0.8 * 1.2 * 0.5 * 0.75) * 0.5
+    check(abs(out.scale() - expected) < 1e-9, "brightness: Output.scale multiplies max_brightness*rel*exposure*level*dim*acl")
+    out.brightness = 0.98
+    out.rel = 1.0
+    out.exposure = 2.0
+    out.level = 1.0
+    out.dim = 1.0
+    out.acl = 0.5
+    check(abs(out.scale() - lumitron_out.MAX_LUT_SCALE * 0.5) < 1e-9,
+          "brightness: Output.scale clamps to 0.98 before ACL")
+
+    # 2. Config defaults, per-scene overrides, null fallback, validation
+    c = _coord_1a()
+    check(abs(lumitron_coord.DEFAULT_BRIGHTNESS_STANDARD - 1.0) < 1e-9
+          and abs(c.brightness_standard - 1.0) < 1e-9
+          and abs(c.brightness_hdr - 1.0) < 1e-9,
+          "brightness: default global standard=%.2f hdr=%.2f (reproduces legacy scale)"
+          % (c.brightness_standard, c.brightness_hdr))
+    # Default rel=1.0 reproduces legacy per-scene scale; global 50 % halves each scene's tuned max
+    out.exposure = 1.0
+    out.level = 1.0
+    out.dim = 1.0
+    out.acl = 1.0
+    out.rel = c.brightness_standard
+    out.brightness = scenes.SCENES["forest"]["max_brightness"]
+    s_forest_100 = out.scale()
+    out.brightness = scenes.SCENES["fire"]["max_brightness"]
+    s_fire_100 = out.scale()
+    out.rel = 0.5
+    out.brightness = scenes.SCENES["forest"]["max_brightness"]
+    s_forest_50 = out.scale()
+    out.brightness = scenes.SCENES["fire"]["max_brightness"]
+    s_fire_50 = out.scale()
+    check(abs(s_forest_100 - 0.30) < 1e-9 and abs(s_fire_100 - 0.06) < 1e-9
+          and abs(s_forest_50 - 0.15) < 1e-9 and abs(s_fire_50 - 0.03) < 1e-9,
+          "brightness: 100%% = tuned max (forest 0.30, fire 0.06); 50%% = half (0.15, 0.03)")
+    good_cfg = {
+        "selection": {"scene": "forest"},
+        "brightness": {"standard": 0.6, "hdr": 0.7},
+        "scenes": {
+            "forest": {"brightness": 0.8, "hdr": None},
+            "desert": {"brightness": None, "hdr": 0.4},
+            "fire": {"brightness": 0.25},
+        },
+        "wifi": False,
+        "control": False,
+    }
+    check(c.validate_config(good_cfg) is None, "brightness: valid global + per-scene config accepted")
+    bad_cfgs = (
+        {"brightness": 0.5},
+        {"brightness": {"standard": 1.5}},
+        {"brightness": {"standard": True}},
+        {"brightness": {"hdr": -0.1}},
+        {"scenes": []},
+        {"scenes": {"fire": 0.5}},
+        {"scenes": {"fire": {"brightness": 2.0}}},
+        {"scenes": {"forest": {"hdr": "high"}}},
+    )
+    check(all(c.validate_config(b) for b in bad_cfgs),
+          "brightness: %d malformed brightness/scenes configs rejected" % len(bad_cfgs))
+
+    c._apply_config(good_cfg)
+    check(c._scene_brightness("forest") == (0.8, 0.7)
+          and c._scene_brightness("desert") == (0.6, 0.4)
+          and c._scene_brightness("fire") == (0.25, 0.7)
+          and c._scene_brightness("matrix") == (0.6, 0.7),
+          "brightness: per-scene override beats global, null/absent falls back to global")
+
+    # 3. Live update via apply_pushed_config does NOT restart the running scene
+    c.current = "forest"
+    c.current_entry = lumitron_coord.make_entry("forest")
+    c.switch_to = None
+    updated = dict(good_cfg)
+    updated["brightness"] = {"standard": 0.5, "hdr": 0.3}
+    updated["scenes"] = {"forest": {"brightness": 0.9, "hdr": 0.2}}
+    c.apply_pushed_config(updated)
+    check(abs(c.out.rel - 0.9) < 1e-9 and abs(c.out.hdr_rel - 0.2) < 1e-9 and c.switch_to is None,
+          "brightness: live config push updates out.rel/out.hdr_rel without restarting scene")
+
+    # 4. Coordinated scene does not overwrite max_brightness with module set_brightness()
+    ctx_c = c._ctx("FIRE", 25, {})
+    c.out.reset_scene(scenes.SCENES["fire"]["max_brightness"])
+    ctx_c.set_brightness(0.99)  # module set_brightness ignored when coordinated without param
+    check(abs(c.out.brightness - scenes.SCENES["fire"]["max_brightness"]) < 1e-9,
+          "brightness: coordinated scene keeps tuned max_brightness (%.2f)" % c.out.brightness)
+    ctx_p = c._ctx("FIRE", 25, {"brightness": 0.5})
+    ctx_p.set_brightness(0.5)   # explicit param override still applies
+    check(abs(c.out.brightness - 0.5) < 1e-9, "brightness: explicit params.brightness still overrides")
+
+    # 5. Parallax HDR scales with out.hdr_rel (hdr_rel=0 -> no HDR boost vs hdr_rel=1)
+    import demo_forests
+    import lumitron_parallax as P
+
+    def run_forest_ma(hdr_rel):
+        os.environ["LUMITRON_SEED"] = "7"
+        os.environ["LUMITRON_RAIL"] = "main"
+        lumitron_run._NP = None
+        c_cfg = devices.get_device_config("21x31")
+        fctx = lumitron_run.make_ctx("forest", scenes.SCENES["forest"]["max_brightness"], 40,
+                                     cfg=c_cfg, power=Power(c_cfg))
+        fctx.coordinated = True
+        fctx.max_frames = 30
+        fctx.out.reset_scene(scenes.SCENES["forest"]["max_brightness"])
+        fctx.out.rel = 0.5
+        fctx.out.hdr_rel = hdr_rel
+        fctx.out.power.led_budget_ma = lambda: 1e9
+        tot = [0.0]
+        orig = fctx.out.present
+
+        def pres(raw=False):
+            r = orig(raw)
+            tot[0] += fctx.out.led_ma
+            return r
+
+        fctx.out.present = pres
+        real_out = sys.stdout
+        sys.stdout = open(os.devnull, "w")
+        try:
+            asyncio.run(P.run_scene(fctx, demo_forests.THEMES, "FOREST", fixed_theme=demo_forests.THEMES[0]["name"]))
+        except lumitron_run.StopRun:
+            pass
+        finally:
+            sys.stdout.close()
+            sys.stdout = real_out
+        return tot[0]
+
+    ma_no_hdr = run_forest_ma(0.0)
+    ma_full_hdr = run_forest_ma(1.0)
+    check(ma_full_hdr > ma_no_hdr,
+          "brightness: parallax HDR scales with out.hdr_rel (hdr=0: %.1f vs hdr=1: %.1f mA-frames)"
+          % (ma_no_hdr, ma_full_hdr))
+
+
+def check_blank_scene():
+    """Built-in blank scene presents black frames and still lets overlays draw on top."""
+    import ov_clock
+    import scenes
+
+    os.environ["LUMITRON_RAIL"] = "main"
+    os.environ.pop("LUMITRON_SEED", None)
+    lumitron_run._NP = None
+    cfg = devices.get_device_config("21x31")
+    ctx = lumitron_run.make_ctx("blank", 0.0, scenes.FRAME_MS, cfg=cfg, power=Power(cfg))
+    ctx.max_frames = 3
+    try:
+        asyncio.run(scenes.run(ctx))
+    except lumitron_run.StopRun:
+        pass
+    check(ctx.frame_no == 3 and sum(ctx.out.nb) == 0 and ctx.out.led_ma == 0.0,
+          "blank: presents black frames (0 mA LED)")
+
+    # Overlay (clock) draws on top of blank
+    lumitron_run._NP = None
+    ctx2 = lumitron_run.make_ctx("blank", 0.0, scenes.FRAME_MS, cfg=cfg, power=Power(cfg))
+    saved_valid = lumitron_time.time_valid
+    saved_local = lumitron_time.local_time
+    lumitron_time.time_valid = lambda: True
+    lumitron_time.local_time = lambda tz_hours=None, use_dst=None: (2026, 12, 4, 10, 10, 0, 4, 338, False)
+    seen_sums = []
+    orig_write = ctx2.np.write
+
+    def capture_write():
+        seen_sums.append(sum(ctx2.out.nb))
+        orig_write()
+
+    ctx2.np.write = capture_write
+    ctx2.out.overlays.append(ov_clock.ClockOverlay(cfg, {"layout": "stack", "anchor": "tr"}))
+    ctx2.max_frames = 2
+    try:
+        try:
+            asyncio.run(scenes.run(ctx2))
+        except lumitron_run.StopRun:
+            pass
+    finally:
+        lumitron_time.time_valid = saved_valid
+        lumitron_time.local_time = saved_local
+    check(len(seen_sums) == 2 and all(s > 0 for s in seen_sums) and sum(ctx2.out.nb) == 0,
+          "blank: overlays draw on top of black frame (lit sum=%s, restored to 0)" % seen_sums)
+
+
+def _coord_1a(config=None):
+    import lumitron_coord
+
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    cfg = {"selection": {"scene": "fire"}, "wifi": False, "control": False}
+    cfg.update(config or {})
+    return lumitron_coord.Coordinator(cfg)
+
+
+def check_dim_and_state():
+    """Replace-mode dim (manual / lease), cap mode rejected, state reply shape."""
+    import lumitron_control
+    from lumitron_run import ticks_add, ticks_ms
+
+    c = _coord_1a({"dim": 0.8})
+    ctl = lumitron_control.Control(c)
+    w = c._wanted_dim
+    check(abs(w() - 0.8) < 1e-9, "dim: base dim alone")
+    ctl.cmd_dim({"level": 0.5, "for_s": 60, "fade_ms": 0})
+    check(abs(w() - 0.5) < 1e-9, "dim: replace lease applies")
+    ctl.cmd_dim({"level": None})
+    check(abs(w() - 0.8) < 1e-9 and c.manual_dim is None, "dim: level null clears lease back to base dim")
+    ctl.cmd_dim({"level": 0.7})
+    check(abs(w() - 0.7) < 1e-9 and c.manual_dim == 0.7, "dim: manual dim applies")
+    ctl.cmd_dim({"level": 0.4, "for_s": 60})
+    check(abs(w() - 0.4) < 1e-9, "dim: replace lease beats manual dim")
+    c._dim_lease = (c._dim_lease[0], ticks_add(ticks_ms(), -1))
+    c._expire_leases(ticks_ms())
+    check(c._dim_lease is None and abs(w() - 0.7) < 1e-9, "dim: lease expiry falls back to manual dim")
+    ctl.cmd_dim({"level": None, "mode": "replace"})
+    check(abs(w() - 0.8) < 1e-9 and c.manual_dim is None, "dim: level null + mode replace clears manual dim")
+    errs = 0
+    for req in ({"level": 0.5, "for_s": 60, "mode": "cap"}, {"level": 0.5, "mode": "max", "for_s": 5}):
+        try:
+            ctl.cmd_dim(req)
+        except ValueError:
+            errs += 1
+    check(errs == 2, "dim: cap mode and unknown mode rejected")
+    c.manual_dim = 0.6
+    st = ctl.state()
+    check(st.get("selection") == {"scene": "fire"} and st.get("manual_dim") == 0.6,
+          "state: includes selection and manual_dim")
+    dropped = ("playlist", "window", "sched_cap", "dim_cap")
+    check(all(k not in st for k in dropped),
+          "state: dropped playlist/window/sched_cap/dim_cap")
+    c.manual_dim = None
+    check(ctl.state()["manual_dim"] is None, "state: manual_dim null when cleared")
+    import json
+    st["scenes"] = list(st["scenes"]) + ["x" * 12] * 22  # room for ~29 scenes
+    n = len(json.dumps(dict(st, id=2 ** 31, v=1, ok=True, heap=8000000)))
+    check(n < 1400, "state reply stays under the UDP limit with 29 scenes (%d bytes)" % n)
+    ctl.close()
+
+
+def check_overlay_leases():
+    """Overlay leases restore exactly what the config says and survive config reloads."""
+    from lumitron_run import ticks_add, ticks_ms
+
+    def clock(c):
+        return c._find_overlay("clock")
+
+    def expire(c):
+        for name in list(c._ov_leases):
+            c._ov_leases[name] = (c._ov_leases[name][0], ticks_add(ticks_ms(), -1))
+        c._expire_leases(ticks_ms())
+
+    c = _coord_1a()
+    check(clock(c) is None, "overlay: no clock in the config")
+    check(c.set_overlay("clock", False, None, 30) and clock(c) is None,
+          "overlay: show false without a clock is ok (no-op)")
+    expire(c)
+    check(c.set_overlay("clock", True, None, 30) and clock(c) is not None and clock(c).visible,
+          "overlay: a lease creates the clock")
+    check(c.set_overlay("clock", True, None, 30) and len(c.out.overlays) == 1, "overlay: renewal keeps one clock")
+    expire(c)
+    check(clock(c) is None and not c._ov_leases, "overlay: lease expiry removes a clock the config does not have")
+
+    c.set_overlay("clock", True, None, 30)
+    c._apply_config({"selection": {"scene": "fire"}, "wifi": False, "control": False, "overlays": {}})
+    check(clock(c) is not None and clock(c).visible and "clock" in c._ov_leases,
+          "overlay: config reload re-applies a live lease on top")
+    expire(c)
+    check(clock(c) is None, "overlay: ...and on expiry follows the reloaded config (no clock)")
+
+    c = _coord_1a({"overlays": {"clock": {"layout": "row"}}})
+    check(clock(c) is not None and clock(c).visible, "overlay: config clock shown")
+    c.set_overlay("clock", False, None, 30)
+    check(not clock(c).visible, "overlay: a lease hides it")
+    c._apply_config({"selection": {"scene": "fire"}, "wifi": False, "control": False,
+                     "overlays": {"clock": {"layout": "row"}}})
+    check(clock(c) is not None and not clock(c).visible, "overlay: hide lease survives config reload")
+    expire(c)
+    check(clock(c) is not None and clock(c).visible, "overlay: expiry shows the config clock again")
+    c.set_overlay("clock", False)
+    check("clock" not in c._ov_leases and not clock(c).visible, "overlay: show without for_s drops the lease")
+    check(not c.set_overlay("ticker", True, None, 30) and not c.set_overlay("ticker", False, None, 30)
+          and not c.set_overlay(None, False, None, 30) and "ticker" not in c._ov_leases,
+          "overlay: unknown overlay refused (show and hide), no lease recorded")
+    c.set_overlay("clock", True, {"layout": "stack"}, 30)
+    check(clock(c).layout == "stack", "overlay: a leased cfg applies")
+    expire(c)
+    check(clock(c) is not None and clock(c).visible and clock(c).layout == "row",
+          "overlay: expiry restores the config's clock settings")
+    c.set_overlay("clock", None, {"layout": "stack"}, 30)
+    check("clock" in c._ov_leases and clock(c).layout == "stack", "overlay: cfg + for_s without show is a lease")
+    expire(c)
+    check(clock(c).layout == "row", "overlay: ...and its settings go back on expiry")
+    c = _coord_1a()
+    c.set_overlay("clock", True, None, 30)
+    c._ov_leases["clock"] = (True, ticks_add(ticks_ms(), -1))
+    c._apply_config({"selection": {"scene": "fire"}, "wifi": False, "control": False})
+    check(clock(c) is None and not c._ov_leases, "overlay: an already expired lease is not re-applied on config reload")
+
+    os.environ["LUMITRON_RAIL"] = "main"
+    lumitron_run._NP = None
+    import lumitron_coord
+    small = lumitron_coord.Coordinator({"selection": {"scene": "fire"}, "wifi": False, "control": False})
+    small.cfg = dict(small.cfg, cols=11)  # ov_clock is 21-column only
+    check(not small.set_overlay("clock", True, None, 30) and small.set_overlay("clock", False, None, 30),
+          "overlay: show refused where the clock is unsupported, hide is still ok")
+
+
+def check_clock_overlay():
+    """Phase 4 (3.9): clock layouts, anchors, per-part colors, sep dynamics, seconds styles,
+    blocking modes, validation, legacy pixel-hash parity, sprite cache, and per-frame cost."""
+    import lumitron_control
+    import lumitron_font
+    import lumitron_out
+    import ov_clock
+
+    def render_clock(cfg, settings, t_tuple, bg_seed=True, t_now=None):
+        lumitron_run._NP = None
+        os.environ["LUMITRON_RAIL"] = "main"
+        idx = devices.build_index_table(cfg)
+        np = lumitron_run.get_np(cfg, "clk")
+        out = lumitron_out.Output(cfg, idx, np, Power(cfg), brightness=0.30)
+        if bg_seed:
+            fb = out.fb
+            for i in range(len(fb)):
+                fb[i] = (i * 37 + 19) & 255
+        ov = ov_clock.ClockOverlay(cfg, settings)
+        if t_now is not None:
+            ov.t0 = 0
+        out.overlays.append(ov)
+        saved_v, saved_l, saved_t = lumitron_time.time_valid, lumitron_time.local_time, ov_clock.ticks_ms
+        lumitron_time.time_valid = lambda: True
+        lumitron_time.local_time = lambda tz_hours=None, use_dst=None: t_tuple
+        if t_now is not None:
+            ov_clock.ticks_ms = lambda: t_now
+        cap = []
+        orig_w = np.write
+        np.write = lambda: (cap.append(bytes(out.nb)), orig_w())
+        try:
+            out.present()
+        finally:
+            lumitron_time.time_valid, lumitron_time.local_time, ov_clock.ticks_ms = saved_v, saved_l, saved_t
+        return cap[0], lumitron_run.frame_hash(cap[0]), ov, out
+
+    def render_legacy_ref(cfg, settings, t_tuple):
+        """Exact pre-Phase-4 ov_clock rendering algorithm for bit-for-bit legacy hash comparison."""
+        s = {
+            "layout": "stack", "anchor": "tr", "offset": (0, 0), "color": (255, 196, 140),
+            "brightness": 0.10, "legibility": "box", "box_pct": 30, "colon": "blink",
+            "format": "12h", "behavior": "always",
+        }
+        s.update(settings)
+        cols, rows = cfg["cols"], cfg["rows"]
+        layout = "row" if s["layout"] == "row" else "stack"
+        font = lumitron_font.FONT_3x5 if layout == "row" else lumitron_font.FONT_4x5
+        fh = lumitron_font.font_height(font)
+        box = s["legibility"] == "box"
+        box_q8 = int(float(s["box_pct"]) * 256 // 100)
+        blink = layout == "row" and s["colon"] == "blink"
+        use_12h = s["format"] != "24h"
+        hh, mm, _ = lumitron_time.hhmm(t_tuple, use_12h)
+        colon_on = (not blink) or (t_tuple[5] % 2 == 0)
+        if len(hh) < 2:
+            hh = " " + hh
+        if layout == "row":
+            wh = lumitron_font.text_width(font, hh)
+            w = wh + 3 + lumitron_font.text_width(font, mm)
+            h = fh
+        else:
+            w = max(lumitron_font.text_width(font, hh), lumitron_font.text_width(font, mm))
+            h = fh * 2 + 1
+        m = 1 if box else 0
+        anchor = s["anchor"]
+        dx, dy = s["offset"]
+        x0 = m if anchor in ("tl", "bl") else (cols - m - w if anchor in ("tr", "br") else (cols - w) // 2)
+        y_top = (rows - 1 - m) if anchor in ("tl", "tr", "top") else (h - 1 + m)
+        x0 += dx
+        y_top += dy
+        lit = bytearray(cols * rows * 3)
+        if layout == "row":
+            x = x0 + lumitron_font.draw_text(lit, cols, rows, x0, y_top, hh, (1, 0, 0), font) + 1
+            if colon_on:
+                lumitron_font.draw_text(lit, cols, rows, x, y_top, ":", (1, 0, 0), font)
+            lumitron_font.draw_text(lit, cols, rows, x + 2, y_top, mm, (1, 0, 0), font)
+        else:
+            y = y_top
+            for line in (hh, mm):
+                lw = lumitron_font.text_width(font, line)
+                lumitron_font.draw_text(lit, cols, rows, x0 + w - lw, y, line, (1, 0, 0), font)
+                y -= fh + 1
+        glyph = [p for p in range(cols * rows) if lit[p * 3]]
+        box_px = []
+        if box:
+            gl = set(glyph)
+            for yy in range(y_top - h + 1 - m, y_top + m + 1):
+                if 0 <= yy < rows:
+                    for xx in range(x0 - m, x0 + w + m):
+                        if 0 <= xx < cols:
+                            p = yy * cols + xx
+                            if p not in gl:
+                                box_px.append(p)
+        lumitron_run._NP = None
+        os.environ["LUMITRON_RAIL"] = "main"
+        idx = devices.build_index_table(cfg)
+        np = lumitron_run.get_np(cfg, "ref")
+        out = lumitron_out.Output(cfg, idx, np, Power(cfg), brightness=0.30)
+        for i in range(len(out.fb)):
+            out.fb[i] = (i * 37 + 19) & 255
+
+        class RefOv(lumitron_out.Overlay):
+            def draw(self, o):
+                if box:
+                    for p in box_px:
+                        o.ov_dim(p, box_q8)
+                r, g, b = o.ov_rgb(tuple(s["color"]), float(s["brightness"]))
+                for p in glyph:
+                    o.ov_set(p, r, g, b)
+
+        out.overlays.append(RefOv())
+        cap = []
+        orig_w = np.write
+        np.write = lambda: (cap.append(bytes(out.nb)), orig_w())
+        out.present()
+        return lumitron_run.frame_hash(cap[0])
+
+    # 1. Legacy configs produce bit-for-bit identical pixels to pre-Phase-4 renderer (and new aliases)
+    cfg21 = devices.get_device_config("21x31")
+    legacy_cases = (
+        ({}, {}, (2026, 12, 4, 9, 5, 4, 4, 338, False)),
+        ({"layout": "row", "anchor": "top", "color": [100, 200, 255], "colon": "blink",
+          "legibility": "box", "box_pct": 25},
+         {"layout": "row", "anchor": "top",
+          "colors": {"hours": [100, 200, 255], "minutes": [100, 200, 255],
+                     "seconds": [100, 200, 255], "sep": [100, 200, 255]},
+          "sep": "blink", "blocking": "box", "box_pct": 25},
+         (2026, 12, 4, 10, 15, 4, 4, 338, False)),
+        ({"layout": "row", "anchor": "top", "color": [100, 200, 255], "colon": "blink",
+          "legibility": "box", "box_pct": 25},
+         {"layout": "row", "anchor": "top",
+          "colors": {"hours": [100, 200, 255], "minutes": [100, 200, 255],
+                     "seconds": [100, 200, 255], "sep": [100, 200, 255]},
+          "sep": "blink", "blocking": "box", "box_pct": 25},
+         (2026, 12, 4, 10, 15, 5, 4, 338, False)),
+        ({"layout": "row", "anchor": "bl", "color": [255, 128, 64], "colon": "solid", "legibility": "none"},
+         {"layout": "row", "anchor": "bl",
+          "colors": {"hours": [255, 128, 64], "minutes": [255, 128, 64], "sep": [255, 128, 64]},
+          "sep": "solid", "blocking": "none"},
+         (2026, 12, 4, 22, 45, 3, 4, 338, False)),
+        ({"layout": "stack", "anchor": "br", "offset": [-1, 2], "format": "24h", "legibility": "none"},
+         {"layout": "stack", "anchor": "br", "offset": [-1, 2], "format": "24h", "blocking": "none"},
+         (2026, 12, 4, 22, 45, 3, 4, 338, False)),
+    )
+    legacy_ok = True
+    for leg_cfg, new_cfg, tt in legacy_cases:
+        h_ref = render_legacy_ref(cfg21, leg_cfg, tt)
+        _, h_leg, _, _ = render_clock(cfg21, leg_cfg, tt)
+        _, h_new, _, _ = render_clock(cfg21, new_cfg, tt)
+        if h_leg != h_ref or h_new != h_ref:
+            legacy_ok = False
+    check(legacy_ok, "clock: legacy configs (color/colon/legibility) match pre-Phase-4 pixel hashes")
+
+    # 2. Every layout x seconds style renders cleanly inside panel bounds for anchors tl/br/center
+    t_wide = (2026, 12, 4, 23, 58, 34, 4, 338, False)  # widest digits (23:58:34 in 24h)
+    bounds_ok = True
+    tested = 0
+    for prof in ("21x31", "21x32"):
+        pcfg = devices.get_device_config(prof)
+        n_px = pcfg["cols"] * pcfg["rows"]
+        for layout in ("row", "stack", "large"):
+            for sec_style in ("off", "below", "dot", "bar"):
+                for anchor in ("tl", "br", "center"):
+                    for blocking in ("none", "box", "shadow"):
+                        s = {"layout": layout, "seconds": sec_style, "anchor": anchor,
+                             "blocking": blocking, "format": "24h", "sep": "solid"}
+                        buf, _, ov, _ = render_clock(pcfg, s, t_wide, bg_seed=False)
+                        all_px = ov._hours + ov._mins + ov._sep + ov._secs + ov._block
+                        if not (ov._hours and ov._mins and sum(buf) > 0):
+                            bounds_ok = False
+                        if any(p < 0 or p >= n_px for p in all_px):
+                            bounds_ok = False
+                        if sec_style != "off" and not ov._secs:
+                            bounds_ok = False
+                        if sec_style == "below" and ov._eff_sec != "below":
+                            bounds_ok = False
+                        if sec_style == "dot" and (-1 in ov._perim or len(ov._secs) != 1):
+                            bounds_ok = False
+                        if sec_style == "bar" and (-1 in ov._bar or not ov._secs):
+                            bounds_ok = False
+                        # Verify zero digit clipping against unclipped font pixel counts
+                        cfont = lumitron_font.compile_font(ov.font)
+                        exp_h = sum(len(cfont[ch][1]) for ch in "23")
+                        exp_m = sum(len(cfont[ch][1]) for ch in "58")
+                        if len(ov._hours) != exp_h or len(ov._mins) != exp_m:
+                            bounds_ok = False
+                        if sec_style == "below":
+                            c35 = lumitron_font.compile_font(lumitron_font.FONT_3x5)
+                            exp_s = sum(len(c35[ch][1]) for ch in "34")
+                            if len(ov._secs) != exp_s:
+                                bounds_ok = False
+                        tested += 1
+    check(bounds_ok, "clock: all %d layout x seconds x anchor(tl/br/center) x blocking combos render unclipped inside bounds" % tested)
+
+    # 3. `below` falls back to `bar` when panel is too short to fit 7x10 + 3x5 below
+    short_cfg = dict(cfg21, rows=26, leds_per_col=27, num_leds=21 * 27)
+    ov_short = ov_clock.ClockOverlay(short_cfg, {"layout": "large", "seconds": "below", "blocking": "box"})
+    ov_short._build_time("12", "34")
+    check(ov_short._eff_sec == "bar" and len(ov_short._bar) > 0,
+          "clock: seconds='below' falls back to 'bar' when height does not fit")
+
+    # 4. Per-part colors, sep throb, seconds dot/bar progression, shadow blocking
+    buf_col, _, ov_col, out_col = render_clock(
+        cfg21,
+        {"layout": "large", "anchor": "center", "seconds": "bar", "sep": "solid", "blocking": "shadow",
+         "colors": {"hours": [255, 0, 0], "minutes": [0, 255, 0],
+                    "seconds": [0, 0, 255], "sep": [255, 255, 0]},
+         "brightness": 0.4},
+        (2026, 12, 4, 12, 34, 30, 4, 338, False), bg_seed=False,
+    )
+    def px_rgb(buf, out, p):
+        o = out.idxb[p]
+        return (buf[o + out.ro], buf[o + out.go], buf[o + out.bo])
+
+    ch = px_rgb(buf_col, out_col, ov_col._hours[0])
+    cm = px_rgb(buf_col, out_col, ov_col._mins[0])
+    cs = px_rgb(buf_col, out_col, ov_col._secs[0])
+    cp = px_rgb(buf_col, out_col, ov_col._sep[0])
+    check(ch[0] > 0 and ch[1] == 0 and cm[1] > 0 and cm[0] == 0
+          and cs[2] > 0 and cs[0] == 0 and cp[0] > 0 and cp[1] > 0 and cp[2] == 0,
+          "clock: per-part colors (hours/minutes/seconds/sep) render distinctly")
+
+    # Shadow darkens only 1-px outline around lit pixels, strictly smaller than full box
+    _, _, ov_sh, _ = render_clock(cfg21, {"layout": "row", "anchor": "center", "blocking": "shadow", "sep": "solid"},
+                                  (2026, 12, 4, 10, 10, 0, 4, 338, False), bg_seed=True)
+    _, _, ov_bx, _ = render_clock(cfg21, {"layout": "row", "anchor": "center", "blocking": "box", "sep": "solid"},
+                                  (2026, 12, 4, 10, 10, 0, 4, 338, False), bg_seed=True)
+    lit_sh = set(ov_sh._hours) | set(ov_sh._mins) | set(ov_sh._sep)
+    check(len(ov_sh._block) > 0 and not (set(ov_sh._block) & lit_sh) and len(ov_sh._block) <= len(ov_bx._block),
+          "clock: shadow blocking outlines glyphs without overlapping them (%d vs box %d px)"
+          % (len(ov_sh._block), len(ov_bx._block)))
+
+    # Shadow is the orthogonal outline only: no pixel that touches the glyphs just diagonally
+    t1010 = (2026, 12, 4, 10, 10, 0, 4, 338, False)
+    orth_ok = True
+    for layout in ("row", "stack", "large"):
+        _, _, ov_o, _ = render_clock(cfg21, {"layout": layout, "blocking": "shadow", "sep": "solid"}, t1010)
+        lit = set(ov_o._hours) | set(ov_o._mins) | set(ov_o._sep)
+        cols = cfg21["cols"]
+        for p in ov_o._block:
+            x = p % cols
+            nb = {p - cols, p + cols}
+            if x > 0:
+                nb.add(p - 1)
+            if x + 1 < cols:
+                nb.add(p + 1)
+            if not (nb & lit):
+                orth_ok = False
+        eight = ov_clock._shadow_pixels(lit, lit, cols, cfg21["rows"])
+        if len(eight) != len(ov_o._block) or len(ov_o._block) == 0:
+            orth_ok = False
+    check(orth_ok, "clock: shadow darkens only orthogonal neighbours of lit pixels (row/stack/large)")
+
+    # Opacity (0..100 %, box and shadow); legacy box_pct = 100 - opacity; opacity wins
+    q8 = lambda st: ov_clock.ClockOverlay(cfg21, st).box_q8
+    check(q8({}) == q8({"opacity": 70}) == q8({"box_pct": 30}) == 76 and q8({"box_pct": 25}) == q8({"opacity": 75})
+          and q8({"opacity": 40, "box_pct": 90}) == q8({"opacity": 40}) and q8({"opacity": 100}) == 0
+          and q8({"opacity": 0}) == 256,
+          "clock: opacity default 70 = legacy box_pct 30; opacity wins over box_pct")
+    _, h_box70, _, _ = render_clock(cfg21, {"layout": "row", "blocking": "box"}, t1010)
+    _, h_box0, _, _ = render_clock(cfg21, {"layout": "row", "blocking": "box", "opacity": 0}, t1010)
+    _, h_sh0, _, _ = render_clock(cfg21, {"layout": "row", "blocking": "shadow", "opacity": 0}, t1010)
+    b_full, _, ov_full, out_full = render_clock(cfg21, {"layout": "row", "blocking": "box", "opacity": 100}, t1010)
+    b_sh, _, ov_shf, out_shf = render_clock(cfg21, {"layout": "row", "blocking": "shadow", "opacity": 100}, t1010)
+    check(h_box0 == h_sh0 != h_box70   # box and shadow touch different pixels: equal = untouched
+          and all(px_rgb(b_full, out_full, p) == (0, 0, 0) for p in ov_full._block)
+          and all(px_rgb(b_sh, out_shf, p) == (0, 0, 0) for p in ov_shf._block),
+          "clock: opacity 0 leaves the scene untouched, 100 blacks out the box / shadow")
+
+    # Seconds bar / dot and the box hug the lit digits: a one-digit hour leaves no empty slot
+    fit_ok = True
+    fit_ev = []
+    cols = cfg21["cols"]
+    for layout in ("row", "stack", "large"):
+        for hh in ("9", "12"):
+            lit_x = None
+            for sec_style in ("bar", "dot", "below"):
+                ov_f = ov_clock.ClockOverlay(cfg21, {"layout": layout, "seconds": sec_style, "blocking": "box"})
+                ov_f._build_time(hh, "41")
+                ov_f._update_sec(7, True)
+                lit_x = [p % cols for p in ov_f._hours + ov_f._mins + ov_f._sep]
+                lo, hi = min(lit_x), max(lit_x)
+                if sec_style == "bar":
+                    track = [p % cols for p in ov_f._bar if p >= 0]
+                    fit_ok &= (min(track), max(track)) == (lo, hi)
+                elif sec_style == "dot":
+                    track = [p % cols for p in ov_f._perim if p >= 0]
+                    fit_ok &= (min(track), max(track)) == (lo - 1, hi + 1)
+                if ov_f._eff_sec == "below":
+                    lo = min([lo] + [p % cols for p in ov_f._secs])
+                    hi = max([hi] + [p % cols for p in ov_f._secs])
+                box_x = [p % cols for p in ov_f._box_no_sep]
+                fit_ok &= (min(box_x), max(box_x)) == (max(0, lo - 1), min(cols - 1, hi + 1))
+            fit_ev.append("%s %s:41 %d..%d" % (layout, hh, min(lit_x), max(lit_x)))
+    check(fit_ok, "clock: seconds bar / dot and box span the lit digits (%s)" % ", ".join(fit_ev))
+
+    # ...and a one-digit hour has no blank place: centred anchors centre it, left anchors start at the edge
+    place_ok = True
+    for layout in ("row", "large"):
+        for anchor in ("center", "top", "bottom", "tl", "bl"):
+            ov_p = ov_clock.ClockOverlay(cfg21, {"layout": layout, "anchor": anchor, "blocking": "box"})
+            ov_p._build_time("9", "41")
+            xs = [p % cols for p in ov_p._hours + ov_p._mins + ov_p._sep]
+            left, right = min(xs), cols - 1 - max(xs)
+            place_ok &= (abs(left - right) <= 1) if anchor in ("center", "top", "bottom") else left == 1
+    check(place_ok, "clock: 9:41 is centred by centred anchors and starts at the margin for tl / bl")
+
+    # Throb changes separator brightness over its cycle
+    b_t0, _, ov_t0, out_t0 = render_clock(
+        cfg21, {"layout": "row", "sep": "throb", "blocking": "none", "brightness": 0.5},
+        (2026, 12, 4, 10, 10, 0, 4, 338, False), bg_seed=False, t_now=0,
+    )
+    b_t1, _, ov_t1, out_t1 = render_clock(
+        cfg21, {"layout": "row", "sep": "throb", "blocking": "none", "brightness": 0.5},
+        (2026, 12, 4, 10, 10, 0, 4, 338, False), bg_seed=False, t_now=ov_clock.THROB_PERIOD_MS // 2,
+    )
+    check(sum(px_rgb(b_t1, out_t1, ov_t1._sep[0])) > sum(px_rgb(b_t0, out_t0, ov_t0._sep[0])),
+          "clock: sep='throb' smoothly modulates separator brightness")
+
+    # Dot travels around the perimeter across the minute; bar fills monotonically
+    dot_pos = []
+    bar_lens = []
+    for sec in (0, 15, 30, 45, 59):
+        tt = (2026, 12, 4, 10, 10, sec, 4, 338, False)
+        _, _, ov_d, _ = render_clock(cfg21, {"layout": "stack", "anchor": "center", "seconds": "dot"}, tt, bg_seed=False)
+        _, _, ov_b, _ = render_clock(cfg21, {"layout": "stack", "anchor": "center", "seconds": "bar"}, tt, bg_seed=False)
+        dot_pos.append(ov_d._secs[0])
+        bar_lens.append(len(ov_b._secs))
+    check(len(set(dot_pos[:4])) == 4 and bar_lens[0] >= 1 and bar_lens == sorted(bar_lens) and bar_lens[-1] > bar_lens[0],
+          "clock: seconds dot moves around box (%s) and bar fills over minute (%s)" % (dot_pos[:4], bar_lens))
+
+    # 5. Config validation (selection.overlays.clock, legacy overlays.clock, UDP overlay cmd)
+    c = _coord_1a()
+    full_clock = {
+        "layout": "large", "anchor": "center", "offset": [1, -2],
+        "colors": {"hours": [255, 180, 100], "minutes": [180, 220, 255],
+                   "seconds": [120, 255, 160], "sep": [255, 120, 120]},
+        "sep": "throb", "seconds": "below", "blocking": "shadow", "box_pct": 25,
+        "format": "24h", "behavior": "periodic", "period_s": 120, "show_s": 15,
+        "fade_ms": 500, "brightness": 0.25,
+    }
+    check(c.validate_config({"selection": {"scene": "blank", "overlays": {"clock": full_clock}}}) is None
+          and c.validate_config({"overlays": {"clock": {"color": [200, 150, 100], "colon": "solid", "legibility": "none"}}}) is None
+          and c.validate_config({"selection": {"scene": "forest", "overlays": {"clock": False}}}) is None,
+          "clock: valid full new schema, legacy keys, and boolean toggle accepted")
+    bad_clocks = (
+        {"layout": "huge"}, {"layout": 3}, {"anchor": "middle"},
+        {"offset": [1]}, {"offset": [True, 0]}, {"offset": [100, 0]},
+        {"color": [255, 0]}, {"color": [300, 0, 0]}, {"color": "warm"},
+        {"colors": []}, {"colors": {"hour": [1, 2, 3]}}, {"colors": {"hours": [1, 2, 3, 4]}},
+        {"sep": "pulse"}, {"colon": "throb"}, {"seconds": "ring"},
+        {"blocking": "outline"}, {"legibility": "shadow"},
+        {"box_pct": -1}, {"box_pct": 101}, {"box_pct": True},
+        {"opacity": -1}, {"opacity": 101}, {"opacity": True}, {"opacity": "70"},
+        {"format": "military"}, {"behavior": "never"},
+        {"period_s": 0}, {"show_s": -1}, {"fade_ms": 0},
+        {"brightness": 1.0}, {"brightness": -0.1}, {"brightness": False},
+    )
+    bad_sel_ok = all(c.validate_config({"selection": {"scene": "forest", "overlays": {"clock": b}}}) for b in bad_clocks)
+    bad_top_ok = all(c.validate_config({"overlays": {"clock": b}}) for b in bad_clocks[:5])
+    bad_type_ok = bool(c.validate_config({"selection": {"scene": "forest", "overlays": {"clock": "row"}}}))
+    check(bad_sel_ok and bad_top_ok and bad_type_ok,
+          "clock: all %d malformed clock configs rejected in validate_config" % (len(bad_clocks) + 1))
+
+    ctl = lumitron_control.Control(c)
+    try:
+        ctl.cmd_overlay({"name": "clock", "cfg": {"layout": "huge"}})
+        udp_rejected = False
+    except ValueError:
+        udp_rejected = True
+    ctl.close()
+    check(udp_rejected, "clock: malformed UDP overlay cfg rejected")
+
+    # 6. Sprite cache rebuild counts & per-frame cost (< 1 ms extra in CPython with seconds on)
+    lumitron_run._NP = None
+    os.environ["LUMITRON_RAIL"] = "main"
+    idx = devices.build_index_table(cfg21)
+    np = lumitron_run.get_np(cfg21, "perf")
+    out_base = lumitron_out.Output(cfg21, idx, np, Power(cfg21), brightness=0.30)
+    for i in range(len(out_base.fb)):
+        out_base.fb[i] = (i * 17) & 255
+    saved_v, saved_l = lumitron_time.time_valid, lumitron_time.local_time
+    lumitron_time.time_valid = lambda: True
+    sec_box = [0]
+    lumitron_time.local_time = lambda tz_hours=None, use_dst=None: (2026, 12, 4, 10, 15, sec_box[0], 4, 338, False)
+    try:
+        n_frames = 300
+        # Baseline without overlay
+        t0 = time.perf_counter()
+        for f in range(n_frames):
+            sec_box[0] = (f // 30) % 60
+            out_base.present()
+        base_ms = (time.perf_counter() - t0) * 1000.0 / n_frames
+
+        extra_max = 0.0
+        cache_ok = True
+        for sec_style in ("below", "dot", "bar"):
+            ov = ov_clock.ClockOverlay(cfg21, {"layout": "large", "anchor": "center",
+                                               "seconds": sec_style, "blocking": "shadow", "sep": "throb"})
+            builds = [0, 0]
+            orig_bt, orig_us = ov._build_time, ov._update_sec
+
+            def wrap_bt(hh, mm, _f=orig_bt, _b=builds):
+                _b[0] += 1
+                return _f(hh, mm)
+
+            def wrap_us(sec, sep_on, _f=orig_us, _b=builds):
+                _b[1] += 1
+                return _f(sec, sep_on)
+
+            ov._build_time = wrap_bt
+            ov._update_sec = wrap_us
+            out_base.overlays = [ov]
+            t0 = time.perf_counter()
+            for f in range(n_frames):
+                sec_box[0] = (f // 30) % 60  # 10 distinct seconds across 300 frames
+                out_base.present()
+            dt_ms = (time.perf_counter() - t0) * 1000.0 / n_frames - base_ms
+            if dt_ms > extra_max:
+                extra_max = dt_ms
+            if builds[0] != 1 or builds[1] != 10:
+                cache_ok = False
+        out_base.overlays = []
+    finally:
+        lumitron_time.time_valid, lumitron_time.local_time = saved_v, saved_l
+    check(cache_ok, "clock: sprite cache rebuilds _build_time once/min and _update_sec once/sec")
+    check(extra_max < 1.0, "clock: per-frame cost with seconds on < 1 ms extra in CPython (max %.3f ms)" % extra_max)
+
+
+def check_clock_scene_options():
+    """Per-scene clock options (scenes.<name>.clock): replace the global options for that scene,
+    show/hide stays global, rebuilt on scene starts, leases win, validated like the global ones."""
+    import lumitron_coord
+    from lumitron_run import ticks_add, ticks_ms
+
+    glob = {"layout": "row", "anchor": "tr", "colors": {"hours": [255, 0, 0]}}
+    own = {"layout": "large", "anchor": "center"}
+    base = {"selection": {"scene": "forest", "overlays": {"clock": glob}},
+            "scenes": {"forest": {"brightness": 0.5, "clock": own}, "fire": {"brightness": 0.4}}}
+    c = _coord_1a(base)
+
+    def clock():
+        return c._find_overlay("clock")
+
+    check(c._clock_options("forest") == own and c._clock_options("fire") == glob
+          and c._clock_options("matrix") == glob,
+          "clock scenes: a scene's own options replace the global ones, others use the global")
+    check(clock() is not None and clock().layout == "large" and clock().col_hours == ov_default_color(),
+          "clock scenes: the override replaces (no key merge with the global colors)")
+
+    clock().visible = False   # e.g. a hide lease
+    first = clock()
+    c._sync_clock("fire")
+    check(clock() is not first and clock().layout == "row" and not clock().visible and len(c.out.overlays) == 1,
+          "clock scenes: a scene start rebuilds the clock with that scene's options, keeping visibility")
+    same = clock()
+    c._sync_clock("matrix")
+    check(clock() is same, "clock scenes: equal options keep the clock (periodic timing carries on)")
+    c._sync_clock("forest")
+    check(clock().layout == "large", "clock scenes: back to the customized scene")
+
+    off = _coord_1a(dict(base, selection={"scene": "forest", "overlays": {"clock": False}}))
+    check(off._find_overlay("clock") is None, "clock scenes: show/hide stays global (off = no clock anywhere)")
+    off._sync_clock("forest")
+    check(off._find_overlay("clock") is None, "clock scenes: a scene start does not create a hidden clock")
+
+    c.set_overlay("clock", True, {"layout": "stack"}, 30)
+    c._sync_clock("fire")
+    check(clock().layout == "stack", "clock scenes: a leased cfg wins over scene options")
+    c.current = "fire"
+    c._ov_leases["clock"] = (True, ticks_add(ticks_ms(), -1))
+    c._expire_leases(ticks_ms())
+    check(clock().layout == "row", "clock scenes: lease expiry restores the running scene's options")
+
+    check(c.validate_config(base) is None
+          and c.validate_config(dict(base, scenes={"forest": {"clock": None}})) is None,
+          "clock scenes: valid override and null override accepted")
+    e1 = c.validate_config(dict(base, scenes={"forest": {"clock": {"layout": "huge"}}}))
+    e2 = c.validate_config(dict(base, scenes={"forest": {"clock": "large"}}))
+    e3 = c.validate_config(dict(base, scenes={"forest": {"clock": {"opacity": 120}}}))
+    check(bool(e1) and e1.startswith("scenes.forest.clock.layout") and bool(e2) and bool(e3),
+          "clock scenes: malformed scene clock options refused (%s)" % e1)
+
+    # End to end: the coordinator starts the selected scene with its own clock options
+    os.environ["LUMITRON_COORD_S"] = "1.0"
+    lumitron_run._NP = None
+    run_c = lumitron_coord.Coordinator({"selection": {"scene": "blank", "overlays": {"clock": glob}},
+                                        "scenes": {"blank": {"clock": own}},
+                                        "wifi": False, "control": False, "fade_ms": 100})
+    run_c.current = None
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        asyncio.run(run_c.run())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        os.environ.pop("LUMITRON_COORD_S", None)
+    rc = run_c._find_overlay("clock")
+    check(rc is not None and rc.layout == "large" and rc.anchor == "center",
+          "clock scenes: a running scene shows its own clock options")
+    check(run_c.clock_state() == {"layout": "large", "anchor": "center", "blocking": "box", "opacity": 70}
+          and off.clock_state() is None,
+          "clock scenes: the state reply's clock field shows the options in use")
+
+
+def ov_default_color():
+    import ov_clock
+    return ov_clock.DEFAULT_COLOR
+
+
+def check_confirmed_switching():
+    """Phase 3 (3.2): scene_seq increments only after first frame, pending tracks switches,
+    scene_error records crashes/failures and clears on next successful switch, crashing
+    selected scene falls back to blank without reboot looping."""
+    import lumitron_control
+    import lumitron_coord
+    import scenes
+
+    # 1. Normal switch: fire -> matrix; verify seq only increments after first presented frame
+    os.environ["LUMITRON_COORD_S"] = "3.0"
+    os.environ["LUMITRON_RAIL"] = "main"
+    os.environ.pop("LUMITRON_SEED", None)
+    lumitron_run._NP = None
+    saved = sys.modules.copy()
+    for m in ("demo_fire", "demo_matrix"):
+        sys.modules.pop(m, None)
+    c = lumitron_coord.Coordinator({"selection": {"scene": "fire"}, "wifi": False, "control": False, "fade_ms": 200})
+    ctl = lumitron_control.Control(c)
+
+    snapshots = {}
+
+    async def run_switch():
+        t = asyncio.create_task(c.run())
+        while c.scene_seq < 1 or c.out.level < 0.9:
+            await asyncio.sleep(0.01)
+        snapshots["after_boot"] = ctl.state()
+        seq_before = c.scene_seq
+        c.request_scene("matrix")
+        snapshots["right_after_req"] = ctl.state()
+        await asyncio.sleep(0.06)  # mid fade-out of fire
+        snapshots["mid_fade"] = ctl.state()
+        while not (c.current == "matrix" and c.scene_seq > seq_before):
+            await asyncio.sleep(0.01)
+        snapshots["after_switch"] = ctl.state()
+        c.stop_at = lumitron_run.ticks_ms()
+        await t
+
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        asyncio.run(run_switch())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        os.environ.pop("LUMITRON_COORD_S", None)
+        ctl.close()
+    sys.modules.clear()
+    sys.modules.update(saved)
+
+    s0 = snapshots["after_boot"]
+    s1 = snapshots["right_after_req"]
+    s2 = snapshots["mid_fade"]
+    s3 = snapshots["after_switch"]
+    check(s0["scene"] == "fire" and s0["scene_seq"] == 1 and s0["pending"] is None and s0["scene_error"] is None,
+          "confirm: initial scene increments scene_seq=1 and clears pending")
+    check(s1["scene"] == "fire" and s1["scene_seq"] == 1 and s1["pending"] == "matrix",
+          "confirm: request_scene queues pending='matrix' without incrementing scene_seq")
+    check(s2["scene_seq"] == 1 and s2["pending"] == "matrix",
+          "confirm: during fade-out pending stays 'matrix' and scene_seq stays 1")
+    check(s3["scene"] == "matrix" and s3["scene_seq"] == 2 and s3["pending"] is None and s3["scene_error"] is None,
+          "confirm: after first frame of matrix scene_seq=2 and pending=None")
+
+    # 2. Slow-starting scene: seq must NOT increment while scene is running before its first present()
+    gate = asyncio.Event()
+    slow = types.ModuleType("slow_start_check")
+
+    async def slow_run(ctx):
+        await gate.wait()
+        while True:
+            await ctx.present()
+
+    slow.run = slow_run
+    slow.TITLE = "SLOW"
+    scenes.SCENES["slow_check"] = {"module": "slow_start_check", "params": {}, "title": "Slow", "kind": "ambient"}
+    os.environ["LUMITRON_COORD_S"] = "3.0"
+    lumitron_run._NP = None
+    saved = sys.modules.copy()
+    sys.modules["slow_start_check"] = slow
+    c_slow = lumitron_coord.Coordinator({"selection": {"scene": "slow_check"}, "wifi": False, "control": False, "fade_ms": 40})
+    ctl_slow = lumitron_control.Control(c_slow)
+
+    async def run_slow():
+        t = asyncio.create_task(c_slow.run())
+        while c_slow.current != "slow_check":
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.03)
+        st_before = ctl_slow.state()
+        gate.set()
+        while c_slow.scene_seq < 1:
+            await asyncio.sleep(0.01)
+        st_after = ctl_slow.state()
+        c_slow.stop_at = lumitron_run.ticks_ms()
+        await t
+        return st_before, st_after
+
+    sys.stdout = open(os.devnull, "w")
+    try:
+        st_before, st_after = asyncio.run(run_slow())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        os.environ.pop("LUMITRON_COORD_S", None)
+        ctl_slow.close()
+    sys.modules.clear()
+    sys.modules.update(saved)
+    scenes.SCENES.pop("slow_check", None)
+    check(st_before["scene_seq"] == 0 and st_before["pending"] == "slow_check",
+          "confirm: before first frame scene_seq stays 0 and pending='slow_check'")
+    check(st_after["scene_seq"] == 1 and st_after["pending"] is None,
+          "confirm: first frame increments scene_seq=1 and clears pending")
+
+    # 3. Selected scene crashes -> scene_error populated + plays blank (no reboot loop); next good switch clears scene_error
+    bad_sel = types.ModuleType("bad_sel_check")
+
+    async def bad_sel_run(ctx):
+        raise ValueError("boom in selected scene")
+
+    bad_sel.run = bad_sel_run
+    bad_sel.TITLE = "BAD"
+    scenes.SCENES["bad_sel"] = {"module": "bad_sel_check", "params": {}, "title": "Bad", "kind": "ambient"}
+    os.environ["LUMITRON_COORD_S"] = "3.0"
+    lumitron_run._NP = None
+    saved = sys.modules.copy()
+    sys.modules["bad_sel_check"] = bad_sel
+    sys.modules.pop("demo_fire", None)
+    c_bad = lumitron_coord.Coordinator({"selection": {"scene": "bad_sel"}, "wifi": False, "control": False, "fade_ms": 60})
+    ctl_bad = lumitron_control.Control(c_bad)
+
+    async def run_bad_sel():
+        t = asyncio.create_task(c_bad.run())
+        while not (c_bad.current == "blank" and c_bad.scene_seq >= 1):
+            await asyncio.sleep(0.01)
+        st_blank = ctl_bad.state()
+        seq_blank = c_bad.scene_seq
+        c_bad.request_scene("fire")
+        while not (c_bad.current == "fire" and c_bad.scene_seq > seq_blank):
+            await asyncio.sleep(0.01)
+        st_recovered = ctl_bad.state()
+        c_bad.stop_at = lumitron_run.ticks_ms()
+        await t
+        return st_blank, st_recovered
+
+    sys.stdout = open(os.devnull, "w")
+    try:
+        st_blank, st_recovered = asyncio.run(run_bad_sel())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        os.environ.pop("LUMITRON_COORD_S", None)
+        ctl_bad.close()
+    sys.modules.clear()
+    sys.modules.update(saved)
+    scenes.SCENES.pop("bad_sel", None)
+    check(st_blank["scene"] == "blank" and st_blank["pending"] is None
+          and isinstance(st_blank["scene_error"], dict)
+          and st_blank["scene_error"].get("scene") == "bad_sel"
+          and "boom" in st_blank["scene_error"].get("error", ""),
+          "confirm: crashing selected scene plays blank and preserves scene_error (%s)" % (st_blank["scene_error"],))
+    check(st_recovered["scene"] == "fire" and st_recovered["scene_error"] is None
+          and st_recovered["scene_seq"] > st_blank["scene_seq"],
+          "confirm: next successful switch clears scene_error and advances scene_seq")
+
+    # 4. Import failure and refused unknown scene also populate scene_error
+    scenes.SCENES["missing_mod"] = {"module": "definitely_no_such_module_xyz", "params": {}, "title": "Missing", "kind": "ambient"}
+    os.environ["LUMITRON_COORD_S"] = "2.0"
+    lumitron_run._NP = None
+    saved = sys.modules.copy()
+    c_imp = lumitron_coord.Coordinator({"selection": {"scene": "missing_mod"}, "wifi": False, "control": False, "fade_ms": 40})
+    ctl_imp = lumitron_control.Control(c_imp)
+
+    async def run_imp():
+        t = asyncio.create_task(c_imp.run())
+        while not (c_imp.current == "blank" and c_imp.scene_seq >= 1):
+            await asyncio.sleep(0.01)
+        st_imp = ctl_imp.state()
+        c_imp.stop_at = lumitron_run.ticks_ms()
+        await t
+        return st_imp
+
+    sys.stdout = open(os.devnull, "w")
+    try:
+        st_imp = asyncio.run(run_imp())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        os.environ.pop("LUMITRON_COORD_S", None)
+        ctl_imp.close()
+    sys.modules.clear()
+    sys.modules.update(saved)
+    scenes.SCENES.pop("missing_mod", None)
+    check(st_imp["scene"] == "blank" and isinstance(st_imp["scene_error"], dict)
+          and st_imp["scene_error"].get("scene") == "missing_mod",
+          "confirm: import error sets scene_error and falls back to blank")
+
+
+def check_orientation():
+    """Phase 3 (3.6): 3 profiles x 4 flag combinations, parallax uses ctx/Output map,
+    ov_orient overlay (21-col T/B/L/R + corner, 11x16 corner only), config + UDP preview lease."""
+    import lumitron_control
+    import lumitron_coord
+    import ov_orient
+    from lumitron_run import ticks_add, ticks_ms
+
+    # 1. All 3 profiles x 4 (invert_x, invert_y) combinations
+    for profile in ("11x16", "21x31", "21x32"):
+        cfg = devices.get_device_config(profile)
+        cols, rows = cfg["cols"], cfg["rows"]
+        base_set = set(devices.build_index_table(cfg))
+        all_ok = True
+        for inv_x in (False, True):
+            for inv_y in (False, True):
+                tbl = devices.build_index_table(cfg, inv_x, inv_y)
+                exp_00 = devices.get_pixel_index(cols - 1 if inv_x else 0, rows - 1 if inv_y else 0, cfg)
+                exp_max = devices.get_pixel_index(0 if inv_x else cols - 1, 0 if inv_y else rows - 1, cfg)
+                if (len(tbl) != cols * rows or set(tbl) != base_set
+                        or tbl[0] != exp_00 or tbl[-1] != exp_max):
+                    all_ok = False
+                # Verify Output.present routes logical (0,0) to exp_00 in np.buf
+                lumitron_run._NP = None
+                os.environ["LUMITRON_RAIL"] = "main"
+                ctx = lumitron_run.make_ctx("ori", 0.5, 40, cfg=cfg, power=Power(cfg))
+                ctx.out.set_index_table(tbl)
+                ctx.out.clear()
+                ctx.fb[0] = 255  # logical (0, 0) red
+                ctx.out.present()
+                off = exp_00 * 3 + ctx.out.ro
+                if ctx.out.nb[off] == 0 or sum(ctx.out.nb) != ctx.out.nb[off]:
+                    all_ok = False
+        check(all_ok, "orient: %s all 4 (invert_x, invert_y) combinations map (0,0) and Output.idxb correctly" % profile)
+
+    # 2. ov_orient overlay: 21x31 has T/B/L/R + corner marker; 11x16 has corner marker only
+    cfg21 = devices.get_device_config("21x31")
+    ov21 = ov_orient.OrientOverlay(cfg21)
+    check(len(ov21._letters) > 20 and ov21._corner_origin == 0 and len(ov21._corner_arms) == 2,
+          "orient: 21x31 overlay draws T/B/L/R letters (%d px) + (0,0) corner marker" % len(ov21._letters))
+    cfg11 = devices.get_device_config("11x16")
+    ov11 = ov_orient.OrientOverlay(cfg11)
+    check(len(ov11._letters) == 0 and ov11._corner_origin == 0 and len(ov11._corner_arms) == 2,
+          "orient: 11x16 overlay draws corner marker only")
+
+    # Verify overlay follows Output.idxb when inverted
+    lumitron_run._NP = None
+    ctx21 = lumitron_run.make_ctx("ori", 0.0, 40, cfg=cfg21, power=Power(cfg21))
+    tbl_xy = devices.build_index_table(cfg21, True, True)
+    ctx21.out.set_index_table(tbl_xy)
+    ctx21.out.overlays.append(ov21)
+    captured = {}
+    orig_w = ctx21.np.write
+
+    def cap():
+        captured["buf"] = bytes(ctx21.out.nb)
+        orig_w()
+
+    ctx21.np.write = cap
+    ctx21.out.present()
+    phys_00 = devices.get_pixel_index(cfg21["cols"] - 1, cfg21["rows"] - 1, cfg21) * 3
+    check(captured["buf"][phys_00 + ctx21.out.go] > 0,
+          "orient: overlay corner marker (0,0) moves to physical top-right LED under invert_x+invert_y")
+
+    # 3. lumitron_parallax uses ctx.out.idxb instead of import-time IDX_FLAT/IDX_BUF
+    import demo_forests
+    import lumitron_parallax as P
+
+    def run_forest_buf(inv_x, inv_y):
+        os.environ["LUMITRON_SEED"] = "7"
+        os.environ["LUMITRON_RAIL"] = "main"
+        lumitron_run._NP = None
+        pcfg = devices.get_device_config("21x31")
+        pctx = lumitron_run.make_ctx("forest", 0.30, 40, cfg=pcfg, power=Power(pcfg))
+        pctx.out.set_index_table(devices.build_index_table(pcfg, inv_x, inv_y))
+        pctx.max_frames = 3
+        real_out = sys.stdout
+        sys.stdout = open(os.devnull, "w")
+        try:
+            asyncio.run(P.run_scene(pctx, demo_forests.THEMES, "FOREST", fixed_theme=demo_forests.THEMES[0]["name"]))
+        except lumitron_run.StopRun:
+            pass
+        finally:
+            sys.stdout.close()
+            sys.stdout = real_out
+        return bytes(pctx.out.nb)
+
+    buf_norm = run_forest_buf(False, False)
+    buf_flip = run_forest_buf(True, False)
+    # Every logical pixel (x, y) in buf_norm must match logical (cols-1-x, y) in buf_flip!
+    idx_norm = devices.build_index_table(cfg21, False, False)
+    idx_flip = devices.build_index_table(cfg21, True, False)
+    cols, rows = cfg21["cols"], cfg21["rows"]
+    mirrored_ok = True
+    for y in range(rows):
+        for x in range(cols):
+            o1 = idx_norm[y * cols + x] * 3
+            o2 = idx_flip[y * cols + x] * 3
+            if buf_norm[o1:o1 + 3] != buf_flip[o2:o2 + 3]:
+                mirrored_ok = False
+                break
+    check(mirrored_ok and buf_norm != buf_flip,
+          "orient: lumitron_parallax renders through ctx/Output index map (invert_x mirrors physical LEDs)")
+
+    # 4. Config validation, runtime rebuild + restart, UDP preview lease + revert
+    c = _coord_1a()
+    check(c.validate_config({"orientation": {"invert_x": True, "invert_y": False}}) is None,
+          "orient: valid orientation config accepted")
+    bad_ori = ({"orientation": True}, {"orientation": {"invert_x": 1}}, {"orientation": {"invert_y": "no"}})
+    check(all(c.validate_config(b) for b in bad_ori), "orient: malformed orientation configs rejected")
+
+    c.current = "fire"
+    c.current_entry = lumitron_coord.make_entry("fire")
+    c.switch_to = None
+    c.apply_pushed_config({"selection": {"scene": "fire"}, "orientation": {"invert_x": True, "invert_y": False},
+                           "wifi": False, "control": False})
+    exp_idx0 = devices.get_pixel_index(c.cfg["cols"] - 1, 0, c.cfg)
+    check(c._orient == (True, False) and c.idx_flat[0] == exp_idx0 and c.out.idxb[0] == exp_idx0 * 3
+          and c.switch_to == "orient",
+          "orient: runtime config change rebuilds index map and schedules scene restart")
+
+    ctl = lumitron_control.Control(c)
+    c.switch_to = None
+    res = ctl.cmd_preview({"invert_x": False, "invert_y": True, "show_orientation": True, "for_s": 15})
+    exp_prev = devices.get_pixel_index(0, c.cfg["rows"] - 1, c.cfg)
+    check(res == {"orientation": {"invert_x": False, "invert_y": True}, "show_orientation": True}
+          and c._orient == (False, True) and c.idx_flat[0] == exp_prev
+          and c._find_overlay("orientation") is not None and c.switch_to == "orient",
+          "orient: UDP preview applies flags + overlay + restarts scene")
+    check(ctl.state().get("orientation") == {"invert_x": False, "invert_y": True},
+          "orient: state reports active orientation")
+
+    # show_orientation: false reverts to config orientation (True, False) and removes overlay
+    c.switch_to = None
+    res2 = ctl.cmd_preview({"show_orientation": False})
+    check(res2 == {"orientation": {"invert_x": True, "invert_y": False}, "show_orientation": False}
+          and c._orient == (True, False) and c.idx_flat[0] == exp_idx0
+          and c._find_overlay("orientation") is None and c.switch_to == "orient",
+          "orient: preview show_orientation=false removes overlay and reverts to config")
+
+    # Expiry reverts to config orientation and removes overlay
+    ctl.cmd_preview({"invert_x": False, "invert_y": False, "show_orientation": True, "for_s": 5})
+    c.switch_to = None
+    c._orient_preview = (False, False, ticks_add(ticks_ms(), -1))
+    c._expire_leases(ticks_ms())
+    check(c._orient == (True, False) and c._find_overlay("orientation") is None
+          and c.idx_flat[0] == exp_idx0 and c.switch_to == "orient",
+          "orient: preview lease expiry removes overlay and reverts to config")
+
+    errs = 0
+    for req in ({"invert_x": 1}, {"invert_y": "true"}, {"show_orientation": 0}, {"for_s": -1}):
+        try:
+            ctl.cmd_preview(req)
+        except ValueError:
+            errs += 1
+    check(errs == 4, "orient: malformed preview requests rejected")
+    ctl.close()
+
+
+def check_tcp_1a():
+    """TCP 5008 over real sockets: scenes, check_config (never written), put_config, unknown, busy."""
+    import json
+    import socket
+    import tempfile
+    import lumitron_control
+
+    tmpdir = tempfile.mkdtemp(prefix="lumitron_tcp_")
+    path = os.path.join(tmpdir, "lumitron.json")
+    with open(path, "w") as f:
+        f.write('{"dim": 0.9}')
+    c = _coord_1a()
+    c.config_path = path
+    c.config_hash = lumitron_control.file_hash(path)
+    h0 = c.config_hash
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    ctl = lumitron_control.Control(c, udp_port=0, tcp_port=port)
+
+    def call(hdr, body=b"", raw=None):
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            if raw is None:
+                h = dict(hdr)
+                if body:
+                    h["len"] = len(body)
+                raw = json.dumps(h).encode() + b"\n" + body
+            s.sendall(raw)
+            out = b""
+            while not out.endswith(b"\n"):
+                ch = s.recv(4096)
+                if not ch:
+                    break
+                out += ch
+        finally:
+            s.close()
+        reply = json.loads(out)
+        versions.append(reply.pop("v", None))  # every TCP reply carries v (protocol/PROTOCOL.md)
+        return reply
+
+    versions = []
+
+    async def go():
+        ctl.server = await asyncio.start_server(ctl._tcp_client, "127.0.0.1", port)
+        loop = asyncio.get_running_loop()
+        r = {}
+        r["scenes"] = await loop.run_in_executor(None, call, {"cmd": "scenes"})
+        good = json.dumps({"selection": {"scene": "matrix"}}).encode()
+        legacy = json.dumps({"playlist": ["matrix"], "schedule": [{"from": "22:00", "to": "06:00", "days": [1]}]}).encode()
+        r["good"] = await loop.run_in_executor(None, call, {"cmd": "check_config"}, good)
+        r["legacy"] = await loop.run_in_executor(None, call, {"cmd": "check_config"}, legacy)
+        r["bad"] = await loop.run_in_executor(None, call, {"cmd": "check_config"},
+                                              b'{"selection": {"scene": "nope"}}')
+        r["json"] = await loop.run_in_executor(None, call, {"cmd": "check_config"}, b'{"dim": ')
+        r["big"] = await loop.run_in_executor(None, call, {"cmd": "check_config", "len": lumitron_control.MAX_CONFIG_BYTES + 1},
+                                              b"", b'{"cmd": "check_config", "len": %d}\n' % (lumitron_control.MAX_CONFIG_BYTES + 1))
+        r["reload_before"] = c._reload
+        r["hash_mid"] = c.config_hash
+        r["badlen"] = await loop.run_in_executor(None, call, {}, b"", b'{"cmd": "check_config", "len": true}\n{')
+        r["unknown"] = await loop.run_in_executor(None, call, {"cmd": "frobnicate"})
+        ctl._pushing = True
+        r["busy"] = await loop.run_in_executor(None, call, {"cmd": "scenes"})
+        ctl._pushing = False
+        r["put"] = await loop.run_in_executor(None, call, {"cmd": "put_config"}, good)
+        ctl.server.close()
+        return r
+
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        r = asyncio.run(go())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+    sc = r["scenes"]
+    import scenes
+    names = [e["name"] for e in sc.get("scenes", [])]
+    check(sc.get("ok") and sorted(names) == sorted(scenes.SCENES)
+          and all(set(e) == {"name", "title", "kind", "max_brightness", "hdr", "needs_pc"} for e in sc["scenes"]),
+          "tcp scenes: one entry per scene with name/title/kind/max_brightness/hdr/needs_pc")
+    check(r["good"] == {"ok": True} and r["legacy"] == {"ok": True},
+          "tcp check_config: good and legacy configs ok (%s, %s)" % (r["good"], r["legacy"]))
+    check(r["bad"].get("ok") is False and "selection" in r["bad"].get("error", ""),
+          "tcp check_config: bad config refused (%s)" % r["bad"].get("error"))
+    check(r["json"].get("ok") is False and r["big"] == {"ok": False, "error": "bad length"}
+          and r["badlen"] == {"ok": False, "error": "bad length"},
+          "tcp check_config: bad JSON / oversize / non-integer len refused")
+    check(r["hash_mid"] == h0 and not r["reload_before"] and not os.path.exists(path + ".tmp"),
+          "tcp check_config: nothing written, no reload, config_hash unchanged")
+    check(r["unknown"] == {"ok": False, "error": "unknown cmd"} and r["busy"] == {"ok": False, "error": "busy"},
+          "tcp: unknown cmd / busy replies")
+    with open(path) as f:
+        written = json.load(f)
+    check(r["put"].get("ok") and r["put"]["hash"] != h0 and written.get("selection") == {"scene": "matrix"},
+          "tcp put_config still writes the config")
+    saved = lumitron_control.TOKEN
+    lumitron_control.TOKEN = "sekrit"
+    try:
+        sys.stdout = open(os.devnull, "w")
+        try:
+            async def tok():
+                ctl.server = await asyncio.start_server(ctl._tcp_client, "127.0.0.1", port)
+                loop = asyncio.get_running_loop()
+                a = await loop.run_in_executor(None, call, {"cmd": "scenes"})
+                b = await loop.run_in_executor(None, call, {"cmd": "scenes", "token": "sekrit"})
+                ctl.server.close()
+                return a, b
+            a, b = asyncio.run(tok())
+        finally:
+            sys.stdout.close()
+            sys.stdout = real
+    finally:
+        lumitron_control.TOKEN = saved
+    check(a == {"ok": False, "error": "bad token"} and b.get("ok"), "tcp: token checked for scenes")
+    check(versions and all(v == lumitron_control.PROTO for v in versions),
+          "tcp: every reply carries v = PROTO (%d replies)" % len(versions))
+    ctl.close()
+
+
+def check_device_json():
+    """device.json: valid keys applied, bad values dropped, corrupt/missing files never fatal."""
+    import json
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="lumitron_dev_")
+
+    def put(name, raw):
+        p = os.path.join(tmp, name)
+        with open(p, "wb") as f:
+            f.write(raw if isinstance(raw, bytes) else json.dumps(raw).encode())
+        return p
+
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        missing = devices.load_device_json(os.path.join(tmp, "nope.json"))
+        bad_json = devices.load_device_json(put("a.json", b"{not json"))
+        bad_utf8 = devices.load_device_json(put("b.json", b'{"name": "\xff\xfe"}'))
+        not_obj = devices.load_device_json(put("c.json", [1, 2]))
+        good = devices.load_device_json(put("d.json", {"name": "panel-02", "profile": "21x32",
+                                                      "status_led": None, "wifi": "ignored"}))
+        mixed = devices.load_device_json(put("e.json", {"name": None, "profile": "21x33", "pin": True,
+                                                       "power": None, "status_led": "rgb", "notes": "ok"}))
+        # get_device_config as on a board: device.json wins, a bad profile falls back to the default
+        saved = (devices.IS_MICROPYTHON, devices.get_device_id, devices.load_device_json, devices.DEVICE_JSON)
+        devices.IS_MICROPYTHON, devices.get_device_id = True, (lambda: "a1b2c3d4e5f6")
+        try:
+            devices.DEVICE_JSON = os.path.join(tmp, "d.json")
+            cfg_good = devices.get_device_config()
+            devices.DEVICE_JSON = os.path.join(tmp, "e.json")
+            cfg_mixed = devices.get_device_config()
+            devices.DEVICE_JSON = os.path.join(tmp, "nope.json")
+            cfg_none = devices.get_device_config()
+        finally:
+            devices.IS_MICROPYTHON, devices.get_device_id, devices.load_device_json, devices.DEVICE_JSON = saved
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+    check(missing is None and bad_json is None and bad_utf8 is None and not_obj is None,
+          "device.json: missing / invalid JSON / bad UTF-8 / non-object -> None (never raises)")
+    check(good == {"name": "panel-02", "profile": "21x32", "status_led": None},
+          "device.json: known keys kept, unknown keys ignored (%r)" % (good,))
+    check(mixed == {"notes": "ok"}, "device.json: bad name/profile/pin/power/status_led dropped (%r)" % (mixed,))
+    check(cfg_good["profile"] == "21x32" and cfg_good["name"] == "panel-02" and cfg_good["status_led"] is None
+          and cfg_good["num_leds"] == 21 * 33, "device.json: profile/name/status_led applied on a board")
+    check(cfg_mixed["profile"] == devices.DEFAULT_PROFILE and cfg_mixed["pin"] == 1
+          and cfg_mixed["name"] == "lumitron-a1b2c3d4e5f6", "device.json: bad values fall back to defaults")
+    check(cfg_none["profile"] == devices.DEFAULT_PROFILE and "status_led" not in cfg_none,
+          "device.json: absent -> default profile and LED defaults")
+
+
+def check_protocol_fixtures():
+    """Firmware replies match the golden wire fixtures in protocol/fixtures/ (key sets, ok/error/v)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import protocol_fixtures
+
+    errs = protocol_fixtures.compare(protocol_fixtures._stable(protocol_fixtures.generate()),
+                                     protocol_fixtures.load_golden())
+    for e in errs:
+        print("     " + e)
+    check(not errs, "protocol: firmware replies match protocol/fixtures (%d mismatches)" % len(errs))
+
+
+def check_bundle_allowlist():
+    """tools/bundle.py passes with a gitignored local_secrets.py present and flags a missing import."""
+    import shutil
+    import tempfile
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bundle
+
+    root = bundle.ROOT
+    tmp = tempfile.mkdtemp(prefix="lumitron_bundle_")
+    try:
+        for f in os.listdir(root):
+            if f.endswith(".py"):
+                shutil.copy(os.path.join(root, f), tmp)
+        shutil.copy(os.path.join(root, "local_secrets.example.py"), os.path.join(tmp, "local_secrets.py"))
+        errs = bundle.check_allowlist(tmp)
+        check(not errs, "bundle: allowlist ok with local_secrets.py present (%s)" % errs)
+        with open(os.path.join(tmp, "lumitron_net.py"), "a", encoding="utf-8") as fh:
+            fh.write("\nimport lumitron_mock_extra\n")
+        with open(os.path.join(tmp, "lumitron_mock_extra.py"), "w", encoding="utf-8") as fh:
+            fh.write("X = 1\n")
+        errs = bundle.check_allowlist(tmp)
+        check(any("lumitron_mock_extra.py" in e for e in errs), "bundle: an unbundled local import is flagged")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    check_status_led()
+    check_config_validation()
+    check_config_fallback()
+    check_leases_release_and_usb()
+    check_fire()
+    check_mouse()
+    check_fade_black()
+    check_power_hold()
+    check_coordinator()
+    check_time()
+    check_scene_catalog()
+    check_brightness_model()
+    check_blank_scene()
+    check_dim_and_state()
+    check_confirmed_switching()
+    check_orientation()
+    check_overlay_leases()
+    check_clock_overlay()
+    check_clock_scene_options()
+    check_tcp_1a()
+    check_device_json()
+    check_protocol_fixtures()
+    check_bundle_allowlist()
+    print("\n%d failure(s)" % len(FAILS))
+    sys.exit(1 if FAILS else 0)

@@ -1,0 +1,17 @@
+singleton Theme Theme.qml
+singleton Store Store.qml
+Badge Badge.qml
+BrightnessSlider BrightnessSlider.qml
+Card Card.qml
+ClockSettings ClockSettings.qml
+ColorPickerPopup ColorPickerPopup.qml
+Hint Hint.qml
+Pill Pill.qml
+SceneInspector SceneInspector.qml
+SceneThumb SceneThumb.qml
+SceneTile SceneTile.qml
+SectionLabel SectionLabel.qml
+SegmentedChoice SegmentedChoice.qml
+SettingsTab SettingsTab.qml
+StyledSlider StyledSlider.qml
+ToggleSwitch ToggleSwitch.qml

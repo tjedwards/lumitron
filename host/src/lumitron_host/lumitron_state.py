@@ -1,0 +1,379 @@
+"""Local persistence, asset metadata, manual dim, and config document API for Lumitron."""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import math
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+from .lumitron_config import (
+    LUMITRON_CONFIG_PATH,
+    ConfigUnreadable,
+    apply_clock_patch,
+    apply_settings_patch,
+    compile_panel_config,
+    load_lumitron_file,
+    validate_config,
+)
+from .lumitron_rules import Inputs
+
+logger = logging.getLogger("lumitron_host.lumitron")
+
+STATE_PATH = Path.home() / ".cache" / "lumitron" / "lumitron_state.json"
+ASSETS_DIR = Path(__file__).resolve().parent / "lumitron_assets"
+TOKEN_MASK = "********"
+PUSH_DEBOUNCE_S = 1.0
+OVERLAY_DEFAULTS: dict[str, dict[str, Any]] = {"clock": {"layout": "row"}}
+REPORTED_KEYS = (
+    "scene", "scene_seq", "pending", "scene_error", "selection", "config_hash",
+    "boot_id", "dim", "rail", "led", "overlays", "clock", "time_valid", "orientation",
+)
+
+_META_CACHE: tuple[Any, dict[str, dict[str, Any]]] = (None, {})
+
+
+def migrate_legacy_files(config_path: Path = LUMITRON_CONFIG_PATH, state_path: Path = STATE_PATH) -> None:
+    """One-time copy of pre-Lumitron buddy*.json files, keeping originals as *.bak."""
+    for new, old_name in ((config_path, "buddy.json"), (state_path, "buddy_state.json")):
+        old = new.with_name(old_name)
+        try:
+            if new.exists() or not old.is_file():
+                continue
+            new.parent.mkdir(parents=True, exist_ok=True)
+            tmp = new.with_name(new.name + ".tmp")
+            shutil.copy2(old, tmp)
+            tmp.replace(new)
+            old.replace(old.with_name(old.name + ".bak"))
+            logger.info("Migrated %s -> %s (old file kept as %s.bak)", old, new, old.name)
+        except OSError as e:
+            logger.warning("Could not migrate %s -> %s: %s", old, new, e)
+
+
+def load_state_cache(path: Path = STATE_PATH) -> dict[str, Any]:
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state_cache(cache: dict[str, Any], path: Path = STATE_PATH) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache, indent=1), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as e:
+        logger.debug("Could not save %s: %s", path, e)
+
+
+def load_scenes_meta(path: Path = ASSETS_DIR / "scenes_meta.json") -> dict[str, dict[str, Any]]:
+    global _META_CACHE
+    try:
+        st = path.stat()
+        sig = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    if _META_CACHE[0] == sig:
+        return _META_CACHE[1]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        data = {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(raw, dict) else {}
+    except (OSError, ValueError) as e:
+        logger.debug("Could not read %s: %s", path, e)
+        data = {}
+    _META_CACHE = (sig, data)
+    return data
+
+
+class LumitronApiMixin:
+    """Manual dim cache, state/catalogue views, and lumitron.json REST mutations."""
+
+    def _signature(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.config_path.stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    def _adopt_own_write(self, *, debounce: bool = False) -> None:
+        self._file_sig = self._signature()
+        self._adopt_file(load_lumitron_file(self.config_path), log=False)
+        if debounce:
+            self._push_after = time.monotonic() + PUSH_DEBOUNCE_S
+        self.kick()
+
+    def _commit(self, cfg: dict[str, Any], *, debounce: bool = True) -> str:
+        sha = self.store.write(cfg)
+        self._adopt_own_write(debounce=debounce)
+        return sha
+
+    def scene_names(self) -> list[str] | None:
+        if self.catalog is not None:
+            return [str(s.get("name")) for s in self.catalog]
+        scenes = self.panel.get("scenes")
+        return [str(s) for s in scenes] if isinstance(scenes, list) else None
+
+    # ------------------------------------------------------------------ manual dim
+    def _load_manual(self) -> dict[str, dict[str, Any]]:
+        raw = self.cache.get("manual")
+        dim = raw.get("dim") if isinstance(raw, dict) else None
+        if not isinstance(dim, dict) or not isinstance(dim.get("level"), (int, float)):
+            return {}
+        u = dim.get("until")
+        if u is not None and (isinstance(u, bool) or not isinstance(u, (int, float)) or not math.isfinite(u)):
+            return {}
+        return {"dim": {"level": float(dim["level"]), "until": u}}
+
+    def _save_manual(self) -> None:
+        self.cache["manual"] = self.manual
+        save_state_cache(self.cache, self.state_path)
+
+    def active_manual(self) -> dict[str, dict[str, Any]]:
+        dim = self.manual.get("dim")
+        if dim is not None and dim.get("until") is not None and float(dim["until"]) <= time.time():
+            self.manual.pop("dim", None)
+            self._save_manual()
+        return dict(self.manual)
+
+    def set_manual_dim(self, level: float, for_s: float | None = None) -> None:
+        until = None
+        if for_s is not None:
+            if not math.isfinite(float(for_s)) or float(for_s) <= 0:
+                raise ValueError("for_s must be a finite number of seconds > 0")
+            until = time.time() + float(for_s)
+        self.manual["dim"] = {"level": max(0.0, min(1.0, float(level))), "until": until}
+        self._save_manual()
+        self.kick()
+
+    def clear_manual_dim(self) -> None:
+        self.manual.pop("dim", None)
+        self._save_manual()
+        self.kick()
+
+    def manual_view(self) -> dict[str, Any]:
+        dim = self.active_manual().get("dim")
+        if dim is None:
+            return {}
+        until = dim.get("until")
+        return {"dim": {**dim, "remaining_s": None if until is None else max(0, int(float(until) - time.time()))}}
+
+    # ------------------------------------------------------------------ views
+    def catalog_view(self) -> dict[str, Any]:
+        meta = load_scenes_meta()
+        if self.catalog is not None:
+            base, source = self.catalog, "panel"
+        elif isinstance(self.panel.get("scenes"), list):
+            base, source = [{"name": str(n)} for n in self.panel["scenes"]], "state"
+        else:
+            base, source = [], "none"
+        scenes = []
+        for e in base:
+            name = str(e.get("name"))
+            m = meta.get(name, {})
+            entry = {
+                "name": name,
+                "title": e.get("title") or m.get("title") or name,
+                "kind": e.get("kind") or m.get("kind"),
+                "color": m.get("color"),
+                "thumb": f"lumitron_assets/{name}.png" if (ASSETS_DIR / f"{name}.png").exists() else None,
+            }
+            entry.update({k: e[k] for k in ("max_brightness", "hdr", "needs_pc") if k in e})
+            scenes.append(entry)
+        return {"scenes": scenes, "source": source}
+
+    def get_state(self) -> dict[str, Any]:
+        inp = self.current_inputs() if self.started else Inputs()
+        intent = self.resolve_now(inp)
+        p, scene = self.panel, self.panel.get("scene")
+        m = load_scenes_meta().get(scene, {}) if isinstance(scene, str) else {}
+        sel: dict[str, Any] = {"scene": self.file.selection}
+        if self.file.selection_overlays:
+            sel["overlays"] = copy.deepcopy(self.file.selection_overlays)
+        return {
+            "enabled": self.pc.enabled and self.started,
+            "host": self.host,
+            "device_id": p.get("device_id") or (self.pong.device_id if self.pong else None),
+            "suspended": self.suspended,
+            "scene": scene,
+            "scene_title": m.get("title") or scene,
+            "selection": self.file.selection,
+            "config_error": self.file.error,
+            "intent": {"scene": intent.scene, "dim": intent.dim},
+            "why": intent.why,
+            "manual": self.manual_view(),
+            "leases": {k: v[0] for k, v in self.keeper.sent.items()},
+            "error": self.last_error,
+            "reported": {**{k: p.get(k) for k in REPORTED_KEYS}, "online": bool(p)},
+            "desired": {"selection": sel, "settings": self.file.settings},
+            "switching": self.switch.view(),
+            "push": {"pending": bool(p) and self._push_due(), "error": self.push_error or None},
+            "orientation_preview": self.preview_view(),
+        }
+
+    # ------------------------------------------------------------------ config & selection API
+    def config_get(self) -> dict[str, Any]:
+        d = self.store.load()
+        cfg = d.get("config")
+        if isinstance(cfg, dict) and isinstance(cfg.get("pc"), dict) and cfg["pc"].get("token"):
+            cfg = copy.deepcopy(cfg)
+            cfg["pc"]["token"] = TOKEN_MASK
+            d["config"] = cfg
+        return d
+
+    async def config_put(self, config: Any, base_sha: str | None) -> tuple[int, dict[str, Any]]:
+        async with self._config_lock:
+            cur = self.store.sha()
+            if (base_sha or None) != cur:
+                return 409, {"error": "lumitron.json changed since it was loaded", "sha": cur}
+            if (isinstance(config, dict) and isinstance(config.get("pc"), dict)
+                    and config["pc"].get("token") == TOKEN_MASK):
+                prev = self.store.load().get("config") or {}
+                config = copy.deepcopy(config)
+                config["pc"]["token"] = prev.get("pc", {}).get("token", "") if isinstance(prev.get("pc"), dict) else ""
+            if errors := validate_config(config):
+                return 422, {"errors": errors}
+            body = json.dumps(compile_panel_config(config), separators=(",", ":")).encode("utf-8")
+            if self.host and self.panel and self.started:
+                status, detail = await self._check_config(self.host, body)
+                if status == "refused" and detail not in ("busy", "bad token"):
+                    return 422, {"errors": [{"where": "panel", "error": detail}], "panel_check": "refused"}
+                check = "skipped" if status in ("error", "refused") else status
+            else:
+                check = "skipped"
+            if self.store.sha() != cur:
+                return 409, {"error": "lumitron.json changed since it was loaded", "sha": self.store.sha()}
+            new_sha = self._commit(config, debounce=False)
+            logger.info("Lumitron config saved (%s -> %s, panel check %s)", cur, new_sha, check)
+            return 200, {"ok": True, "sha": new_sha, "panel_check": check}
+
+    def _write_selection(self, scene: str) -> None:
+        cfg = self.store.load_writable()
+        sel = cfg.get("selection") if isinstance(cfg.get("selection"), dict) else {}
+        if sel.get("scene") != scene:
+            cfg["selection"] = {**sel, "scene": scene}
+            self._commit(cfg)
+
+    async def select_scene(self, scene: str) -> dict[str, Any]:
+        if not isinstance(scene, str) or not scene:
+            raise ValueError("scene must be a scene name")
+        names = self.scene_names()
+        if names is not None and scene not in names:
+            raise ValueError(f"the panel has no {scene!r} scene")
+        async with self._config_lock:
+            self._write_selection(scene)
+        self.still_until = 0.0
+        self.switch.user_select()
+        self._hold.pop("switch", None)
+        self.kick()
+        logger.info("Lumitron selection: %s", scene)
+        return self.get_state()
+
+    def _overlay_state(self, cfg: dict[str, Any], name: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+        sel = copy.deepcopy(cfg["selection"]) if isinstance(cfg.get("selection"), dict) else {}
+        ov = copy.deepcopy(sel["overlays"]) if isinstance(sel.get("overlays"), dict) else {}
+        top_ov = cfg.get("overlays") if isinstance(cfg.get("overlays"), dict) else {}
+        cached = (self.cache.get("overlay_cfg") or {}).get(name)
+        fallback = next((v for v in (top_ov.get(name), cached) if isinstance(v, dict)), None)
+        return sel, ov, fallback
+
+    async def select_overlay(self, overlay: str, show: bool) -> dict[str, Any]:
+        if not isinstance(overlay, str) or overlay not in OVERLAY_DEFAULTS:
+            raise ValueError(f"unknown overlay {overlay!r} (known: {', '.join(OVERLAY_DEFAULTS)})")
+        if not isinstance(show, bool):
+            raise ValueError("show must be true or false")
+        async with self._config_lock:
+            cfg = self.store.load_writable()
+            sel, ov, fallback = self._overlay_state(cfg, overlay)
+            if show:
+                val: Any = ov[overlay] if isinstance(ov.get(overlay), dict) else copy.deepcopy(
+                    fallback if fallback is not None else OVERLAY_DEFAULTS[overlay]
+                )
+            else:
+                if isinstance(ov.get(overlay), dict):
+                    self.cache.setdefault("overlay_cfg", {})[overlay] = copy.deepcopy(ov[overlay])
+                    save_state_cache(self.cache, self.state_path)
+                val = False
+            if ov.get(overlay) != val or not isinstance(sel.get("overlays"), dict):
+                ov[overlay] = val
+                sel["overlays"] = ov
+                cfg["selection"] = sel
+                self._commit(cfg)
+        logger.info("Lumitron overlay %s: %s", overlay, "on" if show else "off")
+        return self.get_state()
+
+    async def clock_put(self, patch: Any) -> tuple[int, dict[str, Any]]:
+        """Partial clock patch. ``"scene": name`` in the body edits that scene's own options
+        (``scenes.<name>.clock``, which replace the global ones there); the first such edit starts
+        from a copy of the global options. Without it: the global options."""
+        scene = None
+        if isinstance(patch, dict) and "scene" in patch:
+            patch = dict(patch)
+            scene = patch.pop("scene")
+            names = self.scene_names()
+            if not isinstance(scene, str) or not scene:
+                return 422, {"errors": [{"where": "scene", "error": "must be a scene name"}]}
+            if names is not None and scene not in names:
+                return 422, {"errors": [{"where": "scene", "error": f"the panel has no {scene!r} scene"}]}
+        async with self._config_lock:
+            try:
+                cfg = self.store.load_writable()
+            except ConfigUnreadable as e:
+                return 409, {"error": f"{e}: fix lumitron.json by hand first"}
+            sel, ov, fallback = self._overlay_state(cfg, "clock")
+            cur = ov.get("clock")
+            on = isinstance(cur, dict)
+            base = cur if on else (
+                fallback if cur is None else ((self.cache.get("overlay_cfg") or {}).get("clock") or {})
+            )
+            if scene is not None:
+                return self._scene_clock_put(cfg, scene, base if isinstance(base, dict) else {}, patch)
+            new, errors = apply_clock_patch(base if isinstance(base, dict) else {}, patch)
+            if errors:
+                return 422, {"errors": errors}
+            if on:
+                if new != cur:
+                    ov["clock"] = new
+                    sel["overlays"] = ov
+                    cfg["selection"] = sel
+                    self._commit(cfg)
+            else:
+                self.cache.setdefault("overlay_cfg", {})["clock"] = new
+                save_state_cache(self.cache, self.state_path)
+        return 200, self.get_state()
+
+    def _scene_clock_put(self, cfg: dict[str, Any], scene: str, glob: dict[str, Any],
+                         patch: Any) -> tuple[int, dict[str, Any]]:
+        scenes = copy.deepcopy(cfg["scenes"]) if isinstance(cfg.get("scenes"), dict) else {}
+        entry = scenes[scene] if isinstance(scenes.get(scene), dict) else {}
+        own = entry.get("clock")
+        new, errors = apply_clock_patch(own if isinstance(own, dict) else glob, patch)
+        if errors:
+            return 422, {"errors": [{**e, "where": f"scenes.{scene}.{e['where']}" if e["where"] else e["where"]}
+                                    for e in errors]}
+        if new != own:
+            scenes[scene] = {**entry, "clock": new}
+            cfg["scenes"] = scenes
+            if errors := validate_config(cfg):
+                return 422, {"errors": errors}
+            self._commit(cfg)
+        logger.info("Lumitron clock options for %s: %s", scene, "updated" if own is not None else "customized")
+        return 200, self.get_state()
+
+    async def settings_put(self, patch: Any) -> tuple[int, dict[str, Any]]:
+        async with self._config_lock:
+            try:
+                cfg = self.store.load_writable()
+            except ConfigUnreadable as e:
+                return 409, {"error": f"{e}: fix lumitron.json by hand first"}
+            new, errors = apply_settings_patch(cfg, patch)
+            if errors:
+                return 422, {"errors": errors}
+            if new != cfg:
+                self._commit(new)
+        return 200, {"ok": True, "settings": self.file.settings}

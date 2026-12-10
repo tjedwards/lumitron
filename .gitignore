@@ -1,0 +1,22 @@
+__pycache__/
+*.py[oc]
+.venv/
+build/
+*.bak
+.DS_Store
+.env
+.env.*
+
+# Per-device / per-user secrets (never commit)
+local_secrets.py
+device.json
+client_key.json
+screen_restore_token
+
+# Personal agent tooling (MCP servers, Claude settings, generated instructions)
+.mcp.json
+.claude/
+.github/copilot-instructions.md
+
+# Assets waiting on licence confirmation (kept locally, never committed)
+license_limbo/

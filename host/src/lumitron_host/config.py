@@ -1,0 +1,335 @@
+"""Configuration management for the Lumitron PC companion."""
+
+from __future__ import annotations
+
+import json
+import logging
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+logger = logging.getLogger("lumitron_host.config")
+
+CONFIG_DIR = Path.home() / ".config" / "lumitron"
+DEFAULT_CONFIG_PATH = CONFIG_DIR / "config.toml"
+DEFAULT_CLIENT_KEY_PATH = CONFIG_DIR / "client_key.json"
+
+
+@dataclass
+class TVConfig:
+    ip: str = ""  # set in config.toml; empty = no TV configured
+    mac: str = ""
+    pc_input: str = ""  # e.g. "HDMI_1" (auto-populated during `lumitron pair`)
+    use_ssl: bool = True
+    connect_timeout_s: float = 4.0
+    wol_broadcast: str = "255.255.255.255"
+
+    @property
+    def configured(self) -> bool:
+        """True once [tv] ip is set; without it every TV feature is skipped."""
+        return bool(self.ip.strip())
+
+
+@dataclass
+class PowerConfig:
+    wake_on_boot: bool = True
+    switch_input_on_wake: bool = True
+    power_off_on_suspend: bool = True
+    power_off_on_shutdown: bool = True
+    input_aware: bool = True
+    # Idle & lock behavior (Panel Screen-Off keeps HDMI link alive!)
+    screen_off_on_lock: bool = True
+    lock_screen_off_delay_s: float = 5.0
+    idle_screen_off_s: int = 300  # 5 minutes; set 0 to disable idle blanking
+    idle_poll_interval_s: float = 2.0
+    # Wake TV via Wake-on-LAN on mouse motion when the TV is off (e.g. turned off manually)
+    wake_on_pointer_when_off: bool = True
+    pointer_wake_grace_s: float = 5.0
+
+
+@dataclass
+class CornerConfig:
+    enabled: bool = True
+    # "dim" = kscreen-doctor dim + keep awake
+    # "screen_off" = TV OLED panel completely off + keep PC awake
+    action: str = "dim"
+    show_popup: bool = True
+    park_delay_ms: int = 400
+    # Brightness while parked, absolute 0-100 on KDE's brightness scale (not a factor of it)
+    dim_percent: int = 30
+    # After a corner-click standby: pointer activity within this window is ignored as
+    # accidental; after it, any movement (or leaving the corner) wakes the TV again.
+    standby_wake_grace_s: float = 1.0
+    corner_width_px: int = 4
+    corner_height_px: int = 4
+    http_port: int = 49152
+    inhibit_sleep: bool = True
+    inhibit_screensaver: bool = True
+    inhibit_systemd: bool = True
+
+
+@dataclass
+class AudioConfig:
+    # Ordered list of PipeWire sink names displayed in the compact HUD popup
+    quick_sinks: list[str] = field(default_factory=list)
+    # User-defined short names keyed by PipeWire sink name
+    sink_labels: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class MouseConfig:
+    # Stream coalesced mouse deltas + clicks over unicast UDP for Lumitron ESP32 panels
+    # target_host = "auto" auto-discovers listening panels on the LAN for low-latency unicast
+    enabled: bool = False
+    target_host: str = "auto"
+    udp_port: int = 5005
+    hz: int = 60
+    send_localhost: bool = True
+
+
+@dataclass
+class ScreenConfig:
+    # Mirror a selected desktop rectangle onto Lumitron panels (demo_screenshot.py, UDP 5006)
+    enabled: bool = True
+    target_host: str = "auto"
+    udp_port: int = 5006
+    fps: int = 30
+    send_localhost: bool = True
+    # Hide the corner HUD as soon as the selector opens (it would otherwise sit over the screen)
+    dismiss_hud_on_select: bool = True
+    # Unload KWin's "Dim Inactive" effect while the selector is open (restored on close)
+    undim_while_selecting: bool = True
+    # Default sampler: "linear" (Smooth), "detail" (DPID), "sharp", "pixel" (pixel art),
+    # "outline" (pixel art that keeps dark outlines when zoomed out)
+    sampler: str = "linear"
+    # Contrast steps about mid-grey, -8..+8 (Ctrl+wheel in the selector; saved on commit)
+    contrast: int = 0
+    # Interpreter with PyGObject (Gst/GstVideo) + numpy for the capture worker
+    python: str = "/usr/bin/python3"
+
+
+@dataclass
+class AppConfig:
+    tv: TVConfig = field(default_factory=TVConfig)
+    power: PowerConfig = field(default_factory=PowerConfig)
+    corner: CornerConfig = field(default_factory=CornerConfig)
+    audio: AudioConfig = field(default_factory=AudioConfig)
+    mouse: MouseConfig = field(default_factory=MouseConfig)
+    screen: ScreenConfig = field(default_factory=ScreenConfig)
+    config_path: Path = DEFAULT_CONFIG_PATH
+    client_key_path: Path = DEFAULT_CLIENT_KEY_PATH
+
+    @classmethod
+    def load(cls, path: Path = DEFAULT_CONFIG_PATH) -> AppConfig:
+        cfg = cls(config_path=path)
+        if not path.exists():
+            cfg.save()
+            return cfg
+
+        try:
+            with open(path, "rb") as f:
+                raw = tomllib.load(f)
+        except Exception as e:
+            logger.warning("Failed to parse %s: %s (using defaults)", path, e)
+            return cfg
+
+        if isinstance(raw.get("tv"), dict):
+            t = raw["tv"]
+            cfg.tv = TVConfig(
+                ip=str(t.get("ip", cfg.tv.ip)),
+                mac=str(t.get("mac", cfg.tv.mac)),
+                pc_input=str(t.get("pc_input", cfg.tv.pc_input)),
+                use_ssl=bool(t.get("use_ssl", cfg.tv.use_ssl)),
+                connect_timeout_s=float(t.get("connect_timeout_s", cfg.tv.connect_timeout_s)),
+                wol_broadcast=str(t.get("wol_broadcast", cfg.tv.wol_broadcast)),
+            )
+
+        if isinstance(raw.get("power"), dict):
+            p = raw["power"]
+            cfg.power = PowerConfig(
+                wake_on_boot=bool(p.get("wake_on_boot", cfg.power.wake_on_boot)),
+                switch_input_on_wake=bool(p.get("switch_input_on_wake", cfg.power.switch_input_on_wake)),
+                power_off_on_suspend=bool(p.get("power_off_on_suspend", cfg.power.power_off_on_suspend)),
+                power_off_on_shutdown=bool(p.get("power_off_on_shutdown", cfg.power.power_off_on_shutdown)),
+                input_aware=bool(p.get("input_aware", cfg.power.input_aware)),
+                screen_off_on_lock=bool(p.get("screen_off_on_lock", cfg.power.screen_off_on_lock)),
+                lock_screen_off_delay_s=float(p.get("lock_screen_off_delay_s", cfg.power.lock_screen_off_delay_s)),
+                idle_screen_off_s=int(p.get("idle_screen_off_s", cfg.power.idle_screen_off_s)),
+                idle_poll_interval_s=float(p.get("idle_poll_interval_s", cfg.power.idle_poll_interval_s)),
+                wake_on_pointer_when_off=bool(
+                    p.get("wake_on_pointer_when_off", cfg.power.wake_on_pointer_when_off)
+                ),
+                pointer_wake_grace_s=float(p.get("pointer_wake_grace_s", cfg.power.pointer_wake_grace_s)),
+            )
+
+        if isinstance(raw.get("corner"), dict):
+            c = raw["corner"]
+            cfg.corner = CornerConfig(
+                enabled=bool(c.get("enabled", cfg.corner.enabled)),
+                action=str(c.get("action", cfg.corner.action)),
+                show_popup=bool(c.get("show_popup", cfg.corner.show_popup)),
+                park_delay_ms=int(c.get("park_delay_ms", cfg.corner.park_delay_ms)),
+                dim_percent=int(c.get("dim_percent", cfg.corner.dim_percent)),
+                standby_wake_grace_s=float(c.get("standby_wake_grace_s", cfg.corner.standby_wake_grace_s)),
+                corner_width_px=int(c.get("corner_width_px", cfg.corner.corner_width_px)),
+                corner_height_px=int(c.get("corner_height_px", cfg.corner.corner_height_px)),
+                http_port=int(c.get("http_port", cfg.corner.http_port)),
+                inhibit_sleep=bool(c.get("inhibit_sleep", cfg.corner.inhibit_sleep)),
+                inhibit_screensaver=bool(c.get("inhibit_screensaver", cfg.corner.inhibit_screensaver)),
+                inhibit_systemd=bool(c.get("inhibit_systemd", cfg.corner.inhibit_systemd)),
+            )
+
+        if isinstance(raw.get("audio"), dict):
+            a = raw["audio"]
+            raw_quick = a.get("quick_sinks", [])
+            quick_sinks = (
+                [str(s).strip() for s in raw_quick if isinstance(s, str) and s.strip()]
+                if isinstance(raw_quick, list)
+                else []
+            )
+            raw_labels = a.get("sink_labels", {})
+            sink_labels = (
+                {
+                    str(k).strip(): str(v).strip()
+                    for k, v in raw_labels.items()
+                    if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+                }
+                if isinstance(raw_labels, dict)
+                else {}
+            )
+            cfg.audio = AudioConfig(
+                quick_sinks=quick_sinks,
+                sink_labels=sink_labels,
+            )
+
+        if isinstance(raw.get("mouse"), dict):
+            m = raw["mouse"]
+            cfg.mouse = MouseConfig(
+                enabled=bool(m.get("enabled", cfg.mouse.enabled)),
+                target_host=str(m.get("target_host", cfg.mouse.target_host)),
+                udp_port=int(m.get("udp_port", cfg.mouse.udp_port)),
+                hz=max(5, min(120, int(m.get("hz", cfg.mouse.hz)))),
+                send_localhost=bool(m.get("send_localhost", cfg.mouse.send_localhost)),
+            )
+
+        if isinstance(raw.get("screen"), dict):
+            sc = raw["screen"]
+            sampler = str(sc.get("sampler", cfg.screen.sampler))
+            cfg.screen = ScreenConfig(
+                enabled=bool(sc.get("enabled", cfg.screen.enabled)),
+                target_host=str(sc.get("target_host", cfg.screen.target_host)),
+                udp_port=int(sc.get("udp_port", cfg.screen.udp_port)),
+                fps=max(5, min(60, int(sc.get("fps", cfg.screen.fps)))),
+                send_localhost=bool(sc.get("send_localhost", cfg.screen.send_localhost)),
+                dismiss_hud_on_select=bool(sc.get("dismiss_hud_on_select", cfg.screen.dismiss_hud_on_select)),
+                undim_while_selecting=bool(sc.get("undim_while_selecting", cfg.screen.undim_while_selecting)),
+                sampler=sampler if sampler in ("linear", "detail", "sharp", "pixel", "outline") else "linear",
+                contrast=max(-8, min(8, int(sc.get("contrast", cfg.screen.contrast)))),
+                python=str(sc.get("python", cfg.screen.python)),
+            )
+
+        return cfg
+
+    def render_toml(self) -> str:
+        def b(val: bool) -> str:
+            return "true" if val else "false"
+
+        if self.audio.quick_sinks:
+            quick_lines = "\n".join(f"    {json.dumps(s)}," for s in self.audio.quick_sinks)
+            quick_sinks_toml = f"[\n{quick_lines}\n]"
+        else:
+            quick_sinks_toml = "[]"
+
+        label_entries = [
+            f"{json.dumps(k)} = {json.dumps(v.strip())}"
+            for k, v in sorted(self.audio.sink_labels.items())
+            if k.strip() and v.strip()
+        ]
+        labels_section = ("\n[audio.sink_labels]\n" + "\n".join(label_entries) + "\n") if label_entries else ""
+
+        return f"""# Lumitron PC companion config
+
+[tv]
+ip = "{self.tv.ip}"
+mac = "{self.tv.mac}"
+# PC HDMI input (e.g. "HDMI_1", "HDMI_2"). Auto-detected when you run `lumitron pair`.
+pc_input = "{self.tv.pc_input}"
+use_ssl = {b(self.tv.use_ssl)}
+connect_timeout_s = {self.tv.connect_timeout_s}
+wol_broadcast = "{self.tv.wol_broadcast}"
+
+[power]
+# Wake TV via Wake-on-LAN on login / resume from suspend
+wake_on_boot = {b(self.power.wake_on_boot)}
+# Ensure TV switches back to pc_input when waking
+switch_input_on_wake = {b(self.power.switch_input_on_wake)}
+# Put TV into full standby on PC suspend / shutdown (lets LG run OLED pixel cleaning)
+power_off_on_suspend = {b(self.power.power_off_on_suspend)}
+power_off_on_shutdown = {b(self.power.power_off_on_shutdown)}
+# Only turn off / blank TV if it is currently showing pc_input
+input_aware = {b(self.power.input_aware)}
+# Turn off OLED panel (keeping HDMI link intact) when KDE screen locks
+screen_off_on_lock = {b(self.power.screen_off_on_lock)}
+lock_screen_off_delay_s = {self.power.lock_screen_off_delay_s}
+# Turn off OLED panel after N seconds of desktop inactivity (0 = disabled)
+idle_screen_off_s = {self.power.idle_screen_off_s}
+idle_poll_interval_s = {self.power.idle_poll_interval_s}
+# Wake TV via Wake-on-LAN on mouse movement when the TV is off (including manual power-off / lock screen)
+wake_on_pointer_when_off = {b(self.power.wake_on_pointer_when_off)}
+pointer_wake_grace_s = {self.power.pointer_wake_grace_s}
+
+[corner]
+# Lower-left corner keep-awake & dim
+enabled = {b(self.corner.enabled)}
+# "dim" = KDE compositor dimming + keep PC awake (suppresses TV idle blanking too)
+# "screen_off" = TV OLED panel completely off + keep PC awake
+action = "{self.corner.action}"
+# Show minimalist dark-mode HUD pill in bottom-left corner when parked
+show_popup = {b(self.corner.show_popup)}
+park_delay_ms = {self.corner.park_delay_ms}
+# Brightness while parked: absolute 0-100 on KDE's brightness scale (HUD left handle)
+dim_percent = {self.corner.dim_percent}
+# After corner-click TV standby: ignore pointer activity this long, then any movement wakes the TV
+standby_wake_grace_s = {self.corner.standby_wake_grace_s}
+corner_width_px = {self.corner.corner_width_px}
+corner_height_px = {self.corner.corner_height_px}
+http_port = {self.corner.http_port}
+inhibit_sleep = {b(self.corner.inhibit_sleep)}
+inhibit_screensaver = {b(self.corner.inhibit_screensaver)}
+inhibit_systemd = {b(self.corner.inhibit_systemd)}
+
+[audio]
+# PipeWire audio output sinks displayed in the compact HUD popup for quick switching
+quick_sinks = {quick_sinks_toml}
+{labels_section}
+[mouse]
+# Stream coalesced mouse motion & clicks over UDP to Lumitron ESP32 panels
+enabled = {b(self.mouse.enabled)}
+target_host = "{self.mouse.target_host}"
+udp_port = {self.mouse.udp_port}
+hz = {self.mouse.hz}
+send_localhost = {b(self.mouse.send_localhost)}
+
+[screen]
+# Mirror a selected desktop rectangle onto Lumitron panels (demo_screenshot.py)
+enabled = {b(self.screen.enabled)}
+target_host = "{self.screen.target_host}"
+udp_port = {self.screen.udp_port}
+fps = {self.screen.fps}
+send_localhost = {b(self.screen.send_localhost)}
+# Hide the corner HUD as soon as the selector opens
+dismiss_hud_on_select = {b(self.screen.dismiss_hud_on_select)}
+# Temporarily unload KWin's "Dim Inactive" effect while the selector is open
+undim_while_selecting = {b(self.screen.undim_while_selecting)}
+# "linear" (Smooth), "detail" (DPID, photos/text), "sharp", "pixel" (pixel art), "outline" (pixel art + outlines)
+sampler = "{self.screen.sampler}"
+# Contrast steps about mid-grey, -8..+8 (Ctrl+wheel in the selector, or `lumitron screen contrast +1`)
+contrast = {self.screen.contrast}
+# Interpreter with PyGObject (Gst/GstVideo) + numpy for the capture worker
+python = "{self.screen.python}"
+"""
+
+    def save(self) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(self.render_toml(), encoding="utf-8")
+        logger.info("Saved configuration to %s", self.config_path)

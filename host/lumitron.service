@@ -1,0 +1,14 @@
+[Unit]
+Description=Lumitron PC companion daemon (LED panel, desktop HUD, optional LG webOS TV)
+PartOf=graphical-session.target
+After=graphical-session.target plasma-workspace.target network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lumitron daemon
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=graphical-session.target

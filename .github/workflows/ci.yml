@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: host tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    # Windows is informational until the Windows port (docs/roadmap.md): Linux-only imports
+    # (D-Bus, /proc, GStreamer, add_signal_handler) are known failures there. Don't fix them here.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked
+      - name: Import report
+        shell: bash
+        run: uv run python tools/import_report.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Unit tests (incl. protocol fixtures)
+        run: uv run python -m unittest discover -s tests -q
+
+  firmware:
+    name: firmware desktop sim + bundle
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: firmware
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install mpy-cross (pinned to the board's MicroPython, v1.29)
+        run: python -m pip install "mpy-cross==1.29.*"
+      - name: Desktop simulator checks (incl. protocol fixtures)
+        run: python tools/check_runtime.py
+      - name: Bundle allowlist + size (< 30% of LittleFS)
+        run: python tools/bundle.py --size
+      - name: mpy-cross build of the bundle
+        run: python tools/build_mpy.py

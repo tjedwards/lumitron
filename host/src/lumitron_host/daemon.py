@@ -1,0 +1,1663 @@
+"""Lumitron PC companion daemon: LED panel, KDE Plasma (Wayland) desktop HUD and optional LG webOS TV."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import os
+import signal
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from dbus_fast import BusType, Message, MessageType
+from dbus_fast.aio import MessageBus
+
+from .audio import AudioManager, merge_sinks_with_config
+from .bluetooth import BluetoothManager
+from .lumitron import LumitronController, LumitronSuspended, Inputs
+from .lumitron_config import ConfigUnreadable
+from .config import AppConfig
+from .kde import DisplayManager, PowerInhibitor, activate_window_by_caption, install_kwin_corner_script
+from .mouse import MouseTracker, wait_for_pointer_activity
+from .screen import ScreenMirror
+from .wayland_idle import WaylandIdleMonitor
+from .webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down, wake_and_wait
+
+logger = logging.getLogger("lumitron_host.daemon")
+
+MAX_HTTP_BODY = 65536
+LUMITRON_UI_QML = Path(__file__).resolve().parent / "lumitron_manager.qml"
+LUMITRON_UI_UNIT = "lumitron-ui"
+LUMITRON_UI_CAPTION = "Lumitron"
+HTTP_STATUS = {
+    200: "200 OK", 400: "400 Bad Request", 404: "404 Not Found", 405: "405 Method Not Allowed",
+    409: "409 Conflict", 413: "413 Payload Too Large", 422: "422 Unprocessable Entity",
+    500: "500 Internal Server Error", 503: "503 Service Unavailable",
+}
+
+DBUS_NAME = "org.freedesktop.DBus"
+LOGIND_NAME = "org.freedesktop.login1"
+LOGIND_PATH = "/org/freedesktop/login1"
+LOGIND_MANAGER = "org.freedesktop.login1.Manager"
+LOGIND_SIGNALS = ("PrepareForSleep", "PrepareForShutdown")
+
+
+def logind_signal(msg: Message, owner: str | None) -> str | None:
+    """The member of a genuine logind PrepareForSleep / PrepareForShutdown signal, else None.
+
+    Any local process can emit a signal with logind's interface and path, so only the current
+    owner (unique name) of org.freedesktop.login1 is trusted; with no known owner nothing is.
+    """
+    if (
+        owner
+        and msg.message_type == MessageType.SIGNAL
+        and msg.sender == owner
+        and msg.path == LOGIND_PATH
+        and msg.interface == LOGIND_MANAGER
+        and msg.member in LOGIND_SIGNALS
+        and msg.body
+    ):
+        return msg.member
+    return None
+
+
+def logind_owner_change(msg: Message) -> str | None:
+    """logind's new unique name from a NameOwnerChanged signal ("" = gone), or None if not one."""
+    if (
+        msg.message_type == MessageType.SIGNAL
+        and msg.sender == DBUS_NAME
+        and msg.path == "/org/freedesktop/DBus"
+        and msg.interface == DBUS_NAME
+        and msg.member == "NameOwnerChanged"
+        and len(msg.body) == 3
+        and msg.body[0] == LOGIND_NAME
+    ):
+        return msg.body[2]
+    return None
+
+
+def _no_nan(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
+
+
+async def _communicate(proc: asyncio.subprocess.Process, timeout: float) -> tuple[bytes, bytes]:
+    """proc.communicate() that kills and reaps the child on timeout."""
+    try:
+        return await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise
+
+
+async def _drain_stderr(proc: asyncio.subprocess.Process, label: str) -> None:
+    """Keep reading a child's stderr pipe so a chatty child (qml6 warnings) never blocks on a
+    full pipe buffer; the lines go to the debug log."""
+    if proc.stderr is None:
+        return
+    # Read in chunks, not lines: readline() gives up on a line over the 64 KiB stream limit,
+    # which would stop the draining while the child still runs.
+    try:
+        while chunk := await proc.stderr.read(65536):
+            for line in chunk.decode("utf-8", errors="ignore").splitlines():
+                if line.strip():
+                    logger.debug("%s: %s", label, line.rstrip())
+    except OSError:
+        pass  # pipe closed under us when the child is killed
+
+
+def _for_s(data: dict[str, Any]) -> float | None:
+    """``for_s`` from a JSON body: absent / null = until cleared, else seconds > 0."""
+    v = data.get("for_s")
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+        raise ValueError("for_s must be a number of seconds > 0, or null (until cleared)")
+    return float(v)
+
+
+class LGC6Daemon:
+    def __init__(self, cfg: AppConfig):
+        self.cfg = cfg
+        self.session_bus: MessageBus | None = None
+        self.system_bus: MessageBus | None = None
+        self.display_mgr = DisplayManager(cfg.corner.dim_percent)
+        self.audio_mgr = AudioManager()
+        self.bt_mgr = BluetoothManager()
+        self.mouse_tracker = MouseTracker(cfg.mouse)
+        self.screen_mirror = ScreenMirror(
+            cfg.screen,
+            on_select_start=self._on_screen_select_start,
+            notify=self._send_desktop_notification,
+        )
+        self.lumitron = LumitronController(self._lumitron_inputs)
+        self.inhibitor: PowerInhibitor | None = None
+
+        self._sleep_delay_fd: int | None = None
+        self._shutdown_delay_fd: int | None = None
+        self._http_server: asyncio.AbstractServer | None = None
+        self._stop_event = asyncio.Event()
+        self._lock_timer_task: asyncio.Task[None] | None = None
+        self._idle_monitor: WaylandIdleMonitor | None = None
+        self._idle_task: asyncio.Task[None] | None = None
+        self._tv_conn_task: asyncio.Task[None] | None = None
+        self._popup_proc: asyncio.subprocess.Process | None = None
+        self._popup_stderr_task: asyncio.Task[None] | None = None
+        self._popup_hide_task: asyncio.Task[None] | None = None
+        self._tv_lock = asyncio.Lock()
+
+        # Persistent WebOS connection & cached state (enables <1ms power_off before Wi-Fi drops on suspend)
+        self._tv: WebOSClient | None = None
+        self._pending_replies: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self.current_app_id: str = ""
+        self.tv_connected: bool = False
+        self.tv_power_on: bool = False
+        self.tv_volume: int | None = None
+        self.tv_muted: bool | None = None
+
+        # Live presence & state
+        self.corner_parked = False
+        self.popup_held = False
+        self._unpark_pending = False
+        self.screen_locked = False
+        self.idle_active = False
+        self.suspending = False
+        self.parked_since: float | None = None
+        self.away_since: float | None = None
+        self.panel_off_by_daemon = False
+        self.panel_off_reason: str | None = None  # "lock" | "idle" | "corner"
+        self.standby_by_corner = False
+        self._standby_at: float | None = None
+        self._standby_watch_task: asyncio.Task[None] | None = None
+        self._manual_off_watch_task: asyncio.Task[None] | None = None
+        self._use_oled_black_fallback = False
+        self._oled_black_active = False
+
+    # --- Persistent WebOS Connection Loop ---
+
+    async def _tv_connection_loop(self) -> None:
+        """Maintain an open, pre-authenticated WebSocket to the LG C6 and track active input."""
+        if not self.cfg.tv.configured:
+            logger.warning("No TV configured ([tv] ip in config.toml); TV control disabled")
+            return
+        while not self._stop_event.is_set():
+            if self.suspending:
+                await asyncio.sleep(0.5)
+                continue
+
+            client = WebOSClient(self.cfg.tv, self.cfg.client_key_path)
+            was_connected = False
+            try:
+                await client.connect(ping_interval=15.0, ping_timeout=10.0)
+                self._tv = client
+                self.tv_connected = True
+                was_connected = True
+                logger.info("Persistent webOS connection established to %s", self.cfg.tv.ip)
+
+                fg_sub_id = await client.subscribe("ssap://com.webos.applicationManager/getForegroundAppInfo")
+                vol_sub_id = await client.subscribe("ssap://audio/getVolume")
+                try:
+                    power_sub_id: str | None = await client.subscribe(
+                        "ssap://com.webos.service.tvpower/power/getPowerState"
+                    )
+                except Exception as e:
+                    logger.debug("Could not subscribe to webOS getPowerState: %s", e)
+                    power_sub_id = None
+                    self.tv_power_on = True
+                    self._cancel_manual_off_wake_watch()
+
+                while not self._stop_event.is_set() and not self.suspending:
+                    msg = await client.recv_message()
+                    msg_id = str(msg.get("id", ""))
+
+                    if msg_id == fg_sub_id and msg.get("type") == "response":
+                        app_id = str(msg.get("payload", {}).get("appId", ""))
+                        if app_id and app_id != self.current_app_id:
+                            self.current_app_id = app_id
+                            logger.debug("TV foreground input updated: %s", app_id)
+                        continue
+
+                    if msg_id == vol_sub_id and msg.get("type") == "response":
+                        payload = msg.get("payload", {})
+                        vs = payload.get("volumeStatus") if isinstance(payload.get("volumeStatus"), dict) else payload
+                        if "volume" in vs:
+                            self.tv_volume = int(vs["volume"])
+                        if "muteStatus" in vs:
+                            self.tv_muted = bool(vs["muteStatus"])
+                        elif "muted" in vs:
+                            self.tv_muted = bool(vs["muted"])
+                        continue
+
+                    if power_sub_id and msg_id == power_sub_id and msg.get("type") == "response":
+                        payload = msg.get("payload", {})
+                        if isinstance(payload, dict):
+                            self._handle_tv_power_state(payload)
+                        continue
+
+                    fut = self._pending_replies.pop(msg_id, None)
+                    if fut and not fut.done():
+                        if msg.get("type") == "error":
+                            fut.set_exception(RuntimeError(str(msg.get("error") or msg)))
+                        else:
+                            fut.set_result(dict(msg.get("payload", {})))
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                if not self._stop_event.is_set() and not self.suspending:
+                    if was_connected:
+                        logger.info("Persistent webOS connection closed (%s)", e)
+                    else:
+                        logger.debug("Persistent webOS connection dropped (%s); retrying in 5s", e)
+            finally:
+                self.tv_connected = False
+                self.tv_power_on = False
+                self._tv = None
+                for fut in self._pending_replies.values():
+                    if not fut.done():
+                        fut.set_exception(ConnectionError("webOS connection closed"))
+                self._pending_replies.clear()
+                await client.close()
+
+            if not self._stop_event.is_set():
+                self._arm_manual_off_wake_watch()
+                await asyncio.sleep(5.0)
+
+    async def _send_tv_request(
+        self,
+        uri: str,
+        payload: dict[str, Any] | None = None,
+        timeout_s: float = 3.0,
+        fast_only: bool = False,
+    ) -> dict[str, Any]:
+        """Send a command over the persistent socket (0-RTT), falling back to a fresh connection."""
+        if not self.cfg.tv.configured:
+            raise ConnectionError("No TV configured")
+        tv = self._tv
+        if tv is not None and tv.connected:
+            loop = asyncio.get_running_loop()
+            req_id = await tv.send_command_nowait(uri, payload)
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self._pending_replies[req_id] = fut
+            try:
+                return await asyncio.wait_for(fut, timeout=timeout_s)
+            finally:
+                self._pending_replies.pop(req_id, None)
+
+        if fast_only:
+            raise ConnectionError("No open persistent webOS connection")
+
+        async with WebOSClient(self.cfg.tv, self.cfg.client_key_path) as fresh_tv:
+            return await fresh_tv.request(uri, payload, timeout_s=timeout_s)
+
+    # --- TV Helpers ---
+
+    def _cached_input_matches(self) -> bool | None:
+        """Check cached foreground input with 0ms latency. Returns None if unknown."""
+        if not self.cfg.power.input_aware or not self.cfg.tv.pc_input:
+            return True
+        if not self.current_app_id:
+            return None
+        target = normalize_input_to_app_id(self.cfg.tv.pc_input)
+        return self.current_app_id.lower() == target.lower()
+
+    async def _should_affect_tv(self, fast: bool = False) -> bool:
+        cached = self._cached_input_matches()
+        if cached is not None:
+            if not cached:
+                logger.info(
+                    "Skipping TV action: active input is %r (expected %r)",
+                    self.current_app_id,
+                    self.cfg.tv.pc_input,
+                )
+            return cached
+
+        if fast:
+            return True
+
+        try:
+            fg = await self._send_tv_request("ssap://com.webos.applicationManager/getForegroundAppInfo", timeout_s=2.0)
+            current = str(fg.get("appId", ""))
+            if current:
+                self.current_app_id = current
+            target = normalize_input_to_app_id(self.cfg.tv.pc_input)
+            matches = not target or current.lower() == target.lower()
+            if not matches:
+                logger.info("Skipping TV action: active input is %r (expected %r)", current, self.cfg.tv.pc_input)
+            return matches
+        except Exception:
+            return True
+
+    async def _turn_panel_off(self, reason: str) -> None:
+        if not self.cfg.tv.configured:
+            return  # no TV: never fall back to blacking out the desktop
+        async with self._tv_lock:
+            if self.panel_off_by_daemon or self.suspending:
+                return
+            if not self._use_oled_black_fallback:
+                try:
+                    if not await self._should_affect_tv():
+                        return
+                    await self._send_tv_request(
+                        "ssap://com.webos.service.tvpower/power/turnOffScreen",
+                        {"standbyMode": "active"},
+                    )
+                    self.panel_off_by_daemon = True
+                    self.panel_off_reason = reason
+                    self._oled_black_active = False
+                    logger.info("LG C6 panel turned off via webOS (reason=%s)", reason)
+                    return
+                except Exception as e:
+                    if "401" in str(e):
+                        self._use_oled_black_fallback = True
+                        logger.info(
+                            "webOS turnOffScreen restricted (401 on webOS 26); using true-black OLED 0%% dimming fallback"
+                        )
+                    else:
+                        logger.warning("webOS turnOffScreen failed (%s): %s; falling back to OLED 0%% dimming", reason, e)
+
+            # Fallback: 0% compositor dimming = pure #000000 (every OLED pixel physically off)
+            await self.display_mgr.blackout()
+            self._oled_black_active = True
+            self.panel_off_by_daemon = True
+            self.panel_off_reason = reason
+            logger.info("OLED panel blanked to 0%% true black (reason=%s)", reason)
+
+    async def _turn_panel_on(self, reason: str) -> None:
+        if not self.cfg.tv.configured:
+            return
+        async with self._tv_lock:
+            if not self.panel_off_by_daemon:
+                return
+            try:
+                if self._oled_black_active:
+                    await self.display_mgr.restore()
+                    self._oled_black_active = False
+                    logger.info("OLED panel restored from 0%% true black (reason=%s)", reason)
+                else:
+                    await self._send_tv_request(
+                        "ssap://com.webos.service.tvpower/power/turnOnScreen",
+                        {"standbyMode": "active"},
+                    )
+                    logger.info("LG C6 panel turned on via webOS (reason=%s)", reason)
+            except Exception as e:
+                logger.warning("Failed to turn LG C6 panel on (%s): %s", reason, e)
+            finally:
+                self.panel_off_by_daemon = False
+                self.panel_off_reason = None
+
+    async def _power_off_tv(self, reason: str) -> None:
+        if not self.cfg.tv.configured:
+            return
+        async with self._tv_lock:
+            try:
+                if not await self._should_affect_tv(fast=True):
+                    return
+                # Send over persistent socket immediately (<1ms) to beat NetworkManager Wi-Fi teardown
+                try:
+                    await self._send_tv_request("ssap://system/turnOff", timeout_s=1.5)
+                except (TimeoutError, ConnectionError):
+                    # TV often powers off immediately without sending an ack frame
+                    pass
+                self.panel_off_by_daemon = False
+                self.panel_off_reason = None
+                logger.info("LG C6 powered off to standby (reason=%s)", reason)
+            except Exception as e:
+                logger.warning("Failed to power off LG C6 (%s): %r", reason, e)
+
+    async def _wake_tv(self, reason: str, max_wait_s: float = 20.0) -> bool:
+        if not self.cfg.tv.configured:
+            return False
+        async with self._tv_lock:
+            logger.info("Waking LG C6 (reason=%s)", reason)
+            ok = await wake_and_wait(
+                self.cfg.tv,
+                self.cfg.client_key_path,
+                switch_input=self.cfg.power.switch_input_on_wake,
+                max_wait_s=max_wait_s,
+            )
+            if ok:
+                self.tv_power_on = True
+                self.panel_off_by_daemon = False
+                self.panel_off_reason = None
+            return ok
+
+    # --- systemd-logind Delay Inhibitor & Suspend/Shutdown ---
+
+    async def _inhibit_delay(self, what: str, why: str) -> int | None:
+        """Take a logind delay inhibitor; returns its fd (closing it releases the lock)."""
+        if not self.system_bus:
+            return None
+        try:
+            reply = await self.system_bus.call(
+                Message(
+                    destination="org.freedesktop.login1",
+                    path="/org/freedesktop/login1",
+                    interface="org.freedesktop.login1.Manager",
+                    member="Inhibit",
+                    signature="ssss",
+                    body=[what, "LG C6 Integration", why, "delay"],
+                )
+            )
+            if reply and reply.message_type == MessageType.METHOD_RETURN and reply.unix_fds:
+                fd = int(reply.unix_fds[0])
+                logger.debug("Acquired systemd %s delay lock (fd=%d)", what, fd)
+                return fd
+        except Exception as e:
+            logger.warning("Could not acquire systemd %s delay lock: %s", what, e)
+        return None
+
+    @staticmethod
+    def _close_fd(fd: int | None, what: str) -> None:
+        if fd is not None:
+            try:
+                os.close(fd)
+                logger.debug("Released systemd %s delay lock", what)
+            except OSError:
+                pass
+
+    async def _acquire_sleep_delay_lock(self) -> None:
+        if self._sleep_delay_fd is None:
+            self._sleep_delay_fd = await self._inhibit_delay(
+                "sleep", "Put the TV into standby and Lumitron on USB power before suspend"
+            )
+
+    def _release_sleep_delay_lock(self) -> None:
+        self._close_fd(self._sleep_delay_fd, "sleep")
+        self._sleep_delay_fd = None
+
+    async def _acquire_shutdown_delay_lock(self) -> None:
+        if self._shutdown_delay_fd is None:
+            self._shutdown_delay_fd = await self._inhibit_delay(
+                "shutdown", "Put Lumitron on USB power before shutdown"
+            )
+
+    def _release_shutdown_delay_lock(self) -> None:
+        self._close_fd(self._shutdown_delay_fd, "shutdown")
+        self._shutdown_delay_fd = None
+
+    async def _is_system_shutting_down(self) -> bool:
+        if not self.system_bus:
+            return False
+        try:
+            reply = await self.system_bus.call(
+                Message(
+                    destination="org.freedesktop.login1",
+                    path="/org/freedesktop/login1",
+                    interface="org.freedesktop.DBus.Properties",
+                    member="Get",
+                    signature="ss",
+                    body=["org.freedesktop.login1.Manager", "PreparingForShutdown"],
+                )
+            )
+            if reply and reply.message_type == MessageType.METHOD_RETURN and reply.body:
+                return bool(reply.body[0].value)
+        except Exception as e:
+            logger.debug("PreparingForShutdown check failed: %s", e)
+        return False
+
+    def _sync_mouse_pause(self) -> None:
+        self.mouse_tracker.set_paused(self.screen_locked or self.suspending)
+        self.screen_mirror.set_paused(self.screen_locked or self.suspending)
+
+    async def _set_mouse_streaming(self, want: bool) -> None:
+        """Lumitron selection changed to / away from the mouse scene.
+        Not saved to config.toml: the selection (lumitron.json) is the persisted state."""
+        await self.mouse_tracker.set_enabled(want)
+
+    async def _on_screen_select_start(self) -> None:
+        if self.cfg.screen.dismiss_hud_on_select:
+            self.popup_held = False
+            await self._hide_corner_popup()
+
+    def _lumitron_inputs(self) -> Inputs:
+        return Inputs(
+            presence=self.get_presence_info()["presence"],
+            screen_state=self.screen_mirror.state,
+            screen_paused=self.screen_mirror.paused,
+        )
+
+    async def _on_prepare_for_sleep(self, sleeping: bool) -> None:
+        if sleeping:
+            # Lumitron first, concurrently with the TV: it must be on the USB power
+            # budget before the +5V rail drops, and before NetworkManager takes WiFi down.
+            # begin_sleep() silences its control loop before anything else can run.
+            self.lumitron.begin_sleep()
+            lumitron_task = asyncio.create_task(self.lumitron.on_sleep("sleep"))
+            # Own this inhibitor fd: a quick PrepareForSleep(False) may take a new one meanwhile
+            delay_fd, self._sleep_delay_fd = self._sleep_delay_fd, None
+            self.suspending = True
+            self._cancel_manual_off_wake_watch()
+            self._sync_mouse_pause()
+            if self._lock_timer_task and not self._lock_timer_task.done():
+                self._lock_timer_task.cancel()
+                self._lock_timer_task = None
+            logger.info("System suspending (PrepareForSleep=True)")
+            if self.cfg.power.power_off_on_suspend:
+                await self._power_off_tv("suspend")
+            try:
+                await lumitron_task  # bounded by pc.sleep_ack_timeout_s
+            except Exception as e:
+                logger.warning("Lumitron sleep event failed: %s", e)
+            if self._tv:
+                await self._tv.close()
+            self._close_fd(delay_fd, "sleep")
+        else:
+            self.suspending = False
+            self._sync_mouse_pause()
+            logger.info("System resumed (PrepareForSleep=False)")
+            self.lumitron.on_resume()
+            await self._acquire_sleep_delay_lock()
+            if self.cfg.power.wake_on_boot:
+                await self._wake_tv("resume", max_wait_s=25.0)
+            if self._oled_black_active or self.display_mgr.blacked_out:
+                self._oled_black_active = False
+                await self.display_mgr.restore()
+
+    async def _on_prepare_for_shutdown(self, shutting_down: bool) -> None:
+        if shutting_down:
+            self.lumitron.begin_sleep()
+            delay_fd, self._shutdown_delay_fd = self._shutdown_delay_fd, None
+            logger.info("System shutting down (PrepareForShutdown=True)")
+            try:
+                await self.lumitron.on_sleep("shutdown")
+            except Exception as e:
+                logger.warning("Lumitron shutdown event failed: %s", e)
+            self._close_fd(delay_fd, "shutdown")
+        else:
+            logger.info("Shutdown cancelled (PrepareForShutdown=False)")
+            self.lumitron.on_resume()
+            await self._acquire_shutdown_delay_lock()
+
+    # --- Presence & Notifications ---
+
+    def _update_away_timestamp(self) -> None:
+        is_away = self.screen_locked or self.corner_parked or self.idle_active
+        if is_away and self.away_since is None:
+            self.away_since = time.monotonic()
+        elif not is_away:
+            self.away_since = None
+
+    def get_presence_info(self) -> dict[str, Any]:
+        if self.screen_locked:
+            state = "locked"
+        elif self.corner_parked:
+            state = "away_parked"
+        elif self.idle_active:
+            state = "away_idle"
+        else:
+            state = "present"
+        now = time.monotonic()
+        return {
+            "presence": state,
+            "present": state == "present",
+            "away_seconds": int(now - self.away_since) if self.away_since is not None else 0,
+            "parked_seconds": int(now - self.parked_since) if self.parked_since is not None else 0,
+        }
+
+    async def _send_desktop_notification(self, title: str, body: str) -> None:
+        if not self.session_bus:
+            return
+        try:
+            await self.session_bus.call(
+                Message(
+                    destination="org.freedesktop.Notifications",
+                    path="/org/freedesktop/Notifications",
+                    interface="org.freedesktop.Notifications",
+                    member="Notify",
+                    signature="susssasa{sv}i",
+                    body=["LG C6", 0, "video-display", title, body, [], {}, 5000],
+                )
+            )
+        except Exception as e:
+            logger.debug("Desktop notification failed: %s", e)
+
+    async def _send_smart_alert(self, message: str, wake: bool = False) -> dict[str, Any]:
+        pinfo = self.get_presence_info()
+        channels: list[str] = []
+        await self._send_desktop_notification("LG C6 Alert", message)
+        channels.append("desktop")
+        if not pinfo["present"]:
+            if wake and self.panel_off_by_daemon:
+                await self._turn_panel_on("alert")
+            try:
+                await self._send_tv_request("ssap://system.notifications/createToast", {"message": message})
+                channels.append("tv_toast")
+            except Exception as e:
+                logger.warning("Alert TV toast failed: %s", e)
+        return {"ok": True, "presence": pinfo["presence"], "channels": channels}
+
+    # --- KDE ScreenSaver Lock & Wayland Idle Blanking ---
+
+    async def _on_screensaver_active_changed(self, active: bool) -> None:
+        if active == self.screen_locked:
+            return
+        self.screen_locked = active
+        self._sync_mouse_pause()
+        self._update_away_timestamp()
+
+        if self._lock_timer_task and not self._lock_timer_task.done():
+            self._lock_timer_task.cancel()
+            self._lock_timer_task = None
+
+        if active:
+            logger.info("KDE screen locked")
+            if not self.cfg.power.screen_off_on_lock or self.corner_parked or self.suspending:
+                return
+            delay = max(0.0, self.cfg.power.lock_screen_off_delay_s)
+
+            async def _delayed_off() -> None:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                if self.screen_locked and not self.corner_parked and not self.suspending:
+                    await self._turn_panel_off("lock")
+
+            self._lock_timer_task = asyncio.create_task(_delayed_off())
+        else:
+            logger.info("KDE screen unlocked")
+            await self._turn_panel_on("unlock")
+
+    async def _on_wayland_idle(self) -> None:
+        self.idle_active = True
+        self._update_away_timestamp()
+        if not self.screen_locked and not self.corner_parked and not self.suspending and not self.panel_off_by_daemon:
+            await self._turn_panel_off("idle")
+
+    async def _on_wayland_resume(self) -> None:
+        self.idle_active = False
+        self._update_away_timestamp()
+        if self.panel_off_by_daemon and self.panel_off_reason == "idle":
+            await self._turn_panel_on("activity")
+
+    # --- Corner Park (keep-awake + dim + minimalist dark HUD) ---
+
+    async def _show_corner_popup(self) -> None:
+        if not self.cfg.corner.show_popup:
+            return
+        if self._popup_hide_task and not self._popup_hide_task.done():
+            self._popup_hide_task.cancel()
+            self._popup_hide_task = None
+        if self._popup_proc is not None and self._popup_proc.returncode is None:
+            return
+        qml_path = Path(__file__).resolve().parent / "corner_popup.qml"
+        if not qml_path.exists():
+            return
+        try:
+            self._popup_proc = await asyncio.create_subprocess_exec(
+                "qml6",
+                str(qml_path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            self._popup_stderr_task = asyncio.create_task(_drain_stderr(self._popup_proc, "corner HUD"))
+            logger.debug("Launched corner HUD popup (pid=%s)", self._popup_proc.pid)
+        except Exception as e:
+            logger.warning("Failed to launch corner HUD popup: %s", e)
+
+    async def _hide_corner_popup(self) -> None:
+        if self._popup_hide_task and not self._popup_hide_task.done():
+            self._popup_hide_task.cancel()
+            self._popup_hide_task = None
+        proc = self._popup_proc
+        self._popup_proc = None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _schedule_popup_hide(self, delay_s: float = 1.2) -> None:
+        if self._popup_hide_task and not self._popup_hide_task.done():
+            self._popup_hide_task.cancel()
+
+        async def _delayed_hide() -> None:
+            await asyncio.sleep(delay_s)
+            if not self.corner_parked and not self.popup_held:
+                await self._hide_corner_popup()
+
+        self._popup_hide_task = asyncio.create_task(_delayed_hide())
+
+    async def _restart_idle_monitor(self) -> None:
+        if self._idle_monitor:
+            self._idle_monitor.stop()
+            self._idle_monitor = None
+        if self._idle_task:
+            self._idle_task.cancel()
+            self._idle_task = None
+        if self.cfg.power.idle_screen_off_s > 0:
+            self._idle_monitor = WaylandIdleMonitor(
+                timeout_ms=self.cfg.power.idle_screen_off_s * 1000,
+                on_idle=self._on_wayland_idle,
+                on_resume=self._on_wayland_resume,
+            )
+            self._idle_task = asyncio.create_task(self._idle_monitor.run())
+
+    async def _apply_live_config(self, query: dict[str, list[str]]) -> dict[str, Any]:
+        changed = False
+        if "dim_percent" in query:
+            try:
+                val = max(0, min(100, int(query["dim_percent"][0])))
+                self.cfg.corner.dim_percent = val
+                await self.display_mgr.set_dim_percent(val)
+                changed = True
+            except ValueError:
+                pass
+        if "normal_brightness" in query:
+            try:
+                val = max(0, min(100, int(query["normal_brightness"][0])))
+                # Being set from the HUD (pointer off the corner): show the real level, not
+                # the dimmed one. KDE persists brightness itself, so nothing goes in our config.
+                if self.display_mgr.is_dimmed and not self.corner_parked and not self._oled_black_active:
+                    await self.display_mgr.restore()
+                await self.display_mgr.set_brightness(val)
+            except ValueError:
+                pass
+            except Exception as e:
+                logger.warning("Setting KDE brightness failed: %s", e)
+        if "idle_screen_off_s" in query:
+            try:
+                secs = max(0, int(query["idle_screen_off_s"][0]))
+                if secs != self.cfg.power.idle_screen_off_s:
+                    self.cfg.power.idle_screen_off_s = secs
+                    await self._restart_idle_monitor()
+                    changed = True
+            except ValueError:
+                pass
+        if "screen_dismiss_hud" in query:
+            raw_d = query["screen_dismiss_hud"][0].lower()
+            want = raw_d in ("1", "true", "yes", "on")
+            if want != self.cfg.screen.dismiss_hud_on_select:
+                self.cfg.screen.dismiss_hud_on_select = want
+                changed = True
+        if changed:
+            self.cfg.save()
+        if self.display_mgr.normal_pct is None:
+            await self.display_mgr.get_enabled_outputs()  # reads KDE's brightness
+        return {
+            "dim_percent": self.cfg.corner.dim_percent,
+            "normal_brightness": self.display_mgr.normal_pct,
+            "idle_screen_off_s": self.cfg.power.idle_screen_off_s,
+            "show_popup": self.cfg.corner.show_popup,
+            "screen_dismiss_hud": self.cfg.screen.dismiss_hud_on_select,
+        }
+
+    async def _get_audio_state(self) -> dict[str, Any]:
+        sinks, default_sink = await self.audio_mgr.list_sinks()
+        return merge_sinks_with_config(sinks, default_sink, self.cfg.audio)
+
+    async def _update_audio_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        changed = False
+        sink = str(payload.get("sink") or "").strip()
+
+        if sink:
+            if "selected" in payload:
+                want_selected = bool(payload["selected"])
+                if want_selected and sink not in self.cfg.audio.quick_sinks:
+                    self.cfg.audio.quick_sinks.append(sink)
+                    changed = True
+                elif not want_selected and sink in self.cfg.audio.quick_sinks:
+                    self.cfg.audio.quick_sinks = [s for s in self.cfg.audio.quick_sinks if s != sink]
+                    changed = True
+
+            if "label" in payload:
+                label = str(payload["label"] or "").strip()
+                prev = self.cfg.audio.sink_labels.get(sink, "")
+                if label:
+                    if prev != label:
+                        self.cfg.audio.sink_labels[sink] = label
+                        changed = True
+                else:
+                    if sink in self.cfg.audio.sink_labels:
+                        del self.cfg.audio.sink_labels[sink]
+                        changed = True
+
+        if "quick_sinks" in payload and isinstance(payload["quick_sinks"], list):
+            new_quick: list[str] = []
+            for item in payload["quick_sinks"]:
+                if isinstance(item, str) and item.strip() and item.strip() not in new_quick:
+                    new_quick.append(item.strip())
+            if new_quick != self.cfg.audio.quick_sinks:
+                self.cfg.audio.quick_sinks = new_quick
+                changed = True
+
+        if "sink_labels" in payload and isinstance(payload["sink_labels"], dict):
+            new_labels = {
+                str(k).strip(): str(v).strip()
+                for k, v in payload["sink_labels"].items()
+                if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+            }
+            if new_labels != self.cfg.audio.sink_labels:
+                self.cfg.audio.sink_labels = new_labels
+                changed = True
+
+        if changed:
+            self.cfg.save()
+        return await self._get_audio_state()
+
+    async def _on_corner_park(self) -> None:
+        self._unpark_pending = False
+        if self._popup_hide_task and not self._popup_hide_task.done():
+            self._popup_hide_task.cancel()
+            self._popup_hide_task = None
+        if self.corner_parked:
+            return
+        self.corner_parked = True
+        self.parked_since = time.monotonic()
+        self._update_away_timestamp()
+        logger.info(">>> CORNER PARK: Inhibiting sleep (dim=%d%%)", self.cfg.corner.dim_percent)
+        if self.inhibitor:
+            await self.inhibitor.inhibit()
+        if self.display_mgr.normal_pct is None:
+            await self.display_mgr.get_enabled_outputs()  # first park since start: learn normal
+        # HUD first: its dim readout counts down while the dim lands, instead of after it.
+        await self._show_corner_popup()
+        await self.display_mgr.dim()
+
+    async def _on_corner_standby(self) -> None:
+        if not self.corner_parked:
+            return
+        self.standby_by_corner = True
+        self._standby_at = time.monotonic()
+        self._cancel_manual_off_wake_watch()
+        logger.info(">>> CORNER LEFT-CLICK: Putting LG C6 into full standby (keeps the PC awake)")
+        await self._hide_corner_popup()
+        await self._power_off_tv("corner_click")
+        self._arm_standby_wake_watch()
+        # Restore KWin dimming after the TV goes dark so HDMI wake doesn't collide with kscreen-doctor
+        await asyncio.sleep(0.4)
+        await self.display_mgr.restore()
+
+    # --- Corner-click standby: wake again on pointer activity (after a short grace) ---
+
+    def _in_standby_grace(self) -> bool:
+        if not self.standby_by_corner or self._standby_at is None:
+            return False
+        return time.monotonic() - self._standby_at < max(0.0, self.cfg.corner.standby_wake_grace_s)
+
+    def _arm_standby_wake_watch(self) -> None:
+        self._cancel_standby_wake_watch()
+        self._cancel_manual_off_wake_watch()
+        self._standby_watch_task = asyncio.create_task(self._standby_wake_watch())
+
+    def _cancel_standby_wake_watch(self) -> None:
+        task = self._standby_watch_task
+        self._standby_watch_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _tv_is_off(self) -> bool:
+        return (not self.tv_connected) or (not getattr(self, "tv_power_on", True))
+
+    def _handle_tv_power_state(self, payload: dict[str, Any]) -> None:
+        if tv_power_going_down(payload):
+            if getattr(self, "tv_power_on", True):
+                logger.info(
+                    "LG C6 entering standby (%s)",
+                    payload.get("processing") or payload.get("state") or "standby",
+                )
+            self.tv_power_on = False
+            self._arm_manual_off_wake_watch()
+        elif payload.get("state"):
+            if not getattr(self, "tv_power_on", False):
+                logger.info("LG C6 power state active (%s)", payload.get("state"))
+            self.tv_power_on = True
+            self._cancel_manual_off_wake_watch()
+
+    def _arm_manual_off_wake_watch(self) -> None:
+        if not self.cfg.power.wake_on_pointer_when_off:
+            return
+        if not self._tv_is_off() or self.suspending or self.standby_by_corner or self._stop_event.is_set():
+            return
+        task = getattr(self, "_manual_off_watch_task", None)
+        if task is not None and not task.done():
+            return
+        self._manual_off_watch_task = asyncio.create_task(self._manual_off_wake_watch())
+
+    def _cancel_manual_off_wake_watch(self) -> None:
+        task = getattr(self, "_manual_off_watch_task", None)
+        self._manual_off_watch_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _manual_off_wake_watch(self) -> None:
+        """When the TV is off (e.g. turned off manually), wake it on pointer activity after a grace window."""
+        try:
+            grace = max(0.0, self.cfg.power.pointer_wake_grace_s)
+            if grace > 0:
+                await asyncio.sleep(grace)
+            while (
+                self.cfg.power.wake_on_pointer_when_off
+                and self._tv_is_off()
+                and not self.suspending
+                and not self.standby_by_corner
+                and not self._stop_event.is_set()
+            ):
+                try:
+                    seen = await wait_for_pointer_activity()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning("Pointer watch while TV is off failed: %s", e)
+                    return
+                if not seen:
+                    return
+                if not self._tv_is_off() or self.suspending or self.standby_by_corner or self._stop_event.is_set():
+                    return
+                logger.info("Pointer activity while TV is off: waking LG C6")
+                ok = await self._wake_tv("pointer_activity", max_wait_s=25.0)
+                if ok:
+                    if self._oled_black_active or self.display_mgr.blacked_out:
+                        self._oled_black_active = False
+                        await self.display_mgr.restore()
+                    return
+                # TV didn't answer (e.g. unplugged); cool down before watching again
+                await asyncio.sleep(15.0)
+        finally:
+            if getattr(self, "_manual_off_watch_task", None) is asyncio.current_task():
+                self._manual_off_watch_task = None
+
+    def _wake_from_corner_standby(self, reason: str) -> None:
+        if not self.standby_by_corner:
+            return
+        self.standby_by_corner = False
+        self._standby_at = None
+        self._cancel_standby_wake_watch()
+        self._cancel_manual_off_wake_watch()
+        # Long enough to ride out a TV still finishing its shutdown before the WoL lands.
+        asyncio.create_task(self._wake_tv(reason, max_wait_s=30.0))
+
+    async def _standby_wake_watch(self) -> None:
+        """After the grace window, any pointer movement or click wakes the TV (event-driven)."""
+        if self._standby_at is not None:
+            remaining = self.cfg.corner.standby_wake_grace_s - (time.monotonic() - self._standby_at)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+        if not self.standby_by_corner:
+            return
+        try:
+            seen = await wait_for_pointer_activity()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("Pointer watch after corner standby failed: %s", e)
+            seen = False
+        if not self.standby_by_corner:
+            return
+        if seen:
+            logger.info("Pointer activity while TV is in corner standby: waking it")
+            self._wake_from_corner_standby("pointer_activity")
+        elif not self.corner_parked:
+            # No readable pointer device: fall back to leaving the corner as the signal.
+            self._wake_from_corner_standby("corner_unpark")
+
+    async def _on_corner_unpark(self) -> None:
+        if not self.corner_parked:
+            return
+        self.corner_parked = False
+        self.parked_since = None
+        self._update_away_timestamp()
+        logger.info("<<< CORNER UNPARK: Restoring display & releasing inhibition")
+        if self.standby_by_corner:
+            if self._in_standby_grace():
+                logger.info("Left the corner within the standby grace: ignored; further movement wakes the TV")
+            else:
+                self._wake_from_corner_standby("corner_unpark")
+        if self.panel_off_by_daemon and self.panel_off_reason == "corner":
+            await self._turn_panel_on("corner")
+        if not self.popup_held:
+            await self.display_mgr.restore()
+            self._schedule_popup_hide(1.2)
+        if self.inhibitor:
+            await self.inhibitor.uninhibit()
+
+    async def _handle_http_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            request_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+            parts = request_line.decode("utf-8", errors="ignore").split()
+            method = parts[0].upper() if len(parts) >= 1 else "GET"
+            raw_target = parts[1] if len(parts) >= 2 else "/"
+            parsed = urlsplit(raw_target)
+            path = parsed.path
+            query = parse_qs(parsed.query)
+
+            headers: dict[str, str] = {}
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=1.0)
+                if not line or line == b"\r\n":
+                    break
+                decoded = line.decode("utf-8", errors="ignore").strip()
+                if ":" in decoded:
+                    hk, hv = decoded.split(":", 1)
+                    headers[hk.strip().lower()] = hv.strip()
+
+            req_body = b""
+            too_big = False
+            bad_body = ""
+            if "content-length" in headers:
+                try:
+                    clen = int(headers["content-length"])
+                    if clen < 0:
+                        raise ValueError
+                except ValueError:
+                    clen = 0
+                    bad_body = "bad Content-Length"
+                if clen > MAX_HTTP_BODY:
+                    too_big = True  # answered 413 without reading it
+                elif clen > 0:
+                    try:
+                        req_body = await asyncio.wait_for(reader.readexactly(clen), timeout=2.0)
+                    except Exception:
+                        req_body = b""
+                        bad_body = "truncated request body"  # never act on a partial body
+
+            def _parse_json_body() -> dict[str, Any]:
+                if not req_body:
+                    return {}
+                try:
+                    data = json.loads(req_body.decode("utf-8"))
+                    return data if isinstance(data, dict) else {}
+                except Exception:
+                    return {}
+
+            status = "200 OK"
+            if too_big:
+                status = HTTP_STATUS[413]
+                body = (json.dumps({"error": f"request body over {MAX_HTTP_BODY} bytes"}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif bad_body:
+                status = HTTP_STATUS[400]
+                body = (json.dumps({"error": bad_body}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path.startswith("/lumitron/"):
+                code, payload = await self._lumitron_http(method, path, req_body)
+                status = HTTP_STATUS.get(code, f"{code} Error")
+                body = (json.dumps(payload) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/park":
+                asyncio.create_task(self._on_corner_park())
+                body = b"OK\n"
+                ctype = "text/plain"
+            elif path == "/unpark":
+                asyncio.create_task(self._on_corner_unpark())
+                body = b"OK\n"
+                ctype = "text/plain"
+            elif path == "/corner-standby":
+                asyncio.create_task(self._on_corner_standby())
+                body = b"OK\n"
+                ctype = "text/plain"
+            elif path == "/popup-hold":
+                hold_val = query.get("hold", ["0"])[0] in ("1", "true", "yes")
+                self.popup_held = hold_val
+                if hold_val:
+                    if self._popup_hide_task and not self._popup_hide_task.done():
+                        self._popup_hide_task.cancel()
+                        self._popup_hide_task = None
+                else:
+                    if not self.corner_parked:
+                        asyncio.create_task(self.display_mgr.restore())
+                        self._schedule_popup_hide(0.25)
+                body = b"OK\n"
+                ctype = "text/plain"
+            elif path == "/config":
+                if "dim_percent" in query and self.popup_held and not self.display_mgr.is_dimmed:
+                    self.display_mgr.is_dimmed = True
+                cfg_payload = await self._apply_live_config(query)
+                body = (json.dumps(cfg_payload) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/dim-state":
+                # Cheap, fast-polled by the corner HUD to animate its dim readout.
+                body = (json.dumps({
+                    "dimmed": self.display_mgr.is_dimmed,
+                    "dim_percent": self.display_mgr.dim_percent,
+                    "normal_brightness": self.display_mgr.normal_pct,
+                }) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/preview-dim":
+                active = query.get("active", ["0"])[0] in ("1", "true", "yes")
+                if not active and not self.corner_parked:
+                    asyncio.create_task(self.display_mgr.restore())
+                body = b"OK\n"
+                ctype = "text/plain"
+            elif path == "/tv/volume":
+                try:
+                    lvl = max(0, min(100, int(query.get("level", ["0"])[0])))
+                    await self._send_tv_request("ssap://audio/setVolume", {"volume": lvl}, timeout_s=2.0)
+                    self.tv_volume = lvl
+                    body = (json.dumps({"volume": lvl}) + "\n").encode("utf-8")
+                except Exception as e:
+                    status = "500 Internal Server Error"
+                    body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/tv/mute":
+                try:
+                    muted = query.get("muted", ["1"])[0] in ("1", "true", "yes")
+                    await self._send_tv_request("ssap://audio/setMute", {"mute": muted}, timeout_s=2.0)
+                    self.tv_muted = muted
+                    body = (json.dumps({"muted": muted}) + "\n").encode("utf-8")
+                except Exception as e:
+                    status = "500 Internal Server Error"
+                    body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/tv/standby":
+                asyncio.create_task(self._power_off_tv("hud_button"))
+                body = b'{"ok": true}\n'
+                ctype = "application/json"
+            elif path == "/audio/sinks":
+                audio_state = await self._get_audio_state()
+                body = (json.dumps(audio_state) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/audio/select":
+                try:
+                    data = _parse_json_body() if method == "POST" else {}
+                    sink_name = str(data.get("sink") or query.get("sink", [""])[0]).strip()
+                    await self.audio_mgr.set_default_sink(sink_name)
+                    audio_state = await self._get_audio_state()
+                    body = (json.dumps(audio_state) + "\n").encode("utf-8")
+                except Exception as e:
+                    status = "400 Bad Request" if isinstance(e, ValueError) else "500 Internal Server Error"
+                    body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/audio/mute":
+                try:
+                    data = _parse_json_body() if method == "POST" else {}
+                    muted_val: bool | None = None
+                    if "muted" in data and data["muted"] is not None:
+                        muted_val = bool(data["muted"])
+                    elif "muted" in query:
+                        raw_m = query["muted"][0].lower()
+                        if raw_m in ("1", "true", "yes"):
+                            muted_val = True
+                        elif raw_m in ("0", "false", "no"):
+                            muted_val = False
+                    if muted_val is None:
+                        cur = await self._get_audio_state()
+                        muted_val = not bool(cur.get("default_muted", False))
+                    await self.audio_mgr.set_all_sinks_mute(muted_val)
+                    audio_state = await self._get_audio_state()
+                    body = (json.dumps(audio_state) + "\n").encode("utf-8")
+                except Exception as e:
+                    status = "500 Internal Server Error"
+                    body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/audio/config":
+                try:
+                    if method == "POST":
+                        data = _parse_json_body()
+                    else:
+                        data = {}
+                        if "sink" in query:
+                            data["sink"] = query["sink"][0]
+                        if "selected" in query:
+                            data["selected"] = query["selected"][0] in ("1", "true", "yes")
+                        if "label" in query:
+                            data["label"] = query["label"][0]
+                    audio_state = await self._update_audio_config(data)
+                    body = (json.dumps(audio_state) + "\n").encode("utf-8")
+                except Exception as e:
+                    status = "500 Internal Server Error"
+                    body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/bluetooth":
+                try:
+                    data = _parse_json_body() if method == "POST" else {}
+                    enabled_val: bool | None = None
+                    if "enabled" in data and data["enabled"] is not None:
+                        enabled_val = bool(data["enabled"])
+                    elif "enabled" in query:
+                        raw_e = query["enabled"][0].lower()
+                        if raw_e in ("1", "true", "yes", "on"):
+                            enabled_val = True
+                        elif raw_e in ("0", "false", "no", "off"):
+                            enabled_val = False
+                    if method == "POST" or enabled_val is not None:
+                        if enabled_val is None:
+                            cur = await self.bt_mgr.get_state()
+                            enabled_val = not bool(cur.get("enabled", False))
+                        bt_state = await self.bt_mgr.set_enabled(enabled_val)
+                    else:
+                        bt_state = await self.bt_mgr.get_state()
+                    body = (json.dumps(bt_state) + "\n").encode("utf-8")
+                except Exception as e:
+                    status = "500 Internal Server Error"
+                    body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/mouse":
+                try:
+                    data = _parse_json_body() if method == "POST" else {}
+                    enabled_val = None
+                    if "enabled" in data and data["enabled"] is not None:
+                        enabled_val = bool(data["enabled"])
+                    elif "enabled" in query:
+                        raw_m = query["enabled"][0].lower()
+                        if raw_m in ("1", "true", "yes", "on"):
+                            enabled_val = True
+                        elif raw_m in ("0", "false", "no", "off"):
+                            enabled_val = False
+                    if method == "POST" or enabled_val is not None:
+                        if enabled_val is None:
+                            enabled_val = not self.mouse_tracker.enabled
+                        mouse_state = await self.mouse_tracker.set_enabled(enabled_val)
+                    else:
+                        mouse_state = self.mouse_tracker.get_state()
+                    body = (json.dumps(mouse_state) + "\n").encode("utf-8")
+                except Exception as e:
+                    status = "500 Internal Server Error"
+                    body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/screen":
+                try:
+                    data = _parse_json_body() if method == "POST" else {}
+                    action = str(data.get("action") or query.get("action", [""])[0] or "")
+                    sm = self.screen_mirror
+                    if action in ("toggle", "select", "reselect"):
+                        # May wait on KDE's screen-share dialog the first time: answer quickly
+                        # with the interim ("starting") state and let it finish in the background.
+                        coro = {
+                            "toggle": sm.toggle,
+                            "select": lambda: sm.select(from_last=False),
+                            "reselect": sm.reselect,
+                        }[action]()
+                        task = asyncio.create_task(coro)
+                        try:
+                            screen_state = await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
+                        except asyncio.TimeoutError:
+                            screen_state = sm.get_state()
+                    elif action == "rect":
+                        screen_state = await sm.update_rect(data)
+                    elif action in ("still", "stream"):
+                        if "x" in data:
+                            await sm.update_rect(data)  # final box rides along with the commit
+                        was_selecting = sm.state == "selecting"
+                        screen_state = await sm.commit(action)
+                        if action == "still" and was_selecting and sm.state == "off":
+                            self.lumitron.note_screen_still()
+                    elif action == "cancel":
+                        screen_state = await sm.cancel()
+                    elif action == "stop":
+                        screen_state = await sm.stop()
+                    elif action == "dump":
+                        screen_state = await sm.dump()
+                    elif action == "contrast":
+                        screen_state = await sm.set_contrast(data if data else {
+                            k: query[k][0] for k in ("value", "delta") if k in query
+                        })
+                    else:
+                        screen_state = sm.get_state()
+                    if sm.take_save_flag():
+                        self.cfg.save()
+                    body = (json.dumps(screen_state) + "\n").encode("utf-8")
+                except Exception as e:
+                    logger.exception("/screen handler failed")
+                    status = "500 Internal Server Error"
+                    body = (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/lumitron":
+                data = _parse_json_body() if method == "POST" else {}
+                action = str(data.get("action") or query.get("action", [""])[0] or "")
+                if action == "push":
+                    self.lumitron.force_push()
+                body = (json.dumps(self.lumitron.get_state()) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/alert":
+                msg_text = query.get("message", ["Agent notification"])[0]
+                wake_flag = query.get("wake", ["0"])[0] in ("1", "true", "yes")
+                res = await self._send_smart_alert(msg_text, wake=wake_flag)
+                body = (json.dumps(res) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/status":
+                pinfo = self.get_presence_info()
+                disp, audio_state, bt_state = await asyncio.gather(
+                    self.display_mgr.get_display_info(),
+                    self._get_audio_state(),
+                    self.bt_mgr.get_state(),
+                )
+                payload: dict[str, Any] = {
+                    **pinfo,
+                    "corner_parked": self.corner_parked,
+                    "popup_held": self.popup_held,
+                    "screen_locked": self.screen_locked,
+                    "panel_off_by_daemon": self.panel_off_by_daemon,
+                    "panel_off_reason": self.panel_off_reason,
+                    "dimmed": self.display_mgr.is_dimmed,
+                    "dim_percent": self.cfg.corner.dim_percent,
+                    "normal_brightness": self.display_mgr.normal_pct,
+                    "tv_connected": self.tv_connected,
+                    "tv_volume": self.tv_volume,
+                    "tv_muted": self.tv_muted,
+                    "current_app_id": self.current_app_id,
+                    "tv_ip": self.cfg.tv.ip,
+                    "pc_input": self.cfg.tv.pc_input,
+                    "display": disp,
+                    "audio": audio_state,
+                    "bluetooth": bt_state,
+                    "mouse": self.mouse_tracker.get_state(),
+                    "screen": self.screen_mirror.get_state(),
+                    "lumitron": self.lumitron.get_state(),
+                }
+                body = (json.dumps(payload) + "\n").encode("utf-8")
+                ctype = "application/json"
+            else:
+                status = "404 Not Found"
+                body = b"Not Found\n"
+                ctype = "text/plain"
+
+            resp = (
+                f"HTTP/1.1 {status}\r\n"
+                f"Content-Type: {ctype}\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8") + body
+            writer.write(resp)
+            await writer.drain()
+        except Exception as e:
+            logger.debug("HTTP handler error: %s", e)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    # --- Lumitron HTTP API (/lumitron/*) ---
+    async def _lumitron_http(self, method: str, path: str, raw: bytes) -> tuple[int, dict[str, Any]]:
+        """Route /lumitron/*. Handlers only change
+        daemon state and kick the control loop; the panel I/O happens there."""
+        b = self.lumitron
+        try:
+            data = json.loads(raw.decode("utf-8"), parse_constant=_no_nan) if raw.strip() else {}
+        except (ValueError, UnicodeDecodeError) as e:
+            return 400, {"error": f"invalid JSON body: {e}"}
+        if not isinstance(data, dict):
+            return 400, {"error": "the body must be a JSON object"}
+        routes: dict[str, tuple[str, ...]] = {
+            "/lumitron/scenes": ("GET",), "/lumitron/config": ("GET", "PUT"), "/lumitron/select": ("POST",),
+            "/lumitron/dim": ("POST", "DELETE"), "/lumitron/ui": ("POST",), "/lumitron/state": ("GET",),
+            "/lumitron/settings": ("PUT",), "/lumitron/orientation-preview": ("POST",),
+            "/lumitron/overlay/clock": ("PUT",),
+        }
+        if path not in routes:
+            return 404, {"error": f"no such endpoint {path}"}
+        if method not in routes[path]:
+            return 405, {"error": f"{path} takes {' / '.join(routes[path])}"}
+        try:
+            if path == "/lumitron/state":
+                return 200, b.get_state()
+            if path == "/lumitron/settings":
+                return await b.settings_put(data)
+            if path == "/lumitron/overlay/clock":
+                return await b.clock_put(data)
+            if path == "/lumitron/orientation-preview":
+                show, ix, iy = data.get("show", True), data.get("invert_x"), data.get("invert_y")
+                if not isinstance(show, bool) or any(v is not None and not isinstance(v, bool) for v in (ix, iy)):
+                    return 400, {"error": "POST {\"invert_x\": bool, \"invert_y\": bool, \"show\": bool}"}
+                return 200, {"ok": True, "preview": b.orientation_preview(show, ix, iy)}
+            if path == "/lumitron/scenes":
+                return 200, b.catalog_view()
+            if path == "/lumitron/config":
+                if method == "GET":
+                    return 200, b.config_get()
+                if "config" not in data:
+                    return 400, {"error": "PUT {\"config\": {...}, \"base_sha\": \"...\"}"}
+                return await b.config_put(data["config"], data.get("base_sha"))
+            if path == "/lumitron/select":
+                if "overlay" in data and "scene" in data:
+                    return 400, {"error": "send either scene or overlay, not both"}
+                if "overlay" in data:
+                    overlay, show = data.get("overlay"), data.get("show")
+                    if not isinstance(overlay, str) or not overlay or not isinstance(show, bool):
+                        return 400, {"error": "POST {\"overlay\": name, \"show\": bool}"}
+                    return 200, await b.select_overlay(overlay, show)
+                scene = data.get("scene")
+                if not isinstance(scene, str) or not scene:
+                    return 400, {"error": "POST {\"scene\": name} or {\"overlay\": name, \"show\": bool}"}
+                sm = getattr(self, "screen_mirror", None)
+                if scene != "screen" and sm is not None and sm.state != "off":
+                    await sm.stop()  # an explicit scene pick leaves the screen mirror
+                return 200, await b.select_scene(scene)
+            if path == "/lumitron/dim":
+                if method == "DELETE":
+                    b.clear_manual_dim()
+                else:
+                    level = data.get("level")
+                    if isinstance(level, bool) or not isinstance(level, (int, float)) or not 0 <= level <= 1:
+                        return 400, {"error": "POST {\"level\": 0..1, \"for_s\": seconds | null}"}
+                    b.set_manual_dim(float(level), _for_s(data))
+                return 200, b.get_state()
+            if path == "/lumitron/ui":
+                tab = data.get("tab")
+                if tab is not None and tab not in ("scenes", "settings"):
+                    return 400, {"error": "tab must be 'scenes' or 'settings'"}
+                return await self._open_lumitron_ui(tab=tab)
+        except LumitronSuspended as e:
+            return 503, {"error": f"panel I/O refused while suspended ({e})"}
+        except ConfigUnreadable as e:
+            return 409, {"error": f"{e}: fix lumitron.json by hand first"}
+        except (ValueError, TypeError) as e:
+            return 400, {"error": str(e)}
+        except (OSError, asyncio.TimeoutError) as e:
+            logger.exception("%s %s failed", method, path)
+            return 500, {"error": str(e) or e.__class__.__name__}
+
+    async def _open_lumitron_ui(self, tab: str | None = None) -> tuple[int, dict[str, Any]]:
+        """Spawn the Lumitron Manager as a transient user unit (single instance), or raise it."""
+        if not LUMITRON_UI_QML.exists():
+            return 404, {"error": "the Lumitron Manager window is not installed yet", "path": str(LUMITRON_UI_QML)}
+
+        async def run(*argv: str) -> tuple[int, str]:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+            )
+            _, err = await _communicate(proc, 5.0)
+            return proc.returncode or 0, err.decode("utf-8", errors="ignore").strip()
+
+        rc, _ = await run("systemctl", "--user", "is-active", "--quiet", LUMITRON_UI_UNIT)
+        if rc == 0:
+            ok = await activate_window_by_caption(LUMITRON_UI_CAPTION)
+            return 200, {"ok": True, "action": "activated" if ok else "running", "unit": LUMITRON_UI_UNIT}
+        argv = [
+            "systemd-run", "--user", "--collect", "--quiet", f"--unit={LUMITRON_UI_UNIT}",
+            "qml6", str(LUMITRON_UI_QML),
+        ]
+        if tab:
+            argv += ["--", "--tab", tab]
+        rc, err = await run(*argv)
+        if rc != 0:
+            return 500, {"error": f"systemd-run failed: {err or rc}", "unit": LUMITRON_UI_UNIT}
+        logger.info("Started the Lumitron Manager (%s)", LUMITRON_UI_UNIT)
+        return 200, {"ok": True, "action": "spawned", "unit": LUMITRON_UI_UNIT}
+
+    # --- D-Bus Setup & Main Lifecycle ---
+
+    def _handle_system_msg(self, msg: Message) -> None:
+        new_owner = logind_owner_change(msg)
+        if new_owner is not None:
+            logger.info("logind owner changed: %s -> %s", self._logind_owner, new_owner or "(none)")
+            self._logind_owner = new_owner or None
+            self._logind_owner_seen = True
+            return
+        member = logind_signal(msg, self._logind_owner)
+        if member == "PrepareForSleep":
+            asyncio.create_task(self._on_prepare_for_sleep(bool(msg.body[0])))
+        elif member == "PrepareForShutdown":
+            asyncio.create_task(self._on_prepare_for_shutdown(bool(msg.body[0])))
+        elif msg.message_type == MessageType.SIGNAL and msg.interface == LOGIND_MANAGER and msg.member in LOGIND_SIGNALS:
+            logger.warning("Ignored %s from %s (logind is %s)", msg.member, msg.sender, self._logind_owner)
+
+    async def _setup_dbus(self) -> None:
+        self.session_bus = await MessageBus(bus_type=BusType.SESSION).connect()
+        self.system_bus = await MessageBus(bus_type=BusType.SYSTEM, negotiate_unix_fd=True).connect()
+        self.bt_mgr.system_bus = self.system_bus
+        self.inhibitor = PowerInhibitor(self.cfg.corner, self.session_bus, self.system_bus)
+
+        await self.session_bus.call(
+            Message(
+                destination="org.freedesktop.DBus",
+                path="/org/freedesktop/DBus",
+                interface="org.freedesktop.DBus",
+                member="AddMatch",
+                signature="s",
+                body=["type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'"],
+            )
+        )
+
+        def _on_session_msg(msg: Message) -> None:
+            if (
+                msg.message_type == MessageType.SIGNAL
+                and msg.interface == "org.freedesktop.ScreenSaver"
+                and msg.member == "ActiveChanged"
+                and msg.body
+            ):
+                asyncio.create_task(self._on_screensaver_active_changed(bool(msg.body[0])))
+
+        self.session_bus.add_message_handler(_on_session_msg)
+
+        # Sleep / shutdown signals power the TV off and on, so trust only logind's current owner:
+        # track its unique name. The handler goes in first and NameOwnerChanged is matched before
+        # GetNameOwner, so a logind restart during startup is never missed or overwritten.
+        def _add_system_match(rule: str) -> Any:
+            return self.system_bus.call(
+                Message(
+                    destination=DBUS_NAME,
+                    path="/org/freedesktop/DBus",
+                    interface=DBUS_NAME,
+                    member="AddMatch",
+                    signature="s",
+                    body=[rule],
+                )
+            )
+
+        self._logind_owner = None
+        self._logind_owner_seen = False
+        self.system_bus.add_message_handler(self._handle_system_msg)
+        await _add_system_match(
+            f"type='signal',sender='{DBUS_NAME}',path='/org/freedesktop/DBus',interface='{DBUS_NAME}',"
+            f"member='NameOwnerChanged',arg0='{LOGIND_NAME}'"
+        )
+        reply = await self.system_bus.call(
+            Message(
+                destination=DBUS_NAME,
+                path="/org/freedesktop/DBus",
+                interface=DBUS_NAME,
+                member="GetNameOwner",
+                signature="s",
+                body=[LOGIND_NAME],
+            )
+        )
+        if self._logind_owner_seen:
+            pass  # a NameOwnerChanged received meanwhile is newer than this reply
+        elif reply.message_type == MessageType.METHOD_RETURN and reply.body:
+            self._logind_owner = reply.body[0]
+        else:
+            logger.warning("logind is not on the system bus; ignoring sleep/shutdown signals until it is")
+        for member in LOGIND_SIGNALS:
+            await _add_system_match(
+                f"type='signal',sender='{LOGIND_NAME}',path='{LOGIND_PATH}',"
+                f"interface='{LOGIND_MANAGER}',member='{member}'"
+            )
+
+        await self._acquire_sleep_delay_lock()
+        await self._acquire_shutdown_delay_lock()
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, self._stop_event.set)
+
+        await self._setup_dbus()
+
+        # The HTTP API serves the CLI, the Lumitron Manager and /status too: always on (loopback only)
+        try:
+            self._http_server = await asyncio.start_server(
+                self._handle_http_client,
+                "127.0.0.1",
+                self.cfg.corner.http_port,
+            )
+            logger.info("Corner/status HTTP endpoint listening on 127.0.0.1:%d", self.cfg.corner.http_port)
+        except OSError as e:
+            logger.error("Could not listen on 127.0.0.1:%d: %s", self.cfg.corner.http_port, e)
+        if self.cfg.corner.enabled:
+            install_kwin_corner_script(self.cfg.corner, disable_legacy=True)
+
+        self._tv_conn_task = asyncio.create_task(self._tv_connection_loop())
+
+        if self.cfg.power.wake_on_boot:
+            asyncio.create_task(self._wake_tv("startup"))
+
+        if self.cfg.power.idle_screen_off_s > 0:
+            self._idle_monitor = WaylandIdleMonitor(
+                timeout_ms=self.cfg.power.idle_screen_off_s * 1000,
+                on_idle=self._on_wayland_idle,
+                on_resume=self._on_wayland_resume,
+            )
+            self._idle_task = asyncio.create_task(self._idle_monitor.run())
+
+        # Mouse streaming follows the `mouse` scene selection (the controller calls this on changes)
+        self.lumitron.on_mouse_want = self._set_mouse_streaming
+
+        # If a previous daemon died mid-selection, give Dim Inactive back
+        await self.screen_mirror.restore_dim(force=True)
+
+        await self.lumitron.start()
+
+        logger.info(
+            "LG C6 daemon running (tv=%s, pc_input=%r, idle_off=%ds, corner=%s/%s)",
+            self.cfg.tv.ip,
+            self.cfg.tv.pc_input or "any",
+            self.cfg.power.idle_screen_off_s,
+            "on" if self.cfg.corner.enabled else "off",
+            self.cfg.corner.action,
+        )
+
+        await self._stop_event.wait()
+        await self.shutdown()
+
+    async def shutdown(self) -> None:
+        logger.info("Shutting down LG C6 daemon...")
+        # SIGTERM can beat PrepareForShutdown (or its delay lock may be missing): make sure
+        # the panel is on the USB budget before the client goes away.
+        if self.lumitron.started and not self.lumitron.suspended and await self._is_system_shutting_down():
+            await self.lumitron.on_sleep("shutdown")
+        await self.lumitron.stop()
+        await self.mouse_tracker.stop()
+        await self.screen_mirror.shutdown()
+        if self._idle_monitor:
+            self._idle_monitor.stop()
+        if self._idle_task:
+            self._idle_task.cancel()
+        if self._lock_timer_task:
+            self._lock_timer_task.cancel()
+        self._cancel_standby_wake_watch()
+        self._cancel_manual_off_wake_watch()
+        if self._http_server:
+            self._http_server.close()
+            await self._http_server.wait_closed()
+
+        await self._hide_corner_popup()
+        await self.display_mgr.restore()
+        if self.inhibitor:
+            await self.inhibitor.uninhibit()
+
+        if self.cfg.power.power_off_on_shutdown and await self._is_system_shutting_down():
+            await self._power_off_tv("shutdown")
+
+        if self._tv_conn_task:
+            self._tv_conn_task.cancel()
+        if self._tv:
+            await self._tv.close()
+
+        self._release_sleep_delay_lock()
+        self._release_shutdown_delay_lock()
+        if self.session_bus:
+            self.session_bus.disconnect()
+        if self.system_bus:
+            self.system_bus.disconnect()

@@ -1,0 +1,42 @@
+{
+  "fire": {
+    "title": "Fire",
+    "kind": "ambient",
+    "color": "#dc9c50"
+  },
+  "matrix": {
+    "title": "Matrix",
+    "kind": "ambient",
+    "color": "#178f1e"
+  },
+  "forest": {
+    "title": "Forest",
+    "kind": "ambient",
+    "color": "#31614f"
+  },
+  "desert": {
+    "title": "Desert",
+    "kind": "ambient",
+    "color": "#b78584"
+  },
+  "screen": {
+    "title": "Screen mirror",
+    "kind": "live",
+    "color": "#6a7bb2"
+  },
+  "clock": {
+    "title": "Clock",
+    "kind": "clock",
+    "color": "#ffaa5a"
+  },
+  "mouse": {
+    "title": "Mouse",
+    "kind": "live",
+    "color": "#855342"
+  },
+  "blank": {
+    "title": "Blank",
+    "kind": "ambient",
+    "color": "#1e2430"
+  }
+}

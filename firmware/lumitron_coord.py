@@ -1,0 +1,1186 @@
+"""
+lumitron_coord.py -- The demo coordinator: plays one selected scene forever, with fades and leases.
+
+  mpremote run coord_main.py          (or copy coord_main.py to the board as main.py)
+  python3 coord_main.py               (desktop simulator)
+
+What it does:
+  - One NeoPixel, one Output stage, one Power budget shared by every scene.
+  - WiFi + NTP at boot (cyan scan beam), then a background task keeps WiFi up and
+    resyncs NTP (lumitron_net).
+  - Single selection from lumitron.json (`selection.scene`, else first valid entry
+    of a legacy `playlist`, else `scenes.DEFAULT_SCENE` = "forest"; falls back once to
+    legacy `buddy_config.json` if `lumitron.json` is missing). Plays forever with
+    no automatic scene progression. Each scene's `run(ctx)` runs as an asyncio task;
+    switches fade the output level in/out (folded into the LUT, so fades cost nothing),
+    cancel the task (its `finally:` still runs) and unload the scene's modules.
+  - Overlays (ov_clock) persist across scenes; a scene can hide some (HIDE_OVERLAYS).
+  - PC control (lumitron_control): play (selection or lease with for_s), release (end play
+    lease), replace-mode dim (manual or lease), overlay (with optional lease), events,
+    reload, led, TCP config push / check_config / scenes.
+  - Master dim precedence: PC dim lease > PC manual dim > base config dim (default 1.0).
+  - Overlay leases (PC `overlay` with for_s) sit on top of the config: when one expires
+    the overlay goes back to what the config says (removed if it has none).
+  - Power: every scene runs on both rails; the ACL in lumitron_out dims frames to fit the
+    active rail budget (main +5V or USB via PC sleep/shutdown event or rail sense pin).
+  - Crash containment: a scene that fails to import or raises is logged and skipped for
+    SKIP_FAILED_S. If nothing is playable the panel idles dark. A config that fails to
+    apply falls back to the defaults (never a boot loop).
+  - Status light (lumitron_led): the board's own RGB LED shows boot / WiFi / PC contact /
+    USB rail / time / scene-failure states; the PC can override it (`led` command).
+  - Memory safety valve: if the GC heap or the executable (viper) heap runs low after a
+    scene, the reset count goes into RTC memory and the board soft-resets (QSTRs and
+    native code are never freed).
+
+lumitron.json (all keys optional):
+  {
+    "selection": {"scene": "forest"},
+    "fade_ms": 800,
+    "wifi": true,
+    "control": true,
+    "low_heap_kb": 600,
+    "dim": 1.0,
+    "overlays": {"clock": {"layout": "stack", "anchor": "tr"}},
+    "status_led_level": 1.0
+  }
+  Legacy keys (`playlist`, `shuffle`, `schedule`, `brightness_curve`, `usb_scene`,
+  `dim_cap`, dict `dim`) are accepted and ignored (logged once) during transition.
+
+Desktop environment:
+  LUMITRON_COORD_S=N     stop the coordinator after N seconds
+  LUMITRON_CONFIG=path   config file to use (default lumitron.json)
+"""
+
+import gc
+import json
+import os
+import sys
+
+import lumitron_led
+import lumitron_net
+import lumitron_run
+import lumitron_time
+import devices
+import scenes
+from lumitron_net import Net
+from lumitron_out import Output
+from lumitron_power import Power
+from lumitron_run import IS_MICROPYTHON, Ctx, asyncio, frame_hash, sleep_ms, ticks_add, ticks_diff, ticks_ms
+
+if IS_MICROPYTHON:
+    import machine
+
+CONFIG_FILE = "lumitron.json"
+LEGACY_CONFIG_FILE = "buddy_config.json"
+SKIP_FAILED_S = 600          # a failing scene is skipped this long before retrying
+TICK_MS = 20                 # coordinator control loop period (fades, timing)
+LOW_EXEC_KB = 16             # soft-reset when the executable (viper code) heap's largest block drops below this
+PC_LINK_MS = 20000           # status LED shows "pc" while a PC request came this recently (the PC daemon polls every 5 s)
+LEGACY_KEYS = ("playlist", "shuffle", "schedule", "brightness_curve", "usb_scene", "dim_cap")
+DEFAULT_BRIGHTNESS_STANDARD = 1.0  # 100 % of each scene's tuned max_brightness (reproduces pre-Phase-3 look)
+DEFAULT_BRIGHTNESS_HDR = 1.0
+DEFAULT_PREVIEW_S = 30.0
+DEFAULTS = {
+    "selection": None,       # None -> legacy playlist first valid entry, else scenes.DEFAULT_SCENE
+    "brightness": {"standard": DEFAULT_BRIGHTNESS_STANDARD, "hdr": DEFAULT_BRIGHTNESS_HDR},
+    "scenes": {},            # per-scene overrides: {<name>: {"brightness": 0..1|null, "hdr": 0..1|null,
+                             #   "clock": {...clock options}|null}}; a scene's clock options replace
+                             #   the global ones (show/hide stays global, see _clock_options)
+    "orientation": {"invert_x": False, "invert_y": False},
+    "fade_ms": 800,
+    "wifi": True,
+    "control": True,
+    "low_heap_kb": 600,
+    "dim": 1.0,
+    "overlays": {},          # e.g. {"clock": {"layout": "stack", "anchor": "tr"}} (see ov_clock.py)
+    "status_led": {"level": lumitron_led.DEFAULT_LEVEL, "states": {}},
+    "status_led_level": None,  # legacy alias for status_led.level (0..1)
+}
+
+# Shared runtime / stdlib modules a scene may import first: never unloaded with the scene.
+KEEP_MODULES = (
+    "devices", "scenes", "local_secrets", "lumitron_coord", "lumitron_run", "lumitron_out",
+    "lumitron_power", "lumitron_net", "lumitron_time", "lumitron_font", "lumitron_mock",
+    "lumitron_control", "lumitron_led", "ov_clock", "ov_orient", "json", "math", "random", "array", "socket",
+    "struct", "select", "errno",
+)
+
+
+def _env(name, default=None):
+    if IS_MICROPYTHON or not hasattr(os, "environ"):
+        return default
+    return os.environ.get(name, default)
+
+
+def config_path():
+    return _env("LUMITRON_CONFIG", CONFIG_FILE)
+
+
+def _legacy_config_path(path):
+    """Sibling legacy buddy_config.json path when `path` targets lumitron.json, else None."""
+    if path == CONFIG_FILE:
+        return LEGACY_CONFIG_FILE
+    if path.endswith("/" + CONFIG_FILE) or path.endswith("\\" + CONFIG_FILE):  # backslash: desktop sim on Windows
+        return path[:-len(CONFIG_FILE)] + LEGACY_CONFIG_FILE
+    return None
+
+
+def file_hash(path):
+    try:
+        with open(path, "rb") as f:
+            return "%08x" % frame_hash(f.read())
+    except OSError:
+        return None
+
+
+def load_config_with_path(path=None):
+    """Load config JSON, returning (cfg_dict, loaded_path_or_None)."""
+    cfg = dict(DEFAULTS)
+    path = path or config_path()
+    try:
+        f = open(path)
+        src = path
+    except OSError:
+        legacy = _legacy_config_path(path)
+        if not legacy:
+            return cfg, None
+        try:
+            f = open(legacy)
+            src = legacy
+        except OSError:
+            return cfg, None
+    try:
+        try:
+            user = json.load(f)
+        finally:
+            f.close()
+        if isinstance(user, dict):
+            for k in user:
+                cfg[k] = user[k]
+            if src != path:
+                print("[coord] config: %s (legacy fallback; next save writes %s)" % (src, path))
+            else:
+                print("[coord] config: %s" % src)
+        else:
+            print("[coord] %s is not a JSON object; using defaults" % src)
+    except ValueError as e:
+        print("[coord] bad %s (%s); using defaults" % (src, e))
+    return cfg, src
+
+
+def load_config(path=None):
+    return load_config_with_path(path)[0]
+
+
+def make_entry(name, for_s=None, params=None):
+    """Scene entry for a registered scene, or None. for_s=None means play forever."""
+    reg = scenes.SCENES.get(name)
+    if reg is None:
+        return None
+    p = dict(reg.get("params") or {})
+    if params:
+        p.update(params)
+    dur = float(for_s) if for_s is not None else None
+    return {"scene": name, "module": reg["module"], "params": p,
+            "for_s": dur, "leased": dur is not None}
+
+
+def resolve_selection(config):
+    """Scene to play: selection.scene if valid; else first valid legacy playlist entry; else default."""
+    sel = config.get("selection")
+    if isinstance(sel, dict):
+        name = sel.get("scene")
+        if isinstance(name, str) and name in scenes.SCENES:
+            return name
+    pl = config.get("playlist")
+    if isinstance(pl, list):
+        for item in pl:
+            if isinstance(item, str):
+                name = item
+            elif isinstance(item, dict):
+                name = item.get("scene")
+            else:
+                name = None
+            if isinstance(name, str) and name in scenes.SCENES:
+                return name
+    return scenes.DEFAULT_SCENE
+
+
+# --- Resume state in RTC memory (survives soft reset, no flash wear) ---------------
+def load_resume():
+    if not IS_MICROPYTHON:
+        return {}
+    try:
+        raw = machine.RTC().memory()
+        if raw:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return obj
+    except Exception:
+        pass
+    return {}
+
+
+def save_resume(state):
+    if not IS_MICROPYTHON:
+        return
+    try:
+        machine.RTC().memory(json.dumps(state).encode())
+    except Exception as e:
+        print("[coord] RTC memory write failed: %s" % e)
+
+
+def print_exc(e):
+    if hasattr(sys, "print_exception"):
+        sys.print_exception(e)
+    else:
+        import traceback
+        traceback.print_exception(type(e), e, e.__traceback__)
+
+
+def exec_heap_largest():
+    """Largest free block (bytes) of the executable heap that viper code goes into, or None."""
+    if not IS_MICROPYTHON:
+        return None
+    try:
+        import esp32
+        regions = esp32.idf_heap_info(esp32.HEAP_EXEC)
+        return max(r[2] for r in regions) if regions else None
+    except Exception:
+        return None
+
+
+class Coordinator:
+    def __init__(self, config=None):
+        lumitron_run.set_cpu_freq()
+        self.config_path = config_path()
+        self.cfg = devices.get_device_config()
+        self.idx_flat = devices.build_index_table(self.cfg)
+        self.np = lumitron_run.get_np(self.cfg, "COORDINATOR")
+        self.power = Power(self.cfg)
+        self.out = Output(self.cfg, self.idx_flat, self.np, self.power)
+        self.net = Net()
+        self.led = lumitron_led.StatusLed(self.cfg)
+        self._booted = False
+        self._idle = False         # nothing playable: run() idles dark
+        self._pc_expired = None    # last_pc_ms value already seen as stale (ticks wrap guard)
+        self._warned_legacy = set()
+        self.control = None
+        self._tasks = []
+        self.failed_until = {}     # scene name -> ticks_ms when it may run again
+        self.switch_to = None      # set by commands: fade out the current scene now
+        self.pending = None        # leased (or parameterized) entry to play next
+        self.selection = scenes.DEFAULT_SCENE
+        self.current = None
+        self.current_entry = None
+        self.scene_seq = 0         # incremented when a newly switched-to scene presents its first frame
+        self.scene_error = None    # {"scene", "error"} for last failed switch/crash, else None
+        self._starting = None      # scene name loading / awaiting first frame
+        self._fade_target = None   # target scene while fading out the current one
+        self._recovering_error = False
+        self.plays = 0
+        self.stop_at = None
+        self.resets = 0
+        self._t0 = 0               # current scene start (ticks)
+        self._dur = None           # current lease duration (ms), or None for forever
+        self._fading_out = False
+        self._reload = False
+        # master dim: ramps from _dim_from to _dim_to over _dim_ms starting at _dim_t0
+        self._dim_from = self._dim_to = 1.0
+        self._dim_t0 = 0
+        self._dim_ms = 0
+        self._base_dim = 1.0
+        self.manual_dim = None     # PC dim without a lease (until cleared with level null)
+        self._dim_lease = None     # replace lease: (level, expiry ticks)
+        self._ov_leases = {}       # overlay name -> (leased visibility, expiry ticks)
+        self.brightness_standard = DEFAULT_BRIGHTNESS_STANDARD
+        self.brightness_hdr = DEFAULT_BRIGHTNESS_HDR
+        self.scene_brightness = {}
+        self._cfg_orient = (False, False)
+        self._orient = (False, False)
+        self._orient_preview = None  # (inv_x, inv_y, until_ticks) while orientation preview lease active
+        self.config_hash = None
+        if config is not None:
+            self._apply_config(config)
+        else:
+            loaded, loaded_path = load_config_with_path(self.config_path)
+            self._apply_config(loaded, loaded_path)
+        resume = load_resume()
+        self.resets = int(resume.get("resets", 0))
+        stop_s = _env("LUMITRON_COORD_S")
+        if stop_s:
+            self.stop_at = ticks_add(ticks_ms(), int(float(stop_s) * 1000))
+        self.led.set_states(("ok", "boot"), ticks_ms())  # last: status_led is applied by now
+        self.led.show()
+
+    # --- configuration ------------------------------------------------------------------
+    def _warn_legacy(self, obj):
+        if not isinstance(obj, dict):
+            return
+        for k in LEGACY_KEYS:
+            if k in obj and k not in self._warned_legacy:
+                self._warned_legacy.add(k)
+                print("[coord] ignoring legacy config key '%s'" % k)
+        if isinstance(obj.get("dim"), dict) and "dim" not in self._warned_legacy:
+            self._warned_legacy.add("dim")
+            print("[coord] ignoring legacy config key 'dim' (cap fields)")
+
+    def _validate_overlays(self, ov):
+        if ov is None:
+            return None
+        if not isinstance(ov, dict):
+            return "overlays must be an object"
+        clock = ov.get("clock")
+        if clock is not None and not isinstance(clock, bool):
+            if not isinstance(clock, dict):
+                return "overlays.clock must be an object, boolean, or null"
+            import ov_clock
+            err = ov_clock.validate_settings(clock)
+            if err:
+                return err
+            ov_clock.ClockOverlay(self.cfg, clock)
+        return None
+
+    def validate_config(self, obj):
+        """Dry-run a config (from a PC push). Returns an error string, or None if it is OK."""
+        try:
+            if not isinstance(obj, dict):
+                return "not a JSON object"
+            self._warn_legacy(obj)
+            c = dict(DEFAULTS)
+            c.update(obj)
+            sel = obj.get("selection")
+            if sel is not None:
+                if not isinstance(sel, dict):
+                    return "selection must be an object"
+                sc = sel.get("scene")
+                if sc is not None:
+                    if not isinstance(sc, str):
+                        return "selection.scene must be a string"
+                    if sc not in scenes.SCENES:
+                        return "unknown scene in selection"
+                err = self._validate_overlays(sel.get("overlays"))
+                if err:
+                    return err
+            for k in ("fade_ms", "low_heap_kb"):
+                float(c[k])
+            if not isinstance(obj.get("dim"), dict):
+                if not _unit(c["dim"]):
+                    return "dim must be 0..1"
+            if obj.get("status_led_level") is not None and not _unit(obj["status_led_level"]):
+                return "status_led_level must be 0..1"
+            sled = obj.get("status_led")
+            if sled is not None:
+                if not isinstance(sled, dict):
+                    return "status_led must be an object"
+                if "level" in sled and sled["level"] is not None and not _unit(sled["level"]):
+                    return "status_led.level must be 0..1"
+                sts = sled.get("states")
+                if sts is not None:
+                    if not isinstance(sts, dict):
+                        return "status_led.states must be an object"
+                    for st_name, st_cfg in sts.items():
+                        if st_cfg is None:
+                            continue
+                        if not isinstance(st_cfg, dict):
+                            return "status_led.states.%s must be an object" % st_name
+                        col = st_cfg.get("color")
+                        if col is not None:
+                            if (not isinstance(col, list) or len(col) != 3
+                                    or not all(isinstance(x, int) and not isinstance(x, bool)
+                                               and 0 <= x <= 255 for x in col)):
+                                return "status_led.states.%s.color must be [r,g,b] 0..255" % st_name
+                        n = st_cfg.get("n")
+                        if n is not None:
+                            if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n <= 10:
+                                return "status_led.states.%s.n must be int 0..10" % st_name
+            br = obj.get("brightness")
+            if br is not None:
+                if not isinstance(br, dict):
+                    return "brightness must be an object"
+                if "standard" in br and br["standard"] is not None and not _unit(br["standard"]):
+                    return "brightness.standard must be 0..1"
+                if "hdr" in br and br["hdr"] is not None and not _unit(br["hdr"]):
+                    return "brightness.hdr must be 0..1"
+            sc_ov = obj.get("scenes")
+            if sc_ov is not None:
+                if not isinstance(sc_ov, dict):
+                    return "scenes must be an object"
+                for sname, scfg in sc_ov.items():
+                    if scfg is None:
+                        continue
+                    if not isinstance(scfg, dict):
+                        return "scenes.%s must be an object" % sname
+                    if "brightness" in scfg and scfg["brightness"] is not None and not _unit(scfg["brightness"]):
+                        return "scenes.%s.brightness must be 0..1 or null" % sname
+                    if "hdr" in scfg and scfg["hdr"] is not None and not _unit(scfg["hdr"]):
+                        return "scenes.%s.hdr must be 0..1 or null" % sname
+                    ck = scfg.get("clock")
+                    if ck is not None:
+                        if not isinstance(ck, dict):
+                            return "scenes.%s.clock must be an object or null" % sname
+                        import ov_clock
+                        err = ov_clock.validate_settings(ck)
+                        if err:
+                            return "scenes.%s.%s" % (sname, err)
+                        ov_clock.ClockOverlay(self.cfg, ck)
+            ori = obj.get("orientation")
+            if ori is not None:
+                if not isinstance(ori, dict):
+                    return "orientation must be an object"
+                for k in ("invert_x", "invert_y"):
+                    if k in ori and not isinstance(ori[k], bool):
+                        return "orientation.%s must be a boolean" % k
+            err = self._validate_overlays(c.get("overlays"))
+            if err:
+                return err
+        except Exception as e:
+            return "%s: %s" % (e.__class__.__name__, e)
+        return None
+
+    def _apply_config(self, config, source_path=None):
+        try:
+            self._apply_config_unsafe(config)
+        except Exception as e:
+            print("[coord] config could not be applied (%s); using defaults" % e)
+            self._apply_config_unsafe(dict(DEFAULTS))
+        self.config_hash = file_hash(source_path if source_path is not None else self.config_path)
+
+    def _apply_config_unsafe(self, config):
+        self._warn_legacy(config)
+        self.config = config
+        self.fade_ms = max(0, int(config.get("fade_ms", 800)))
+        self.low_heap = int(config.get("low_heap_kb", 600)) * 1024
+        if IS_MICROPYTHON:
+            total = gc.mem_free() + gc.mem_alloc()
+            if self.low_heap >= total // 2:
+                print("[coord] low_heap_kb %d is too high for a %d KB heap; safety valve off"
+                      % (self.low_heap // 1024, total // 1024))
+                self.low_heap = 0
+        prev = self.selection
+        self.selection = resolve_selection(config)
+        if self.selection != prev:
+            self.failed_until.pop(self.selection, None)
+            self._recovering_error = False
+        d = config.get("dim", 1.0)
+        self._base_dim = float(d) if _unit(d) else 1.0
+        if not self._booted:
+            self._dim_from = self._dim_to = self.out.dim = self._wanted_dim()
+            self._dim_ms = 0
+        else:
+            self._set_dim_target(self._wanted_dim(), self.fade_ms)
+        self.out.overlays = []
+        self._setup_overlays(self._overlay_conf().get("clock"))
+        now = ticks_ms()
+        for name in list(self._ov_leases):   # live PC overlay leases stay on top
+            show, until = self._ov_leases[name]
+            if ticks_diff(now, until) >= 0 or not self._show_overlay(name, show):
+                del self._ov_leases[name]
+        sled = config.get("status_led")
+        lv = sled.get("level") if isinstance(sled, dict) else None
+        if lv is None:
+            lv = config.get("status_led_level")
+        self.led.level = float(lv) if _unit(lv) else lumitron_led.DEFAULT_LEVEL
+        self.led.configure(sled.get("states") if isinstance(sled, dict) else None)
+        br = config.get("brightness")
+        if isinstance(br, dict):
+            st = br.get("standard")
+            hd = br.get("hdr")
+            self.brightness_standard = float(st) if _unit(st) else DEFAULT_BRIGHTNESS_STANDARD
+            self.brightness_hdr = float(hd) if _unit(hd) else DEFAULT_BRIGHTNESS_HDR
+        else:
+            self.brightness_standard = DEFAULT_BRIGHTNESS_STANDARD
+            self.brightness_hdr = DEFAULT_BRIGHTNESS_HDR
+        sc_map = {}
+        raw_sc = config.get("scenes")
+        if isinstance(raw_sc, dict):
+            for sname, scfg in raw_sc.items():
+                if isinstance(scfg, dict):
+                    sb = scfg.get("brightness")
+                    sh = scfg.get("hdr")
+                    sc_map[sname] = {
+                        "brightness": float(sb) if _unit(sb) else None,
+                        "hdr": float(sh) if _unit(sh) else None,
+                    }
+        self.scene_brightness = sc_map
+        self._sync_output_brightness()
+        ori = config.get("orientation")
+        if isinstance(ori, dict):
+            self._cfg_orient = (bool(ori.get("invert_x", False)), bool(ori.get("invert_y", False)))
+        else:
+            self._cfg_orient = (False, False)
+        if self._orient_preview is not None and ticks_diff(now, self._orient_preview[2]) < 0:
+            self._set_orient_overlay(True)
+            self._apply_orientation(self._orient_preview[0], self._orient_preview[1], restart=True)
+        else:
+            self._orient_preview = None
+            self._apply_orientation(self._cfg_orient[0], self._cfg_orient[1], restart=True)
+
+    def _set_orient_overlay(self, show):
+        ov = self._find_overlay("orientation")
+        if show:
+            if ov is None:
+                import ov_orient
+                self.out.overlays.append(ov_orient.OrientOverlay(self.cfg))
+            else:
+                ov.visible = True
+        else:
+            while ov is not None:
+                self.out.overlays.remove(ov)
+                ov = self._find_overlay("orientation")
+
+    def _apply_orientation(self, inv_x, inv_y, restart=True):
+        want = (bool(inv_x), bool(inv_y))
+        if want == self._orient:
+            return False
+        self._orient = want
+        self.idx_flat = devices.build_index_table(self.cfg, want[0], want[1])
+        self.out.set_index_table(self.idx_flat)
+        if restart and self.current is not None:
+            if (self.current_entry is not None and self.current_entry.get("leased")
+                    and self.pending is None):
+                rem_s = 1.0
+                if self._dur is not None:
+                    rem_ms = self._dur - ticks_diff(ticks_ms(), self._t0)
+                    if rem_ms > 1000:
+                        rem_s = rem_ms / 1000.0
+                e = make_entry(self.current, rem_s, self.current_entry.get("params"))
+                if e is not None:
+                    e["leased"] = True
+                    self.pending = e
+            self.switch_to = "orient"
+        return True
+
+    def set_preview(self, invert_x=None, invert_y=None, show_orientation=True, for_s=None):
+        """Orientation preview lease: applies invert_x/invert_y + orientation overlay;
+        reverts to the config orientation on expiry or when show_orientation is False."""
+        if not show_orientation:
+            self._orient_preview = None
+            self._set_orient_overlay(False)
+            self._apply_orientation(self._cfg_orient[0], self._cfg_orient[1], restart=True)
+            return {
+                "orientation": {"invert_x": self._orient[0], "invert_y": self._orient[1]},
+                "show_orientation": False,
+            }
+        inv_x = self._orient[0] if invert_x is None else bool(invert_x)
+        inv_y = self._orient[1] if invert_y is None else bool(invert_y)
+        dur = DEFAULT_PREVIEW_S if for_s is None else float(for_s)
+        self._orient_preview = (inv_x, inv_y, ticks_add(ticks_ms(), int(dur * 1000)))
+        self._set_orient_overlay(True)
+        self._apply_orientation(inv_x, inv_y, restart=True)
+        return {
+            "orientation": {"invert_x": self._orient[0], "invert_y": self._orient[1]},
+            "show_orientation": True,
+        }
+
+    def _scene_brightness(self, name):
+        """Return (rel, hdr_rel) for scene `name` (per-scene override else global)."""
+        ov = self.scene_brightness.get(name)
+        rel = ov.get("brightness") if isinstance(ov, dict) else None
+        if rel is None:
+            rel = self.brightness_standard
+        hdr = ov.get("hdr") if isinstance(ov, dict) else None
+        if hdr is None:
+            hdr = self.brightness_hdr
+        return rel, hdr
+
+    def _sync_output_brightness(self, name=None):
+        sc = name if name is not None else (self.current or self.selection)
+        rel, hdr = self._scene_brightness(sc)
+        self.out.rel = rel
+        self.out.hdr_rel = hdr
+
+    def apply_pushed_config(self, obj, source_path=None):
+        """Apply a validated config pushed over TCP. Brightness/dim/overlays/LED apply live
+        without restarting the running scene; selection changes switch immediately."""
+        prev_sel = self.selection
+        self._apply_config(obj, source_path)
+        self.led.flash("config")
+        if (self.selection != prev_sel and self.current is not None
+                and not (self.current_entry is not None and self.current_entry.get("leased"))):
+            self.switch_to = self.selection
+
+    def _overlay_conf(self):
+        """Overlay config from selection.overlays or top-level overlays."""
+        sel = self.config.get("selection")
+        if isinstance(sel, dict) and isinstance(sel.get("overlays"), dict):
+            return sel["overlays"]
+        conf = self.config.get("overlays")
+        return conf if isinstance(conf, dict) else {}
+
+    def _clock_options(self, scene=None):
+        """Effective clock options for `scene` (default: the running scene, else the selection):
+        its own scenes.<scene>.clock object replaces the global selection.overlays.clock options
+        (no key merge). Whether the clock shows at all is global (_overlay_conf)."""
+        sc = scene if scene is not None else (self.current or self.selection)
+        sc_cfg = self.config.get("scenes")
+        own = sc_cfg.get(sc) if isinstance(sc_cfg, dict) else None
+        own = own.get("clock") if isinstance(own, dict) else None
+        if isinstance(own, dict):
+            return own
+        glob = self._overlay_conf().get("clock")
+        return glob if isinstance(glob, dict) else {}
+
+    def _new_clock(self, settings, from_config=True):
+        import ov_clock
+        ov = ov_clock.ClockOverlay(self.cfg, settings)
+        ov.src = settings if from_config else None   # None: a PC cfg, not followed on scene starts
+        return ov
+
+    def _setup_overlays(self, clock):
+        """Overlays persist across scenes (Output keeps them through reset_scene). `clock` is the
+        global switch: None / False = no clock, else the scene's options (_clock_options)."""
+        if clock is not None and clock is not False:
+            import ov_clock
+            if ov_clock.supported(self.cfg):
+                settings = self._clock_options()
+                self.out.overlays.append(self._new_clock(settings))
+                print("[coord] clock overlay on (%s)" % (settings or "defaults"))
+            else:
+                print("[coord] clock overlay skipped: 21-column panels only")
+
+    def _sync_clock(self, scene):
+        """A scene starts: rebuild the config clock when this scene's options differ (keeps its
+        visibility and place; equal options keep the clock, so periodic timing carries on)."""
+        ov = self._find_overlay("clock")
+        if ov is None or getattr(ov, "src", None) is None:
+            return
+        want = self._clock_options(scene)
+        if want == ov.src:
+            return
+        new = self._new_clock(want)
+        new.visible = ov.visible
+        ovs = self.out.overlays
+        ovs[ovs.index(ov)] = new
+
+    # --- boot ---------------------------------------------------------------------
+    async def boot(self):
+        print("[coord] %s %dx%d | selection %s | fade %d ms | %s flush | rail %s | heap %s | exec %s"
+              % (self.cfg["profile"], self.cfg["cols"], self.cfg["rows"], self.selection,
+                 self.fade_ms, self.out.kernel, self.power.rail,
+                 gc.mem_free() if IS_MICROPYTHON else "-", exec_heap_largest()))
+        self._tasks.append(asyncio.create_task(self.led.run(self.led_states)))
+        if self.resets:
+            print("[coord] resumed after %d safety soft reset(s)" % self.resets)
+        if self.config.get("wifi", True):
+            ctx = self._ctx("CONNECTING", 30, {})
+            self.out.reset_scene(0.25)
+            self.out.level = 1.0
+            if await self.net.connect(ctx):
+                await self.net.sync_time()
+            self.out.blank()
+            self._tasks.append(asyncio.create_task(self.net.maintain()))
+        if self.config.get("control", True):
+            import lumitron_control
+            self.control = lumitron_control.Control(self)
+            await self.control.start()
+        self._tasks.append(asyncio.create_task(self._housekeeping()))
+        self._booted = True
+
+    def _ctx(self, title, frame_ms, params):
+        if hasattr(self.np, "title"):
+            self.np.title = title
+        ctx = Ctx(self.cfg, self.out, self.np, title, frame_ms, params, self.idx_flat)
+        ctx.coordinated = True
+        return ctx
+
+    # --- selection ----------------------------------------------------------------
+    def _playable(self, entry, now):
+        until = self.failed_until.get(entry["scene"])
+        if until is not None and ticks_diff(now, until) < 0:
+            return False
+        return True
+
+    def _next_entry(self):
+        now = ticks_ms()
+        if self.pending is not None:
+            e = self.pending
+            self.pending = None
+            if self._playable(e, now):
+                return e
+        e = make_entry(self.selection)
+        if e is not None and self._playable(e, now):
+            return e
+        # Selected scene is failing: fall back to blank instead of idling or reboot looping
+        fb = make_entry("blank")
+        if fb is not None and self._playable(fb, now):
+            fb["fallback"] = True
+            return fb
+        return None
+
+    def pending_scene(self):
+        """Scene name currently being switched to (queued, fading out, or awaiting first frame), or None."""
+        if self.pending is not None:
+            return self.pending["scene"]
+        sw = self.switch_to
+        if sw is not None:
+            if sw in scenes.SCENES:
+                return sw
+            if sw == "release":
+                return self.selection
+            if sw == "orient":
+                return self.current or self.selection
+            if sw == "reload":
+                return self.selection if self.selection != self.current else None
+        if self._fading_out:
+            if self._fade_target is not None:
+                return self._fade_target
+            if self.current_entry is not None and self.current_entry.get("leased"):
+                return self.selection
+        return self._starting
+
+    def _stopping(self):
+        return self.stop_at is not None and ticks_diff(ticks_ms(), self.stop_at) >= 0
+
+    async def run(self):
+        try:
+            await self.boot()
+            while not self._stopping():
+                if self._reload:
+                    self._reload = False
+                    loaded, loaded_path = load_config_with_path(self.config_path)
+                    self._apply_config(loaded, loaded_path)
+                    print("[coord] config reloaded: selection=%s" % self.selection)
+                    self.led.flash("config")
+                entry = self._next_entry()
+                self._idle = entry is None
+                if entry is None:
+                    # Nothing playable (selected scene failing): stay dark until retry or command
+                    self.out.blank()
+                    await sleep_ms(1000)
+                    continue
+                await self.play(entry)
+                await self._check_heap()
+        finally:
+            for t in self._tasks:
+                t.cancel()
+            if self.control is not None:
+                self.control.close()
+
+    # --- one scene -------------------------------------------------------------------
+    def _record_error(self, name, err):
+        if isinstance(err, str):
+            msg = err
+        else:
+            s = str(err)
+            msg = ("%s: %s" % (err.__class__.__name__, s)) if s else err.__class__.__name__
+        self.scene_error = {"scene": str(name), "error": msg[:160]}
+        self._recovering_error = True
+
+    async def play(self, entry):
+        name = entry["scene"]
+        clear_err = (not entry.get("fallback")) and (not self._recovering_error)
+        self._recovering_error = False
+        self.switch_to = None
+        self._starting = name
+        before = set(sys.modules)
+        gc.collect()
+        free0 = gc.mem_free() if IS_MICROPYTHON else 0
+        t_load = ticks_ms()
+        try:
+            mod = __import__(entry["module"])
+        except Exception as e:
+            print("[coord] scene '%s' failed to load:" % name)
+            print_exc(e)
+            self._starting = None
+            self._record_error(name, e)
+            self._fail(name)
+            self._unload(before)
+            return
+
+        reg = scenes.SCENES.get(name) or {}
+        self.out.reset_scene(reg.get("max_brightness", getattr(mod, "BRIGHTNESS", 0.30)))
+        self._sync_output_brightness(name)
+        self._sync_clock(name)
+        self.out.level = 0.0
+        # A scene may hide overlays it makes redundant (the big clock hides the small one);
+        # kept apart from the overlays' own visibility (PC commands / leases)
+        self.out.scene_hidden = tuple(getattr(mod, "HIDE_OVERLAYS", ()))
+        ctx = self._ctx(getattr(mod, "TITLE", name), getattr(mod, "FRAME_MS", 40), entry["params"])
+
+        def _on_first_frame():
+            self._starting = None
+            self.scene_seq += 1
+            if clear_err:
+                self.scene_error = None
+
+        ctx._on_first_frame = _on_first_frame
+        self.current = name
+        self.current_entry = entry
+        self.plays += 1
+        dur_s = entry.get("for_s")
+        tag = "lease %ds" % int(dur_s) if dur_s is not None else "forever"
+        print("[coord] > %s (%s, loaded in %d ms%s)" % (
+            name, tag, ticks_diff(ticks_ms(), t_load),
+            (", %d KB" % ((free0 - gc.mem_free()) // 1024)) if IS_MICROPYTHON else ""))
+
+        failed = [False, None]
+        task = asyncio.create_task(self._guard(mod, ctx, name, failed))
+        self._dur = int(dur_s * 1000) if dur_s is not None else None
+        fade_in = self.fade_ms if (self._dur is None or self.fade_ms * 2 <= self._dur) else self._dur // 2
+        out_len = fade_in
+        out_from = 1.0
+        end = 0
+        self._fading_out = False
+        self._t0 = ticks_ms()
+        try:
+            while not task.done():
+                el = ticks_diff(ticks_ms(), self._t0)
+                if not self._fading_out:
+                    early = self.switch_to is not None or self._stopping()
+                    dur = self._dur
+                    expired = dur is not None and el >= dur - out_len
+                    if early or expired:
+                        self._fading_out = True
+                        if self.pending is not None:
+                            self._fade_target = self.pending["scene"]
+                        elif self.switch_to in scenes.SCENES:
+                            self._fade_target = self.switch_to
+                        elif self.switch_to in ("release", "reload") or expired:
+                            self._fade_target = self.selection
+                        else:
+                            self._fade_target = None
+                        self.switch_to = None
+                        out_from = self.out.level if early else 1.0
+                        out_len = int(self.fade_ms * out_from) if early else max(0, dur - el)
+                        end = el + out_len
+                if self._fading_out:
+                    if el >= end:
+                        break
+                    lv = out_from * (end - el) / out_len if out_len > 0 else 0.0
+                elif fade_in > 0 and el < fade_in:
+                    lv = el / fade_in
+                else:
+                    lv = 1.0
+                self.out.level = 0.0 if lv < 0.0 else (1.0 if lv > 1.0 else lv)
+                await sleep_ms(TICK_MS)
+        finally:
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            self.out.level = 0.0
+            self.out.blank()
+            self.out.scene_hidden = ()
+            self.current = None
+            self.current_entry = None
+            self._starting = None
+            self._fade_target = None
+            self._dur = None
+            self._fading_out = False
+        if failed[0]:
+            self._record_error(name, failed[1] or "scene crashed")
+            self._fail(name)
+        mod = None
+        ctx = None
+        task = None
+        self._unload(before)
+
+    async def _guard(self, mod, ctx, name, failed):
+        try:
+            await mod.run(ctx)
+            print("[coord] scene '%s' returned" % name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print("[coord] scene '%s' crashed:" % name)
+            print_exc(e)
+            failed[0] = True
+            failed[1] = e
+
+    def _fail(self, name):
+        self.failed_until[name] = ticks_add(ticks_ms(), SKIP_FAILED_S * 1000)
+
+    def _prune_failed(self, now):
+        """Failed scenes whose skip time is over: playable again (and no ticks wrap later)."""
+        for name in list(self.failed_until):
+            if ticks_diff(now, self.failed_until[name]) >= 0:
+                del self.failed_until[name]
+
+    def _unload(self, before):
+        for m in list(sys.modules):
+            if m not in before and m not in KEEP_MODULES:
+                del sys.modules[m]
+        gc.collect()
+
+    async def _check_heap(self):
+        if not IS_MICROPYTHON:
+            return
+        free = gc.mem_free()
+        ex = exec_heap_largest()
+        print("[coord] heap free %d KB, exec largest %s after %d scenes"
+              % (free // 1024, ("%d KB" % (ex // 1024)) if ex is not None else "?", self.plays))
+        low = self.low_heap and free < self.low_heap
+        low_exec = ex is not None and ex < LOW_EXEC_KB * 1024
+        if low or low_exec:
+            print("[coord] %s low: soft-resetting" % ("heap" if low else "exec heap"))
+            save_resume({"resets": self.resets + 1})
+            self.out.blank()
+            await sleep_ms(100)  # let the log reach USB before the reset
+            self.led.off()       # after the await: the LED task cannot relight it now
+            machine.soft_reset()
+
+    # --- background: power rail, master dim, leases -----------------------------------
+    def _set_dim_target(self, level, fade_ms):
+        level = 0.0 if level < 0.0 else (1.0 if level > 1.0 else level)
+        if level == self._dim_to:
+            return
+        self._dim_from = self.out.dim
+        self._dim_to = level
+        self._dim_t0 = ticks_ms()
+        self._dim_ms = max(0, int(fade_ms))
+
+    def _wanted_dim(self):
+        if self._dim_lease is not None:
+            return self._dim_lease[0]
+        if self.manual_dim is not None:
+            return self.manual_dim
+        return self._base_dim
+
+    async def _housekeeping(self):
+        while True:
+            now = ticks_ms()
+            try:
+                # Power rail (sense pin) even when no scene is presenting
+                self.power.poll()
+                if self.failed_until:
+                    self._prune_failed(now)
+                self._expire_leases(now)
+                # Master dim
+                want = self._wanted_dim()
+                if want != self._dim_to:
+                    self._set_dim_target(want, self.fade_ms)
+                if self.out.dim != self._dim_to:
+                    el = ticks_diff(now, self._dim_t0)
+                    if self._dim_ms <= 0 or el >= self._dim_ms:
+                        self.out.dim = self._dim_to
+                    else:
+                        self.out.dim = self._dim_from + (self._dim_to - self._dim_from) * el / self._dim_ms
+            except Exception as e:  # housekeeping must never die
+                print("[coord] housekeeping error:")
+                print_exc(e)
+            await sleep_ms(TICK_MS)
+
+    # --- status LED ---------------------------------------------------------------------
+    def led_states(self, now):
+        """Active status-LED states: solid base (error > ok_pc > ok) + intermittent pulses
+        (wifi, time, usb, boot)."""
+        s = []
+        if self._idle or self.scene_error is not None or self.selection in self.failed_until:
+            s.append("error")
+        c = self.control
+        t = c.last_pc_ms if c is not None else None
+        if t is not None and t != self._pc_expired:
+            if ticks_diff(now, t) < PC_LINK_MS:
+                s.append("ok_pc")
+            else:
+                self._pc_expired = t  # stays stale even when ticks wrap around
+        s.append("ok")
+        if self.config.get("wifi", True) and lumitron_net.WIFI_SSID and not self.net.is_connected():
+            s.append("wifi")
+        if not lumitron_time.time_valid():
+            s.append("time")
+        if self.power.rail == "usb":
+            s.append("usb")
+        if not self._booted:
+            s.append("boot")
+        return s
+
+    def set_led(self, rgb, pattern=("solid",), for_s=None):
+        """PC override of the status LED (rgb None clears it)."""
+        self.led.set_override(rgb, pattern, lumitron_led.OVERRIDE_DEFAULT_S if for_s is None else for_s)
+
+    # --- commands (lumitron_control calls these) -----------------------------------------
+    def scene_names(self):
+        return list(scenes.SCENES)
+
+    def overlay_states(self):
+        return {getattr(o, "name", "?"): o.visible for o in self.out.overlays}
+
+    def clock_state(self):
+        """The options the clock is drawn with now (after the scene's own options and leases),
+        for the state reply; None without a clock."""
+        ov = self._find_overlay("clock")
+        if ov is None:
+            return None
+        return {"layout": ov.layout, "anchor": ov.anchor, "blocking": ov.blocking,
+                "opacity": int(ov.opacity + 0.5)}
+
+    def time_valid(self):
+        return lumitron_time.time_valid()
+
+    def request_release(self):
+        """End any active or pending play lease and return to the selection."""
+        had_lease = False
+        if self.pending is not None and self.pending.get("leased"):
+            self.pending = None
+            had_lease = True
+        if self.current_entry is not None and self.current_entry.get("leased"):
+            self.switch_to = "release"
+            self._recovering_error = False
+            had_lease = True
+        elif had_lease:
+            self.switch_to = "reload" if self._reload else None
+        return had_lease
+
+    def request_reload(self):
+        self._reload = True
+        self.switch_to = "reload"
+
+    def request_scene(self, name, for_s=None, params=None):
+        """Play `name`. With `for_s`: a lease, after which the selection resumes
+        (repeating while it plays extends the lease). Without `for_s`: updates the
+        in-RAM selection and plays it forever. Returns None, or an error string."""
+        reg = scenes.SCENES.get(name)
+        if reg is None:
+            self._record_error(name, "unknown scene")
+            self._recovering_error = False
+            return "unknown scene"
+        self.failed_until.pop(name, None)
+        self._recovering_error = False
+        if for_s is not None:
+            if (self.current == name and not params
+                    and not self._fading_out and self.switch_to is None):
+                if self.current_entry is not None and self.current_entry.get("leased"):
+                    want = ticks_diff(ticks_ms(), self._t0) + int(float(for_s) * 1000)
+                    if self._dur is None or want > self._dur:
+                        self._dur = want
+                return None
+            entry = make_entry(name, for_s, params)
+            entry["leased"] = True
+            self.pending = entry
+            self.switch_to = name
+            return None
+        self.selection = name
+        if (self.current == name and not params
+                and not self._fading_out and not self._reload):
+            if self.current_entry is not None:
+                self.current_entry["leased"] = False
+                self.current_entry["for_s"] = None
+            self._dur = None
+            self.pending = None
+            self.switch_to = None
+            self.scene_error = None
+            return None
+        self.pending = make_entry(name, None, params) if params else None
+        self.switch_to = name
+        return None
+
+    def set_dim(self, level, fade_ms=800, for_s=None, mode=None):
+        """Replace-mode master dim: level None clears manual dim and lease (back to base dim);
+        with for_s a lease, else manual dim. Returns None, or an error string."""
+        if mode is not None and mode != "replace":
+            return "unknown dim mode"
+        if level is None:
+            self.manual_dim = None
+            self._dim_lease = None
+        elif for_s:
+            self._dim_lease = (level, ticks_add(ticks_ms(), int(float(for_s) * 1000)))
+        else:
+            self.manual_dim = level
+            self._dim_lease = None
+        self._set_dim_target(self._wanted_dim(), fade_ms)
+        return None
+
+    def _find_overlay(self, name):
+        for o in self.out.overlays:
+            if getattr(o, "name", None) == name:
+                return o
+        return None
+
+    def _show_overlay(self, name, show):
+        """Set an overlay's visibility, creating the clock (with the base config's clock
+        settings) when it must show and is missing. Hiding one that does not exist is
+        fine. False = this overlay cannot exist on this panel."""
+        ov = self._find_overlay(name)
+        if ov is None and name != "clock":
+            return False
+        if ov is None and show:
+            import ov_clock
+            if not ov_clock.supported(self.cfg):
+                return False
+            ov = self._new_clock(self._clock_options())
+            self.out.overlays.append(ov)
+        if ov is not None:
+            ov.visible = bool(show)
+        return True
+
+    def _restore_overlay(self, name):
+        """Back to what the config says: present and visible, or absent."""
+        want = self._overlay_conf().get(name)
+        ov = self._find_overlay(name)
+        while ov is not None:      # rebuilt from the config: also drops settings a lease's cfg set
+            self.out.overlays.remove(ov)
+            ov = self._find_overlay(name)
+        if name == "clock":
+            self._setup_overlays(want)
+
+    def _expire_leases(self, now):
+        """PC leases (dim, overlays) that ran out go back to the config."""
+        if self._dim_lease is not None and ticks_diff(now, self._dim_lease[1]) >= 0:
+            self._dim_lease = None
+            self._set_dim_target(self._wanted_dim(), self.fade_ms)
+        for name in list(self._ov_leases):
+            if ticks_diff(now, self._ov_leases[name][1]) >= 0:
+                del self._ov_leases[name]
+                self._restore_overlay(name)
+        if self._orient_preview is not None and ticks_diff(now, self._orient_preview[2]) >= 0:
+            self._orient_preview = None
+            self._set_orient_overlay(False)
+            self._apply_orientation(self._cfg_orient[0], self._cfg_orient[1], restart=True)
+
+    def set_overlay(self, name, show=None, cfg=None, for_s=None):
+        """PC overlay command. show with for_s = a lease on top of the config
+        (renewing it extends it); show without for_s = until the next config reload.
+        cfg (clock only) re-creates the clock with new settings, keeping its visibility.
+        Returns False when the overlay is not available on this panel."""
+        ov = self._find_overlay(name)
+        if cfg is not None:
+            if name != "clock":
+                return False
+            import ov_clock
+            if not ov_clock.supported(self.cfg):
+                return False
+            new = self._new_clock(cfg if isinstance(cfg, dict) else {}, from_config=False)
+            if ov is not None:
+                new.visible = ov.visible
+                self.out.overlays.remove(ov)
+            elif show is None:
+                new.visible = True
+            self.out.overlays.append(new)
+            ov = new
+        if show is None:
+            if ov is None:
+                return False
+            if not for_s:
+                return True
+            show = ov.visible      # cfg with for_s: a lease (the settings go back on expiry)
+        if not self._show_overlay(name, show):
+            return False
+        if for_s:
+            self._ov_leases[name] = (bool(show), ticks_add(ticks_ms(), int(float(for_s) * 1000)))
+        else:
+            self._ov_leases.pop(name, None)
+        return True
+
+
+def _unit(v):
+    """v is a number in 0..1 (not a bool)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 1.0
+
+
+def main(config=None):
+    coord = Coordinator(config)  # lights the status LED (boot)
+    try:
+        asyncio.run(coord.run())
+    except KeyboardInterrupt:
+        print("\n[coord] stopped")
+    finally:
+        coord.out.blank()
+        if hasattr(coord.np, "close"):
+            coord.np.close()
+        coord.led.off()  # dark LED = coordinator not running (Ctrl-C, mpremote, crash)

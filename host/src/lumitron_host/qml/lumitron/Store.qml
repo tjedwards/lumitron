@@ -1,0 +1,203 @@
+pragma Singleton
+import QtQuick
+
+// The daemon's /lumitron state and every call the manager makes; the views bind to it.
+QtObject {
+    id: store
+    property string api: arg("--api", "http://127.0.0.1:49152").replace(/\/+$/, "")
+    property bool active: false           // the window is shown: keep polling
+    property var st: ({})                 // GET /lumitron/state
+    property string stJson: ""
+    property bool apiUp: false
+    property var scenes: []               // GET /lumitron/scenes, without the hidden `clock` scene
+    property string scenesSig: ""
+    property string screenState: "off"    // GET /screen .state
+    property string inspectedKey: ""      // a scene name, or "overlay:clock"
+    property string lastFail: ""          // the switch failure already reported
+    property var pollXhr: null            // the state request in flight, its sequence number and start
+    property int pollSeq: 0
+    property double pollStarted: 0
+    signal failed(string text)
+
+    function obj(v) { return v !== null && typeof v === "object" && !Array.isArray(v) ? v : {}; }
+    readonly property var reported: obj(st.reported)
+    readonly property var settings: obj(obj(st.desired).settings)
+    readonly property var overlays: obj(obj(obj(st.desired).selection).overlays)
+    readonly property var switching: obj(st.switching)
+    readonly property var push: obj(st.push)
+    readonly property bool panelOnline: Boolean(reported.online)
+    readonly property bool editable: apiUp && !st.config_error
+    readonly property bool clockOn: overlays.clock !== undefined ? Boolean(overlays.clock) : Boolean(obj(reported.overlays).clock)
+    readonly property var clockItem: ({ "name": "clock", "title": "Clock", "kind": "overlay", "isOverlay": true,
+                                        "thumb": "lumitron_assets/clock.png", "color": "#ffaa5a" })
+    // the scene on the panel now (or the one it is switching to): the clock's "this scene" layer
+    // (not the hidden full-screen "clock" scene, which hides the overlay)
+    readonly property string playingScene: {
+        var s = switching.status === "switching" && switching.target ? switching.target : (reported.scene || st.selection || "");
+        return s === "clock" ? "" : s;
+    }
+    readonly property var inspected: inspectedKey === "overlay:clock" ? clockItem
+        : (scenes.find((s) => s.name === inspectedKey) || scenes[0] || null)
+    readonly property string status: push.error ? "Push failed: " + push.error
+        : !apiUp ? "Daemon offline"
+        : !st.enabled ? "Panel control disabled"
+        : st.suspended ? "Suspended"
+        : !panelOnline ? "Searching for panel…"
+        : switching.status === "switching" ? "Switching…"
+        : (st.device_id || st.host || "panel") + (push.pending ? " · syncing" : "")
+
+    function arg(name, dflt) {
+        var a = Qt.application.arguments;
+        for (var i = 0; i < a.length; i++) {
+            if (a[i] === name && i + 1 < a.length) return String(a[i + 1]);
+            if (String(a[i]).indexOf(name + "=") === 0) return String(a[i]).substring(name.length + 1);
+        }
+        return dflt;
+    }
+    function switchingTo(name) { return switching.status === "switching" && switching.target === name; }
+
+    // Settings by dotted path ("status_led.states.wifi.n"): read with a default, write as a partial patch.
+    function setting(path, dflt) {
+        var v = settings;
+        path.split(".").forEach((k) => v = obj(v)[k]);
+        return v === undefined || v === null ? dflt : v;
+    }
+    function putSetting(path, val) {
+        var keys = path.split("."), patch = {}, o = patch;
+        for (var i = 0; i < keys.length - 1; i++) o = o[keys[i]] = {};
+        o[keys[keys.length - 1]] = val;
+        send("PUT", "/lumitron/settings", patch, false);
+    }
+
+    function request(method, path, payload, callback) {
+        var xhr = new XMLHttpRequest();
+        try {
+            xhr.open(method, api + path);
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState !== XMLHttpRequest.DONE || !callback) return;
+                var body = null;
+                try { body = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) {}
+                callback(xhr.status, body);
+            };
+            if (payload === null || payload === undefined) {
+                xhr.send();
+            } else {
+                xhr.setRequestHeader("Content-Type", "application/json");
+                xhr.send(JSON.stringify(payload));
+            }
+        } catch (e) {
+            if (callback) callback(0, null);
+        }
+        return xhr;
+    }
+
+    function errText(code, body) {
+        if (code === 0) return "Daemon not running";
+        if (body && body.errors && body.errors.length)
+            return body.errors.map((e) => (e.where ? e.where + ": " : "") + e.error).join("; ");
+        return body && body.error ? body.error : "HTTP " + code;
+    }
+
+    // A change: report its error, take the new state when the route answers with one
+    // (/lumitron/select and /lumitron/overlay/clock do, /lumitron/settings does not), re-poll.
+    function send(method, path, payload, answersState) {
+        request(method, path, payload, function(code, body) {
+            if (code !== 200 || (answersState && !body)) failed(errText(code, body));
+            else if (answersState) applyState(body);
+            poll();
+        });
+    }
+
+    function applyState(body) {
+        var j = JSON.stringify(body);
+        if (j !== stJson) { stJson = j; st = body; }      // unchanged: bindings (and clock edits) stay put
+        var sw = obj(body.switching);
+        var fail = sw.status === "failed" && sw.error ? (sw.target || "") + "|" + sw.error : "";
+        if (fail && fail !== lastFail) failed(sw.error);      // each failure is toasted once
+        if (fail || sw.status !== "failed") lastFail = fail;  // a new switch re-arms it
+        var cur = obj(body.reported).scene || body.selection || "";
+        if (inspectedKey === "" && cur && cur !== "clock") inspectedKey = cur;
+    }
+
+    // One state request at a time; one older than 4 s is dropped and its late answer ignored.
+    function poll() {
+        if (pollXhr !== null) {
+            if (Date.now() - pollStarted < 4000) return;
+            var stale = pollXhr;
+            pollXhr = null;
+            pollSeq++;                    // before abort(): its synchronous answer must be ignored
+            stale.abort();
+        }
+        pollStarted = Date.now();
+        var seq = ++pollSeq, done = false;
+        var x = request("GET", "/lumitron/state", null, function(code, body) {
+            done = true;
+            if (seq !== pollSeq) return;
+            pollXhr = null;
+            if (code !== 200 || body === null) { apiUp = false; return; }
+            var wasUp = apiUp, wasOnline = panelOnline;
+            applyState(body);         // before apiUp: bindings never see "up" with an old state
+            apiUp = true;
+            if (!wasUp || (!wasOnline && panelOnline)) { loadScenes(); pollScreen(); }
+        });
+        if (!done) pollXhr = x;           // a request that failed at once is not in flight
+    }
+
+    function loadScenes() {
+        request("GET", "/lumitron/scenes", null, function(code, body) {
+            if (code !== 200 || !body) return;
+            var list = (body.scenes || []).filter((s) => s && s.name && s.name !== "clock");
+            var sig = JSON.stringify(list.map((s) => [s.name, s.title, s.kind, s.thumb, s.hdr, s.color]));
+            if (sig !== scenesSig) { scenesSig = sig; scenes = list; }  // rebuild the grid only on a change
+            if (inspectedKey === "" && list.length > 0) inspectedKey = list[0].name;
+        });
+    }
+
+    function pollScreen() {
+        request("GET", "/screen", null, function(code, body) {
+            if (code === 200 && body && typeof body.state === "string") screenState = body.state;
+        });
+    }
+    function screenAction(action) {
+        request("POST", "/screen", { "action": action }, function(code, body) {
+            if (code === 200 && body && typeof body.state === "string") screenState = body.state;
+            else if (code !== 200) failed(errText(code, body));
+            poll();
+        });
+    }
+
+    function selectScene(name) {
+        inspectedKey = name;
+        if (name === "screen") {          // the screen tile starts the mirror, which takes the panel
+            if (screenState === "off") screenAction("toggle");
+            return;
+        }
+        if (screenState !== "off") screenAction("stop");
+        send("POST", "/lumitron/select", { "scene": name }, true);
+    }
+    function setClock(show) { send("POST", "/lumitron/select", { "overlay": "clock", "show": show }, true); }
+    // scene: "" = the global clock options, else that scene's own (they replace the global ones there)
+    function patchClock(changes, scene) {
+        send("PUT", "/lumitron/overlay/clock", scene ? Object.assign({ "scene": scene }, changes) : changes, true);
+    }
+    function sceneClock(name) {          // a scene's own clock options, or null (it uses the global ones)
+        var c = obj(obj(settings.scenes)[name]).clock;
+        return c !== null && typeof c === "object" ? c : null;
+    }
+    function sceneTitle(name) { var s = scenes.find((x) => x.name === name); return s ? s.title || name : name; }
+    function setOverride(name, key, val) { send("PUT", "/lumitron/settings", { "scenes": { [name]: { [key]: val } } }, false); }
+    function preview(show, ix, iy) {
+        request("POST", "/lumitron/orientation-preview", show ? { "show": true, "invert_x": ix, "invert_y": iy } : { "show": false }, null);
+    }
+
+    readonly property Timer statePoll: Timer {
+        interval: store.switching.status === "switching" ? 250 : 1000
+        repeat: true; triggeredOnStart: true; running: store.active; onTriggered: store.poll()
+    }
+    readonly property Timer screenPoll: Timer {
+        interval: 3000; repeat: true; running: store.active && store.apiUp; onTriggered: store.pollScreen()
+    }
+    readonly property Timer scenesPoll: Timer {
+        interval: 15000; repeat: true; running: store.active && store.apiUp; onTriggered: store.loadScenes()
+    }
+}

@@ -1,0 +1,8 @@
+{
+  "proto": 1,
+  "generated_by": "firmware/tools/protocol_fixtures.py --write",
+  "port": 5007,
+  "request": "BPING\n",
+  "reply": "BPONG C 21 31 123456789 a1b2c3d4e5f6 1\n",
+  "reply_format": "BPONG C <cols> <rows> <boot_id> <device_id> <proto>\n"
+}

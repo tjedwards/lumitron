@@ -1,0 +1,161 @@
+{
+  "proto": 1,
+  "generated_by": "firmware/tools/protocol_fixtures.py --write",
+  "port": 5008,
+  "cases": [
+    {
+      "name": "scenes",
+      "header": {
+        "cmd": "scenes"
+      },
+      "reply": {
+        "ok": true,
+        "scenes": [
+          {
+            "name": "fire",
+            "title": "Fire",
+            "kind": "ambient",
+            "max_brightness": 0.06,
+            "hdr": false,
+            "needs_pc": false
+          },
+          {
+            "name": "matrix",
+            "title": "Matrix",
+            "kind": "ambient",
+            "max_brightness": 0.12,
+            "hdr": false,
+            "needs_pc": false
+          },
+          {
+            "name": "forest",
+            "title": "Forest",
+            "kind": "ambient",
+            "max_brightness": 0.3,
+            "hdr": true,
+            "needs_pc": false
+          },
+          {
+            "name": "desert",
+            "title": "Desert",
+            "kind": "ambient",
+            "max_brightness": 0.3,
+            "hdr": true,
+            "needs_pc": false
+          },
+          {
+            "name": "screen",
+            "title": "Screen mirror",
+            "kind": "live",
+            "max_brightness": 0.22,
+            "hdr": false,
+            "needs_pc": true
+          },
+          {
+            "name": "clock",
+            "title": "Clock",
+            "kind": "clock",
+            "max_brightness": 0.05,
+            "hdr": false,
+            "needs_pc": false
+          },
+          {
+            "name": "mouse",
+            "title": "Mouse",
+            "kind": "live",
+            "max_brightness": 0.12,
+            "hdr": true,
+            "needs_pc": true
+          },
+          {
+            "name": "blank",
+            "title": "Blank",
+            "kind": "ambient",
+            "max_brightness": 0.0,
+            "hdr": false,
+            "needs_pc": false
+          }
+        ],
+        "v": 1
+      }
+    },
+    {
+      "name": "check_config_ok",
+      "header": {
+        "cmd": "check_config"
+      },
+      "reply": {
+        "ok": true,
+        "v": 1
+      },
+      "body": {
+        "selection": {
+          "scene": "fire"
+        },
+        "brightness": {
+          "standard": 0.8,
+          "hdr": 1.0
+        }
+      }
+    },
+    {
+      "name": "check_config_invalid",
+      "header": {
+        "cmd": "check_config"
+      },
+      "reply": {
+        "ok": false,
+        "error": "invalid config: unknown scene in selection",
+        "v": 1
+      },
+      "body": {
+        "selection": {
+          "scene": "does_not_exist"
+        }
+      }
+    },
+    {
+      "name": "put_config_ok",
+      "header": {
+        "cmd": "put_config"
+      },
+      "reply": {
+        "ok": true,
+        "hash": "0a1b2c3d",
+        "v": 1
+      },
+      "body": {
+        "selection": {
+          "scene": "fire"
+        },
+        "brightness": {
+          "standard": 0.8,
+          "hdr": 1.0
+        }
+      }
+    },
+    {
+      "name": "unknown_cmd",
+      "header": {
+        "cmd": "format_flash"
+      },
+      "reply": {
+        "ok": false,
+        "error": "unknown cmd",
+        "v": 1
+      }
+    },
+    {
+      "name": "bad_token",
+      "header": {
+        "cmd": "scenes",
+        "token": "wrong"
+      },
+      "reply": {
+        "ok": false,
+        "error": "bad token",
+        "v": 1
+      }
+    }
+  ]
+}

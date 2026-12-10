@@ -1,0 +1,192 @@
+# Lumitron panel <-> PC protocol
+
+The single source of truth for the wire contract between the panel firmware (`firmware/`) and the PC companion
+(`host/`). Golden messages are in [`fixtures/`](fixtures/) and are checked on both sides:
+
+- firmware: `firmware/tools/protocol_fixtures.py` drives the real `lumitron_control.Control` in the desktop simulator
+  (run by `tools/check_runtime.py`; `--write` regenerates the fixtures);
+- host: `host/tests/test_protocol_fixtures.py` checks the client and the keys the host reads.
+
+A change to the wire lands in one commit with PROTOCOL.md, the fixtures and both sides.
+
+## 1. Versioning: `proto`
+
+- **`proto`** is one integer for the whole contract. Current value: **1** (`firmware/lumitron_control.py` `PROTO`,
+  `host/src/lumitron_host/lumitron_client.py` `SUPPORTED_PROTOS`).
+- The panel reports it in `BPONG` (discovery) and as **`v`** in **every** UDP 5007 and TCP 5008 reply, errors
+  included.
+- **"Contract v2" is not a protocol version.** It was the name of a design revision in the 2026-12 refactor.
+  Every change it made was additive, so the wire stayed at `proto` 1. Firmware
+  from before that revision still speaks `proto` 1, which is why the host also pushes the legacy `status_led_level`
+  key. Don't use "contract v2" for anything new; say "proto N".
+
+### Rules for changing the contract
+
+1. **Prefer additive changes under the same `proto`:** new optional request args, new reply keys, new commands, new
+   config keys. Receivers ignore unknown keys and must tolerate missing optional ones. This needs no version bump.
+2. **Bump `proto` only for breaking changes:** removing or renaming a key or command, changing a type or meaning, or
+   changing framing.
+3. **Skew rule: the host learns N+1 one release before firmware emits it.** Panels update themselves (every ~6 h);
+   PCs may lag (Windows installs at next login, Linux by hand). So:
+   - release K: the host accepts N and N+1 (`SUPPORTED_PROTOS = (N, N+1)`); firmware still emits N;
+   - release K+1 at the earliest: firmware emits N+1. Hosts on release K already understand it.
+   - The host keeps accepting N-1 for at least one release after the firmware moved on, so a panel that hasn't updated
+     yet (offline, update deferred) keeps working.
+   - Add N+1 to `SUPPORTED_PROTOS` only once this file defines N+1.
+4. A host that sees a `proto` it doesn't support ignores that panel and logs it once (`lumitron.py` `_on_pong`).
+
+## 2. Transports
+
+| Port | Transport | Purpose | Owner |
+|---|---|---|---|
+| 5007 | UDP, JSON datagrams < 1.4 KB | discovery, state, commands, events | coordinator (`lumitron_control.py`) |
+| 5008 | TCP, JSON lines | config push/check, scene catalogue | coordinator (`lumitron_control.py`) |
+| 5005 | UDP, text | mouse stream for the `mouse` scene | scene (`lumitron_mouse.py`) |
+| 5006 | UDP, binary | screen mirror for the `screen` scene | scene (`demo_screenshot.py`) |
+
+Ports 5005 and 5006 are open only while their scene runs.
+
+### Auth
+
+If the board's `CONTROL_TOKEN` is set (today in `local_secrets.py`; later in `device.json`), every UDP 5007 request
+and every TCP 5008 header must carry `"token": "<value>"`. A wrong or missing token gets
+`{"ok": false, "error": "bad token", "v": 1}` (UDP replies also carry `id`). Discovery (`BPING`) needs no token. The
+token is a LAN guard against accidental control from another PC, not strong security: it travels in clear text.
+
+## 3. Discovery (UDP 5007)
+
+```
+PC    -> panel  BPING\n
+panel -> PC     BPONG C <cols> <rows> <boot_id> <device_id> <proto>\n
+```
+
+- `C` = coordinator. `cols`/`rows` = usable panel size (e.g. `21 31`). `boot_id` = random int, new on every boot.
+  `device_id` = 12-hex factory chip ID (`desktop` in the simulator). Fixture: [`fixtures/discovery.json`](fixtures/discovery.json).
+- The PC sends **unicast** probes (ARP neighbours first, then a paced /24 sweep): broadcast replies are often dropped by
+  host firewalls.
+
+## 4. Commands (UDP 5007)
+
+Request: one JSON object per datagram.
+
+```json
+{"id": 7, "cmd": "<name>", "...args": "...", "token": "<if set>"}
+```
+
+Reply: one JSON object, `{"id": 7, "v": 1, "ok": true, ...}` or `{"id": 7, "v": 1, "ok": false, "error": "<text>"}`.
+
+- `id` is a positive int chosen by the PC (it echoes back); the PC matches replies by `id` and resends on timeout
+  (default 0.4 s, 3 tries), so **every command must be idempotent for a repeated `id`**: leases are absolute
+  (`for_s` from now) and repeating a leased `play` extends it.
+- Unknown `cmd`: `{"ok": false, "error": "unknown cmd"}`. Malformed JSON is dropped silently.
+- Accepted action commands (all except `hello`, `state`, `led`) flash the status LED white once.
+
+| cmd | args | reply extras | effect |
+|---|---|---|---|
+| `hello`, `state` | - | the state object (section 4.1) | read-only |
+| `play` | `scene`, `for_s?`, `params?` | `scene` | without `for_s`: set the in-RAM selection and play it (the PC persists it with a config push). With `for_s`: a lease; the selection resumes afterwards. Unknown scene -> `"unknown scene"` |
+| `release` | - | `released`, `selection` | end any play lease now |
+| `dim` | `level` 0..1 or `null`, `fade_ms?`, `for_s?` | `dim` | with `for_s`: dim lease; without: manual dim; `null` clears both. Only replace mode (`mode: "cap"` is refused) |
+| `overlay` | `name`, `show?`, `cfg?`, `for_s?` | - | show/hide/configure an overlay (`clock`); with `for_s` a lease on top of the config |
+| `preview` | `invert_x?`, `invert_y?`, `show_orientation?`, `for_s?` (default 30) | `orientation`, `show_orientation` | orientation preview lease |
+| `event` | `name`: `sleep`/`shutdown`/`resume`/`presence`, `value?` | `rail` | `sleep`/`shutdown` -> USB power budget now; `resume` -> main; `presence` is recorded |
+| `reload` | - | - | re-read `lumitron.json` at the next scene boundary |
+| `led` | `color` [r,g,b] or `null`, `pattern?` solid/blink/breathe/flash, `period_ms?`, `for_s?` (default 10) | `led` | debug override of the status LED; `null` clears |
+
+Removed in the 2026-12 refactor (refused as unknown or invalid): `next`, `dim` with `mode: "cap"`.
+
+Leases use the panel's monotonic clock and are capped at 5 days. If the PC dies, every lease expires and the panel
+returns to its selection.
+
+### 4.1 State object
+
+Returned by `hello` and `state`. The host reads at least the keys in `host/src/lumitron_host/lumitron_state.py`
+`REPORTED_KEYS`; the fixture test fails if one disappears.
+
+| key | type | meaning |
+|---|---|---|
+| `scene` | str or null | running scene |
+| `scene_seq` | int | +1 when a newly switched-to scene presents its first frame |
+| `pending` | str or null | scene being switched to |
+| `scene_error` | `{scene, error}` or null | last failed switch/crash; cleared by the next successful switch |
+| `selection` | `{scene}` | the selection in RAM |
+| `scenes` | [str] | registered scene names |
+| `rail` | `main` / `usb` | power budget in force |
+| `budget_ma`, `est_ma` | int | LED current budget and estimate |
+| `dim` | float | effective master dim |
+| `manual_dim` | float or null | manual dim, if any |
+| `overlays` | object | overlay states (e.g. `{"clock": true}`) |
+| `clock` | object or null | how the clock is drawn now (`layout`, `anchor`, `blocking`, `opacity`), null without a clock |
+| `orientation` | `{invert_x, invert_y}` | effective orientation |
+| `time_valid` | bool | NTP time set |
+| `config_hash` | 8-hex or null | FNV hash of the loaded config file (null when none is loaded) |
+| `boot_id` | int | as in BPONG |
+| `device_id` | str or null | chip ID (null in the simulator) |
+| `uptime_s` | int | seconds since boot |
+| `presence` | any | last `event presence` value |
+| `led` | str or null | status LED base/mode: `error` / `ok_pc` / `ok` / `override` / `flash`; null without LED |
+| `heap` | int | free heap (MicroPython only) |
+
+## 5. Config and catalogue (TCP 5008)
+
+One client at a time (a second gets `{"ok": false, "error": "busy"}`). The PC sends one JSON header line, plus a body
+for config commands; the panel answers with one JSON line (always with `v`) and closes. Every read/write times out
+after 5 s.
+
+| header | body | reply |
+|---|---|---|
+| `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc}, ...]}`; `kind` = ambient / clock / live |
+| `{"cmd": "check_config", "len": N}` | N bytes of JSON | `{"ok": true}` or `{"ok": false, "error": "invalid config: ..."}`; validation only, nothing written |
+| `{"cmd": "put_config", "len": N}` | N bytes of JSON | `{"ok": true, "hash": "<8 hex>"}`; written atomically (`.tmp` + rename), applied live |
+| anything else | - | `{"ok": false, "error": "unknown cmd"}` |
+
+`len` must be an int, 1..16384 (`MAX_CONFIG_BYTES`); the header line is at most 256 bytes.
+
+### 5.1 Config document (`lumitron.json`)
+
+The PC's `~/.config/lumitron/lumitron.json` is the source of truth; the host pushes it minus PC-only keys (`pc`,
+`version`). The panel validates with `Coordinator.validate_config`. Main keys:
+
+```
+{
+  "selection": {"scene": "forest", "overlays": {"clock": {...}}},
+  "brightness": {"standard": 0.8, "hdr": 1.0},
+  "scenes": {"forest": {"brightness": 0.6, "hdr": null, "clock": {...}}},
+  "orientation": {"invert_x": false, "invert_y": false},
+  "status_led": {"level": 0.1, "states": {"wifi": {"color": [255, 96, 0], "n": 2}}},
+  "status_led_level": 0.1,          // legacy alias of status_led.level, still pushed for old firmware
+  "fade_ms": 800
+}
+```
+
+Removed keys still found in old files (`playlist`, `shuffle`, `schedule`, `brightness_curve`, `usb_scene`, `dim_cap`,
+config-level `dim`) are dropped by the host's push compiler and ignored (logged once) by the firmware. The LED power
+budget is per board and lives in `device.json` on the panel, not in this document.
+
+## 6. Mouse stream (UDP 5005, `mouse` scene)
+
+```
+PC -> panel   M <dx> <dy> <wheel> <buttons> <clicks>\n     (evdev counts, +dy = down)
+PC -> panel   BPING\n
+panel -> PC   BPONG\n                                    (the PC accepts any reply starting with BPONG)
+```
+
+No token, no `proto`: it is a best-effort stream. After 3 s without packets the scene falls back to its offline
+animation.
+
+## 7. Screen mirror (UDP 5006, `screen` scene; "screen protocol v1")
+
+```
+PC -> panel   BPING\n
+panel -> PC   BPONG S <cols> <rows> <boot_id>\n           (boot_id changes whenever the scene restarts: re-send)
+PC -> panel   'F' <seq:u8> <flags:u8> <y0:u8> <n:u8> + n * cols * 3 bytes sRGB
+```
+
+`y0` = first row (0 = top), `flags` bit0 = END (display now), bit1 = FULL (full-frame refresh). Bands stay under
+~1.4 KB to avoid IP fragmentation; only changed rows are sent. "v1" here is local to this stream; it is versioned
+separately because the scene owns the port, and a change to it follows the same skew rule.
+
+## 8. Not covered yet
+
+Planned in `docs/roadmap.md` and added here when designed: OTA status in the state reply (`version`,
+`channel`, `update`), the panel's `device.json`, share-code payloads.

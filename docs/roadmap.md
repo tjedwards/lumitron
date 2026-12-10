@@ -1,0 +1,300 @@
+# Lumitron roadmap (OTA updates, Windows, more displays)
+
+Where the project is going and the design decisions behind it. Section 0 lists decisions that override the design
+sections below where they conflict.
+
+## Status
+
+| Wave | Work | Status |
+|---|---|---|
+| A | One repo: `firmware/`, `host/` (package `lumitron_host`, CLI `lumitron`), `protocol/` | done |
+| A | `protocol/PROTOCOL.md` + golden fixtures checked by both sides; `v` on every reply; `proto` skew rule (the host learns N+1 one release before firmware emits it; prefer additive changes) | done |
+| A | CI (ubuntu; windows informational), firmware bundle allowlist (`firmware/tools/bundle.py`), legacy demos in `firmware/archive/`, hardware scripts in `firmware/tests/` | done |
+| A | Per-board data in the board's own `device.json` (first piece of provisioning) | done |
+| B | `displays/` split | planned |
+| B | `platform/` split, incl. the full Windows mapping below | planned |
+| B | UI host: isolate `org.kde.layershell` into Linux-only QML wrappers; a PySide6 `QQmlApplicationEngine` host so the same QML runs on Windows | planned |
+| B | Share codes (format below) | planned |
+| C | OTA design + manifest schema, release pipeline + Pages feed + Windows installer, updater code | planned |
+| D | Windows port; DDC/CI brightness-only, then monitor profiles after probing | planned |
+| D | "Set up panel" over USB + dev `tools/provision.py` | planned |
+
+## 0. Decisions that override later sections
+
+**OTA (replaces section 5 mechanics)**
+- `/slot_a`, `/slot_b` app directories. One atomic pointer `slot.json` (`active`, `prev`, `trials_left`), written via
+  `os.rename`.
+- `boot.py` is frozen (about 50 lines, never updated over the air). It puts the active slot first on `sys.path`, arms
+  `machine.WDT` during a trial, and runs `main` inside `try/except BaseException: machine.reset()`. When `trials_left`
+  hits 0 it falls back to `prev`.
+- `updater.py` lives inside the slot, so it rolls back with the app.
+- Bundle = BUNDLE_FILES allowlist only. Install into an empty slot, so stray `.py` files can't shadow `.mpy`; the
+  manifest prunes deleted files. CI asserts bundle < 30% of LittleFS.
+- Gates before installing:
+  - `time_valid()` (NTP set);
+  - rail == main, never USB (brownout risk);
+  - 03:00-05:00 local, or a manual "Check now".
+- While updating: blank the LEDs, `gc.collect()` before TLS, stream downloads in 1-2 KB chunks, keep a capped
+  `bad_versions` list.
+- `firmware.json` is Ed25519-signed (public key in the frozen boot layer), in addition to HTTPS. Measure verify time
+  on the board at G4a. The manifest also carries `sys.implementation._mpy` plus the pinned MicroPython build (exact
+  `ESP32_GENERIC_S3` variant + sha256).
+- Recovery: hold the BOOT button at power-on for recovery mode (Wi-Fi setup, safe slot). Distinct LED codes for
+  "rolled back" and "ABI mismatch".
+
+**Host updates**
+- Windows: per-user install (`%LOCALAPPDATA%\Programs\Lumitron`, no UAC). Installer URLs are accepted only from
+  `github.com/tjedwards/lumitron/releases/download/`. Gift README covers SmartScreen and the firewall prompt.
+- Linux self-update deferred (manual `uv tool install ...@vX.Y.Z`).
+
+**Displays** — split capabilities:
+- `panel_blank` (keeps HDMI up) vs `standby` (DPMS / 0xD6), `wake_wol`, `brightness`, `input_read`/`input_switch`,
+  `volume`.
+- DDC calls go through one worker thread with debounce.
+- Windows EDID via `QueryDisplayConfig`/WMI. Explicit multi-monitor selection. Don't fight KDE PowerDevil over i2c.
+- Ship `none` and brightness-only DDC first; 0xD6 deferred.
+
+**Windows mapping additions**
+- Audio (`pactl`) and Bluetooth: hidden on Windows.
+- `discovery.py`: no `/proc/net/arp`, no hard-coded gateway.
+- Screen lock: `WTSRegisterSessionNotification`.
+- Modern Standby: `RegisterPowerSettingNotification` (display state) + `SetThreadExecutionState`.
+- No `add_signal_handler`.
+- `platformdirs` for paths.
+- Capture exclusion: `SetWindowDisplayAffinity`; `mss` or `windows-capture`, DPI-aware.
+- `dbus-fast` only on Linux.
+- Autostart via `HKCU\...\Run`.
+- Tray + Manager first; hot-corner flyout deferred.
+
+**Share codes (replaces 10a format details)**
+- Same payload struct as the mailbox:
+  - header with one version byte, w, h, frames, loop count, delay;
+  - palette: up to 16 RGB888 entries, or a built-in palette id;
+  - 4 bpp indices.
+- zlib (with checksum). Decode caps: ≤16 KB, ≤64x64, ≤32 frames.
+- Link `https://tjedwards.github.io/lumitron/p#<data>` for preview, with a "Send to Lumitron" button that opens
+  `lumitron://p/<data>`, a scheme the PC app registers. Pasting the code also works.
+- QR screenshot decoding deferred.
+
+**Provisioning (replaces section 9 details)**
+- All per-device data goes in one `device.json`: Wi-Fi, TZ offset/DST, profile, `control_token`, `channel`,
+  `auto_update`. One-time fallback from `local_secrets.py`.
+- PC app "Set up panel" uses a small pyserial raw-REPL helper (no esptool) to write it, saves `device_id` + token into
+  the host's config, and checks LAN `BPING`.
+- `esptool` flashing only in dev `tools/provision.py`.
+
+**Also added**: a "Copy diagnostics" button (panel state + update status, host logs, EDID/VCP probe).
+
+**Deferred**: Cloudflare mailbox (until share codes prove insufficient), DDC 0xD6, zxing QR decode, Windows hot
+corner, BT/audio on Windows, Linux self-updater.
+
+## 1. Goals
+
+- One public GitHub repo, `lumitron`, holding firmware + PC companion, so fixes reach all 4 panels.
+- Panels and PC apps update themselves by polling, with no server of our own.
+- PC app runs on Linux (KDE/Wayland, today) and Windows 11.
+- Displays become pluggable: LG C6 (webOS), HP HyperX OMEN OLED 27q, generic DDC/CI monitors, and "no controllable display".
+
+## 2. Repository layout
+
+```
+lumitron/
+  firmware/                 MicroPython for the ESP32-S3-Zero (flat: mirrors the board)
+    boot.py                 tiny, rarely changed: applies staged updates, rollback
+    updater.py              tiny, rarely changed: polls feed, downloads, verifies
+    lumitron_*.py, scenes.py, demo_*.py, archive/, tests/
+    tools/                  build_mpy.py, bundle.py, check_runtime.py, lumitron_ctl.py, provision.py (new), release.py (new)
+    devices.py              built-in profile defaults only
+  host/                     PC companion, package `lumitron_host`
+    pyproject.toml, uv.lock
+    src/lumitron_host/
+      core/                 platform-neutral: wire client, config, state, switch, rules, scene meta
+      displays/             Display protocol + backends
+        base.py             capabilities: power, standby, brightness, input, dim
+        lg_webos.py         from webos.py
+        ddcci.py            generic DDC/CI (monitorcontrol: Linux i2c-dev + Windows Dxva2)
+        profiles/*.toml     per-model quirks keyed by EDID (hp_omen_oled_27q.toml, ...)
+        none.py             panel-only installs
+      platform/
+        base.py             interfaces: sleep/resume events, idle, mouse, autostart, brightness UI hook
+        linux/              logind, wayland_idle, evdev mouse, kde, bluetooth, systemd unit
+        windows/            WM_POWERBROADCAST, GetLastInputInfo, raw-input mouse, Task Scheduler autostart
+      ui/                   QML manager, HUD, popups (PySide6 runs on both OSes)
+      update.py             host self-update check
+    tests/
+    tools/                  lumitron_hw_roundtrip.py, import_report.py
+  protocol/
+    PROTOCOL.md             the wire contract, single source of truth
+    fixtures/*.json         golden request/reply messages, tested by firmware sim AND host
+  docs/                     roadmap, screenshots; later a README per audience: "I got a panel as a gift", "developing", hardware
+  .github/workflows/
+    ci.yml                  host pytest on ubuntu + windows; firmware desktop-sim tests; mpy-cross build check
+    release.yml             on tag vX.Y.Z: build .mpy bundle + manifests, Windows installer, publish feed
+```
+
+Why a monorepo: the wire protocol is shared, so a change and both its sides land in one commit and one tag. The
+firmware stays flat inside `firmware/` because that mirrors the board's filesystem.
+
+## 3. Versioning
+
+- One version for the whole repo; tag `vX.Y.Z` releases firmware and host together.
+- A separate integer `proto` (protocol version) in PROTOCOL.md, reported by the panel in its state reply. Bump it only
+  on breaking wire changes. Host supports `proto` N and N-1, so a panel and a PC that update at different times keep
+  working until both have converged (at most one poll interval).
+- Manifest carries `micropython` (pinned firmware version / .mpy ABI). A panel on a different MicroPython skips the
+  update and shows it on the status LED rather than installing incompatible .mpy files.
+
+## 4. Update feed (GitHub Pages, published by CI)
+
+`release.yml` publishes a static site:
+
+```
+https://<owner>.github.io/lumitron/
+  stable/firmware.json      {version, proto, micropython, files:[{path, sha256, size}]}
+  stable/host.json          {version, proto, linux:{...}, windows:{url, sha256}}
+  stable/fw/<version>/...   the compiled .mpy files
+  beta/...                  same, for pre-release tags (vX.Y.Z-beta.N)
+```
+
+Why Pages rather than the Releases API: plain static files, no redirects (MicroPython's `requests` handles them
+poorly), no API rate limit (60/h unauthenticated per IP), small JSON. Scale check: 4 panels + 4 PCs polling every
+6 h is ~32 requests a day; Pages' soft limit is 100 GB/month.
+
+Channels: your own panel and PC on `beta` (canary), gifted ones on `stable`. Promote by tagging stable after a
+day or two on your desk.
+
+## 5. Panel self-update (firmware)
+
+The panel pulls directly, so it updates even when its PC is off or not running the companion.
+
+1. `updater.py` runs ~2 min after boot, then every 6 h with random jitter, only when Wi-Fi is up. Install window:
+   when idle/asleep (host sent `sleep`) or 03:00-05:00 local, never mid-interaction.
+2. Fetch `<channel>/firmware.json` over HTTPS. Compare against local `/manifest.json`; download only changed files
+   into `/staging/`, checking size and sha256 each. Abort cleanly on low heap or flash space.
+3. Write `/staging/READY`, reboot. `boot.py` moves current files to `/prev/`, staged files into place, sets `/TRIAL`.
+4. `main` clears `/TRIAL` after a health check (Wi-Fi up, first frame drawn, 60 s uptime). If the board resets while
+   `/TRIAL` exists, `boot.py` restores `/prev/` and marks that version bad so it isn't retried.
+5. Never touched by updates: `local_secrets.py`, `device.json`, `/prev/`. Updating `boot.py`/`updater.py` themselves is a
+   special case (written last, after everything else verified).
+6. Status LED: a distinct colour while downloading/applying; the state reply gains `version`, `channel`, `update`
+   (idle/checking/staged/failed + reason) so the manager can show it.
+7. Setting `auto_update: auto | notify | off` (per panel, set from the manager); manager also gets "Check now".
+
+Integrity: HTTPS to our Pages domain plus per-file sha256. Manifest signing (ed25519) is optional later; MicroPython has
+no built-in verifier, so not worth it at 4 devices.
+
+Per-device data moves out of the code: `devices.py` keeps profile defaults; the unit's own profile, token and
+channel live in `device.json`, written at provisioning. Gifted panels' chip IDs no longer need to be in the repo.
+
+## 6. PC companion self-update
+
+- Linux: install with `uv tool install "git+https://github.com/<owner>/lumitron#subdirectory=host"`. `update.py` reads
+  `host.json` daily; the tray/manager shows "Update available" and one click runs `uv tool upgrade`, then restarts the
+  service.
+- Windows: CI builds a PyInstaller onedir app + Inno Setup installer, attached to the release and linked from
+  `host.json`. App downloads, checks sha256, runs the installer silently, relaunches. Default: notify, install at next
+  login; no silent mid-session restarts.
+
+## 7. Displays
+
+`Display` protocol with declared capabilities so the UI hides what a display can't do:
+
+| Backend | Power/standby | Brightness | Input | Notes |
+|---|---|---|---|---|
+| `lg_webos` | yes | yes (OLED light) | yes | today's code, unchanged behaviour |
+| `ddcci` generic | VCP 0xD6 (often partial) | VCP 0x10 | VCP 0x60 | `monitorcontrol` covers Linux + Windows |
+| HP OMEN OLED 27q | via `ddcci` + profile | via profile | via profile | profile TOML for quirks: VCP ranges, slow-ack delays, OLED care codes if exposed |
+| `none` | - | - | - | panel-only installs |
+
+Auto-detect by EDID (manufacturer + model) and match a profile; fall back to generic. The OMEN profile needs hands-on
+probing first (`ddcutil capabilities` on Linux, or `monitorcontrol` on Windows) to learn what it really exposes; OLED
+monitors often limit DDC power control. Software dimming (overlay) stays as fallback where DDC brightness is missing.
+
+## 8. Windows port, by Linux module
+
+| Linux today | Windows replacement |
+|---|---|
+| logind PrepareForSleep (daemon.py) | `RegisterSuspendResumeNotification` / WM_POWERBROADCAST on a hidden window |
+| wayland_idle.py | `GetLastInputInfo` poll |
+| mouse.py (evdev) | Raw Input (`RegisterRawInputDevices`) or pynput |
+| kde.py, corner_popup.qml | tray icon + flyout window (same QML) |
+| screen.py / screen_worker.py capture | `mss` or DXGI duplication (dxcam) |
+| bluetooth.py | WinRT Bluetooth APIs or drop if Linux-only feature |
+| lumitron.service (systemd) | Task Scheduler at logon (installer sets it up) |
+
+Do the `platform/` split on Linux first with no behaviour change, keep tests green, then add `windows/`.
+
+## 9. Provisioning a gifted panel
+
+`tools/provision.py` over USB: flash the pinned MicroPython, upload the current stable bundle, write `device.json`
+(profile, fresh token, channel) and `local_secrets.py` (recipient's Wi-Fi). Later nicety: the host app offers "Set
+up panel" over USB serial so recipients can change Wi-Fi themselves without a REPL.
+
+## 10. Later feature: send a picture to friends (researched 2026-12-09, not scheduled)
+
+Recommendation: a **Cloudflare Worker + D1 "mailbox"**. The owner holds the account, and it is deployed from `relay/` by
+GitHub Actions. Panels poll it over HTTPS every 30-120 s, adaptively, using the same TLS client as OTA. There is no
+long-lived socket competing with animation for internal RAM. Free tier: 100k requests/day, against ~11.5k for 4 panels
+polling every 30 s. Don't use KV: its 1000 writes/list operations a day would run out.
+Runner-up: ntfy.sh with the same encrypted envelope. It needs no backend, but there is no server-side allowlist,
+messages are cached for only 12 h, and each message is capped at 4 KB.
+Rejected:
+- MQTT brokers: always-on TLS RAM cost; HiveMQ Serverless has no per-topic ACLs.
+- GitHub as transport: a PAT on every device.
+- Telegram: one consumer per bot.
+- Supabase: pauses idle free projects.
+- PC-only VPNs: don't work when the PC is off.
+- Tailscale on the panel itself: only through MicroLink, community C code for ESP-IDF. That means our own MicroPython build,
+  OTA updates becoming full firmware images, tight RAM, and still no offline delivery.
+- Headscale: a server we'd have to run.
+
+Tailscale on PCs only (free Personal plan, 6 users) is still a possible extra for remote support of gifted panels.
+
+- Worker API: `POST /msg` (bearer token, recipient's allowlist must contain the sender), `GET /inbox?after=`, `POST /ack`,
+  `POST|DELETE /pair`. Messages expire after 7 days; per-sender rate limit.
+- Identity: random `device_id` + API token per panel (the Worker stores the hash), provisioned over the LAN protocol.
+- Pairing: the PC companion makes an invite QR/link (128-bit secret, short expiry) shared out-of-band. Each pair derives
+  its own key `K_ab`. Use per-pair keys, never a group key, so one leaked panel compromises only its own pairs.
+  `friends.json` is kept on the panel and edited from the companion app.
+- Crypto: end-to-end, encrypt-then-MAC (AES-CTR via `cryptolib` + HMAC-SHA256). The Worker sees only ciphertext.
+  Replay protection: NTP timestamp window + nonce cache. Verify `MODE_CTR` is in the ESP32 build.
+- Payload: header + 16-colour palette, 4 bpp, RLE per frame (a 21x32 frame is ≤336 B); max 8 KB / 16 frames. The
+  sender renders at the recipient's profile (published by the Worker); optional exact /2 downscale from 21x32.
+- Senders: the PC companion (pixel editor, photo downscale, friend picker), and a phone page on GitHub Pages that
+  encrypts in the browser. The panel itself only re-sends canned or recent pictures.
+- Receiving: a notification scene plays, then a badge; do-not-disturb hours (messages queue); per-friend mute; last ~10
+  pictures kept in flash.
+- Repo: `protocol/` (spec + shared test vectors), `firmware/mailbox.py`, `host/` (pairing/sender UI), `relay/`
+  (Worker + D1), `web/` (Pages sender).
+- Risks:
+  - TLS internal-RAM headroom while animating: measure first, and pause animation during polls if needed.
+  - Cloudflare terms could change: the Worker is small and portable.
+  - Keys sit in phone-browser localStorage.
+
+### 10a. Simpler first step: share codes (no server, no keys)
+
+The picture travels inside a short text code or QR code that friends send each other through any private messenger.
+The recipient's PC app decodes it and pushes it to the panel over the existing LAN protocol. The chat app is the
+trusted channel, so no Worker, pairing, allowlist or encryption is needed.
+
+- Payload: the same binary format as the mailbox plaintext: header (ver, w, h, frames, fmt, delay_ms), 16-colour
+  palette (or the id of a built-in palette, saving 48 B), 4 bpp indices, deflate-compressed, base64url.
+- Form: a link `https://<owner>.github.io/lumitron/p#1.<data>`. The fragment never reaches a server. The link opens a
+  Pages preview for anyone, the PC app registers the link handler, and it also accepts a pasted code. The code is
+  versioned (`1.`) so the format can evolve.
+- Sizes (base64url, before and after deflate):
+
+  | | raw 4bpp + palette | typical pixel art after deflate | QR (byte mode, ECC L) |
+  |---|---|---|---|
+  | 11x16, 1 frame | ~180 chars | ~60-130 chars | version 3-5 |
+  | 21x32, 1 frame | ~510 chars | ~150-350 chars | version 6-10 |
+  | 21x32, 16 frames | ~7.2k chars | ~1-3k chars | too big; use the link |
+
+- Ways in: paste the code or link into the app; click the link; drop a QR screenshot onto the app (decode with
+  zxing-cpp); or drop a plain PNG/GIF, which the app quantizes. Send images as files, not photos, because WhatsApp
+  and similar apps re-encode photos as JPEG.
+- Limits: the recipient pastes it, so their PC app must be running. A phone can preview the link but can't push it to
+  the panel (an HTTPS page can't reach a LAN panel), so no picture arrives while the PC is off. That gap is the only
+  reason to add the mailbox later.
+- Decoding happens on the PC (and in JS on the Pages preview); the panel needs no new code beyond a "show picture"
+  command and the notification scene.

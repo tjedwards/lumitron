@@ -1,0 +1,137 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Window
+import "qml/lumitron"
+
+// Lumitron Manager: Scenes (grid + clock overlay + inspector) and Settings. Every change applies
+// at once through the daemon's /lumitron/* and /screen endpoints (qml/lumitron/Store.qml).
+//   qml6 lumitron_manager.qml [-- [--api http://127.0.0.1:49152] [--tab scenes|settings]]
+// Keep the window title exact ("Lumitron"): KWin raises this window by caption.
+ApplicationWindow {
+    id: win
+    title: "Lumitron"
+    width: 880; height: 660
+    minimumWidth: 680; minimumHeight: 460
+    visible: true
+    color: Theme.bg
+
+    property string tab: Store.arg("--tab", "scenes") === "settings" ? "settings" : "scenes"
+    Binding { target: Store; property: "active"; value: win.visible && win.visibility !== Window.Minimized }
+    onClosing: settingsTab.stopPreview()
+    Shortcut { sequences: [StandardKey.Close, "Ctrl+Q"]; onActivated: win.close() }
+
+    Rectangle {      // error toast, bottom centre
+        id: toast
+        parent: Overlay.overlay
+        z: 200
+        x: parent ? (parent.width - width) / 2 : 0; y: parent ? parent.height - height - 16 : 0
+        width: parent ? Math.min(lbl.implicitWidth + 32, parent.width - 48) : 0; height: lbl.implicitHeight + 16
+        radius: 8; color: "#E63B1D24"; border.color: "#99F87171"
+        opacity: 0; visible: opacity > 0
+        Behavior on opacity { NumberAnimation { duration: 160 } }
+        Text {
+            id: lbl
+            anchors.centerIn: parent; width: Math.min(implicitWidth, toast.width - 32)
+            color: Theme.errText; font.pixelSize: 12; elide: Text.ElideRight
+        }
+        Timer { id: hide; interval: 4000; onTriggered: toast.opacity = 0 }
+        Connections { target: Store; function onFailed(text) { lbl.text = text; toast.opacity = 1; hide.restart(); } }
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        Rectangle {      // top bar: tabs + connection status
+            Layout.fillWidth: true
+            implicitHeight: 52
+            color: Theme.bar
+            SegmentedChoice {
+                anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
+                implicitHeight: 32; stretch: false
+                options: ["scenes", "settings"]; current: win.tab
+                onPicked: (v) => win.tab = v
+            }
+            Rectangle {
+                anchors { right: parent.right; rightMargin: 16; verticalCenter: parent.verticalCenter }
+                implicitWidth: statusRow.implicitWidth + 18; implicitHeight: 26; radius: 13
+                color: Theme.fill; border.color: Store.push.error ? "#66F87171" : "#16FFFFFF"
+                Row {
+                    id: statusRow
+                    anchors.centerIn: parent
+                    spacing: 7
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 7; height: 7; radius: 3.5
+                        color: !Store.apiUp || Store.push.error ? Theme.err : Store.panelOnline ? Theme.ok : Theme.warn
+                    }
+                    Text {
+                        width: Math.min(implicitWidth, 280); text: Store.status; elide: Text.ElideRight
+                        color: Store.push.error ? Theme.errText : "#D1D5DB"; font { pixelSize: 11; weight: Font.Medium }
+                    }
+                }
+            }
+            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#16FFFFFF" }
+        }
+
+        Rectangle {      // unreadable lumitron.json
+            visible: Boolean(Store.st.config_error)
+            Layout.fillWidth: true; implicitHeight: 30; color: "#28F87171"
+            Text {
+                anchors { fill: parent; leftMargin: 16; rightMargin: 16 }
+                text: "lumitron.json error: " + (Store.st.config_error || "")
+                color: Theme.errText; font.pixelSize: 11; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
+            }
+        }
+
+        StackLayout {
+            Layout.fillWidth: true; Layout.fillHeight: true
+            currentIndex: win.tab === "settings" ? 1 : 0
+
+            RowLayout {
+                spacing: 0
+                ScrollView {
+                    Layout.fillWidth: true; Layout.fillHeight: true
+                    contentWidth: availableWidth; padding: 16; clip: true
+                    ColumnLayout {
+                        width: parent.width
+                        spacing: 14
+                        SectionLabel { text: "Scenes" }
+                        Hint {
+                            visible: Store.scenes.length === 0
+                            Layout.topMargin: 12
+                            text: Store.apiUp ? "No scenes yet — waiting for the panel to report its catalogue." : "Waiting for the lumitron daemon…"
+                        }
+                        Flow {
+                            visible: Store.scenes.length > 0
+                            Layout.fillWidth: true
+                            spacing: 10
+                            Repeater {
+                                model: Store.scenes
+                                SceneTile {
+                                    required property var modelData
+                                    item: modelData
+                                    active: Store.reported.scene === modelData.name
+                                    inspected: Store.inspectedKey === modelData.name
+                                    switching: Store.switchingTo(modelData.name)
+                                    ownClock: Store.sceneClock(modelData.name) !== null
+                                    onClicked: Store.selectScene(modelData.name)
+                                }
+                            }
+                        }
+                        Rectangle { Layout.fillWidth: true; Layout.topMargin: 6; height: 1; color: "#14FFFFFF" }
+                        SectionLabel { text: "Overlays" }
+                        SceneTile {      // a click inspects the clock and turns it on / off
+                            item: Store.clockItem; active: Store.clockOn; inspected: Store.inspectedKey === "overlay:clock"
+                            onClicked: { Store.inspectedKey = "overlay:clock"; Store.setClock(!Store.clockOn); }
+                        }
+                    }
+                }
+                SceneInspector { Layout.preferredWidth: 276; Layout.fillHeight: true; Layout.margins: 16; Layout.leftMargin: 4 }
+            }
+
+            SettingsTab { id: settingsTab; tabActive: win.tab === "settings" }
+        }
+    }
+}

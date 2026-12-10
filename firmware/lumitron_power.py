@@ -1,0 +1,127 @@
+"""
+lumitron_power.py -- Power rail state and the LED current budget.
+
+The panel is fed either from the PC's main +5V rail (Molex, several amps) or,
+on the final circuit, falls back to USB 5V when the PC sleeps (a few hundred mA).
+Every frame's LED current must fit the budget of the rail we are on *now*.
+
+Rail state comes from, in priority order:
+  1. A sense pin on the main +5V rail (device config "power": {"sense_pin": N}),
+     with hysteresis: main must read present for MAIN_CONFIRM_MS before the
+     budget is raised; a drop lowers it immediately.
+  2. Events from the PC daemon (set_rail("usb", "pc") before suspend,
+     set_rail("main", "pc") on resume) -- early warning, before the rail switches.
+  3. The device default ("rail_default"). Today's hardware has no USB fallback
+     circuit and is always on main, so the default is "main"; set "usb" for
+     builds with the fallback circuit so a panel booting on USB never overdraws.
+
+Device config (optional, in devices.DEVICES[id]["power"] or the profile):
+  rail_default   "main" | "usb"        (default "main")
+  sense_pin      GPIO number or None   (default None)
+  main_total_ma  total 5V budget on main (default 2500, matches MAX_CURRENT_MA)
+  usb_total_ma   total 5V budget on USB  (default 900, USB 3 port)
+  usb_esp_ma     ESP32 + WiFi draw counted against USB (default 120)
+
+Desktop: LUMITRON_RAIL=usb previews the USB budget.
+"""
+
+import os
+
+try:
+    import machine
+    IS_MICROPYTHON = True
+except ImportError:
+    IS_MICROPYTHON = False
+
+try:
+    from time import ticks_ms, ticks_diff
+except ImportError:
+    import time as _t
+
+    def ticks_ms():
+        return int(_t.time() * 1000)
+
+    def ticks_diff(a, b):
+        return a - b
+
+RAIL_MAIN = "main"
+RAIL_USB = "usb"
+
+LED_QUIESCENT_MA = 0.6     # per LED, all channels off
+MAIN_CONFIRM_MS = 1000     # main rail must be present this long before the budget rises
+MIN_LED_BUDGET_MA = 0.0
+
+
+class Power:
+    def __init__(self, cfg):
+        p = cfg.get("power") or {}
+        self.num_leds = cfg["num_leds"]
+        self.main_total_ma = float(p.get("main_total_ma", 2500))
+        self.usb_total_ma = float(p.get("usb_total_ma", 900))
+        self.usb_esp_ma = float(p.get("usb_esp_ma", 120))
+        default = p.get("rail_default", RAIL_MAIN)
+        if not IS_MICROPYTHON and hasattr(os, "environ"):
+            default = os.environ.get("LUMITRON_RAIL", default)
+        self.rail = RAIL_USB if default == RAIL_USB else RAIL_MAIN
+        self.source = "default"
+        self.changes = 0
+        self._pin = None
+        self._main_since = None
+        self._hold_usb = False   # PC said "usb" while the main rail still reads present
+        pin_no = p.get("sense_pin")
+        if IS_MICROPYTHON and pin_no is not None:
+            try:
+                self._pin = machine.Pin(pin_no, machine.Pin.IN)
+                self.poll()
+            except Exception as e:
+                print("[power] sense pin %s unavailable: %s" % (pin_no, e))
+                self._pin = None
+
+    @property
+    def quiescent_ma(self):
+        return self.num_leds * LED_QUIESCENT_MA
+
+    def total_ma(self):
+        return self.main_total_ma if self.rail == RAIL_MAIN else self.usb_total_ma
+
+    def led_budget_ma(self):
+        """Current available for lit LED channels on this frame (excludes quiescent draw)."""
+        total = self.total_ma() - self.quiescent_ma
+        if self.rail == RAIL_USB:
+            total -= self.usb_esp_ma
+        return total if total > MIN_LED_BUDGET_MA else MIN_LED_BUDGET_MA
+
+    def set_rail(self, rail, source="pc"):
+        if rail not in (RAIL_MAIN, RAIL_USB):
+            return False
+        if rail == RAIL_MAIN and self._pin is not None and not self._pin.value():
+            return False  # the sense pin is authoritative: main is not actually present
+        if source != "sense":
+            # An early "usb" warning from the PC must stick until the rail really drops
+            # (or the PC says "main" again); the sense pin must not undo it next frame.
+            self._hold_usb = rail == RAIL_USB
+        if rail != self.rail:
+            self.rail = rail
+            self.changes += 1
+            print("[power] rail -> %s (%s), LED budget %d mA" % (rail, source, self.led_budget_ma()))
+        self.source = source
+        return True
+
+    def poll(self):
+        """Read the sense pin (if any). Call once per frame; cheap."""
+        pin = self._pin
+        if pin is None:
+            return self.rail
+        if pin.value():
+            now = ticks_ms()
+            if self._main_since is None:
+                self._main_since = now
+            if (self.rail != RAIL_MAIN and not self._hold_usb
+                    and ticks_diff(now, self._main_since) >= MAIN_CONFIRM_MS):
+                self.set_rail(RAIL_MAIN, "sense")
+        else:
+            self._main_since = None
+            self._hold_usb = False  # the switch happened; a later rise re-confirms main
+            if self.rail != RAIL_USB:
+                self.set_rail(RAIL_USB, "sense")
+        return self.rail

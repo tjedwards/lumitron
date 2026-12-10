@@ -1,0 +1,346 @@
+{
+  "proto": 1,
+  "generated_by": "firmware/tools/protocol_fixtures.py --write",
+  "port": 5007,
+  "cases": [
+    {
+      "name": "hello",
+      "request": {
+        "id": 1,
+        "cmd": "hello"
+      },
+      "reply": {
+        "scene": null,
+        "scene_seq": 0,
+        "pending": null,
+        "scene_error": null,
+        "selection": {
+          "scene": "fire"
+        },
+        "scenes": [
+          "fire",
+          "matrix",
+          "forest",
+          "desert",
+          "screen",
+          "clock",
+          "mouse",
+          "blank"
+        ],
+        "rail": "main",
+        "budget_ma": 2096,
+        "est_ma": 500,
+        "dim": 1.0,
+        "overlays": {},
+        "clock": null,
+        "orientation": {
+          "invert_x": false,
+          "invert_y": false
+        },
+        "time_valid": true,
+        "config_hash": "0a1b2c3d",
+        "boot_id": 123456789,
+        "device_id": "a1b2c3d4e5f6",
+        "uptime_s": 42,
+        "presence": null,
+        "led": "ok",
+        "manual_dim": null,
+        "ok": true,
+        "id": 1,
+        "v": 1
+      }
+    },
+    {
+      "name": "state",
+      "request": {
+        "id": 2,
+        "cmd": "state"
+      },
+      "reply": {
+        "scene": null,
+        "scene_seq": 0,
+        "pending": null,
+        "scene_error": null,
+        "selection": {
+          "scene": "fire"
+        },
+        "scenes": [
+          "fire",
+          "matrix",
+          "forest",
+          "desert",
+          "screen",
+          "clock",
+          "mouse",
+          "blank"
+        ],
+        "rail": "main",
+        "budget_ma": 2096,
+        "est_ma": 500,
+        "dim": 1.0,
+        "overlays": {},
+        "clock": null,
+        "orientation": {
+          "invert_x": false,
+          "invert_y": false
+        },
+        "time_valid": true,
+        "config_hash": "0a1b2c3d",
+        "boot_id": 123456789,
+        "device_id": "a1b2c3d4e5f6",
+        "uptime_s": 42,
+        "presence": null,
+        "led": "ok",
+        "manual_dim": null,
+        "ok": true,
+        "id": 2,
+        "v": 1
+      }
+    },
+    {
+      "name": "play_selection",
+      "request": {
+        "id": 3,
+        "cmd": "play",
+        "scene": "matrix"
+      },
+      "reply": {
+        "scene": "matrix",
+        "ok": true,
+        "id": 3,
+        "v": 1
+      }
+    },
+    {
+      "name": "play_lease",
+      "request": {
+        "id": 4,
+        "cmd": "play",
+        "scene": "fire",
+        "for_s": 30
+      },
+      "reply": {
+        "scene": "fire",
+        "ok": true,
+        "id": 4,
+        "v": 1
+      }
+    },
+    {
+      "name": "play_unknown_scene",
+      "request": {
+        "id": 5,
+        "cmd": "play",
+        "scene": "does_not_exist"
+      },
+      "reply": {
+        "ok": false,
+        "error": "unknown scene",
+        "id": 5,
+        "v": 1
+      }
+    },
+    {
+      "name": "release",
+      "request": {
+        "id": 6,
+        "cmd": "release"
+      },
+      "reply": {
+        "released": true,
+        "selection": {
+          "scene": "matrix"
+        },
+        "ok": true,
+        "id": 6,
+        "v": 1
+      }
+    },
+    {
+      "name": "dim_lease",
+      "request": {
+        "id": 7,
+        "cmd": "dim",
+        "level": 0.3,
+        "fade_ms": 200,
+        "for_s": 60
+      },
+      "reply": {
+        "dim": 0.3,
+        "ok": true,
+        "id": 7,
+        "v": 1
+      }
+    },
+    {
+      "name": "dim_clear",
+      "request": {
+        "id": 8,
+        "cmd": "dim",
+        "level": null
+      },
+      "reply": {
+        "dim": null,
+        "ok": true,
+        "id": 8,
+        "v": 1
+      }
+    },
+    {
+      "name": "overlay_clock_show",
+      "request": {
+        "id": 9,
+        "cmd": "overlay",
+        "name": "clock",
+        "show": true,
+        "for_s": 30
+      },
+      "reply": {
+        "ok": true,
+        "id": 9,
+        "v": 1
+      }
+    },
+    {
+      "name": "preview_orientation",
+      "request": {
+        "id": 10,
+        "cmd": "preview",
+        "invert_x": true,
+        "invert_y": false,
+        "show_orientation": true,
+        "for_s": 5
+      },
+      "reply": {
+        "orientation": {
+          "invert_x": true,
+          "invert_y": false
+        },
+        "show_orientation": true,
+        "ok": true,
+        "id": 10,
+        "v": 1
+      }
+    },
+    {
+      "name": "event_sleep",
+      "request": {
+        "id": 11,
+        "cmd": "event",
+        "name": "sleep"
+      },
+      "reply": {
+        "rail": "usb",
+        "ok": true,
+        "id": 11,
+        "v": 1
+      }
+    },
+    {
+      "name": "event_resume",
+      "request": {
+        "id": 12,
+        "cmd": "event",
+        "name": "resume"
+      },
+      "reply": {
+        "rail": "main",
+        "ok": true,
+        "id": 12,
+        "v": 1
+      }
+    },
+    {
+      "name": "event_presence",
+      "request": {
+        "id": 13,
+        "cmd": "event",
+        "name": "presence",
+        "value": "away"
+      },
+      "reply": {
+        "rail": "main",
+        "ok": true,
+        "id": 13,
+        "v": 1
+      }
+    },
+    {
+      "name": "reload",
+      "request": {
+        "id": 14,
+        "cmd": "reload"
+      },
+      "reply": {
+        "ok": true,
+        "id": 14,
+        "v": 1
+      }
+    },
+    {
+      "name": "led_override",
+      "request": {
+        "id": 15,
+        "cmd": "led",
+        "color": [
+          0,
+          40,
+          0
+        ],
+        "pattern": "blink",
+        "for_s": 5
+      },
+      "reply": {
+        "led": [
+          0,
+          40,
+          0
+        ],
+        "ok": true,
+        "id": 15,
+        "v": 1
+      }
+    },
+    {
+      "name": "led_clear",
+      "request": {
+        "id": 16,
+        "cmd": "led",
+        "color": null
+      },
+      "reply": {
+        "led": null,
+        "ok": true,
+        "id": 16,
+        "v": 1
+      }
+    },
+    {
+      "name": "unknown_cmd",
+      "request": {
+        "id": 17,
+        "cmd": "next"
+      },
+      "reply": {
+        "id": 17,
+        "v": 1,
+        "ok": false,
+        "error": "unknown cmd"
+      }
+    },
+    {
+      "name": "bad_token",
+      "request": {
+        "id": 18,
+        "cmd": "state",
+        "token": "wrong"
+      },
+      "reply": {
+        "id": 18,
+        "v": 1,
+        "ok": false,
+        "error": "bad token"
+      }
+    }
+  ]
+}
