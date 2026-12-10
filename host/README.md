@@ -7,6 +7,11 @@ Linux desktop (**KDE Plasma 6 on Wayland**), mirrors part of the screen onto it,
 Linux system packages used by the UI and the screen mirror: `qt6-declarative` (`qml6`), `kscreen` (`kscreen-doctor`),
 `python-gobject`, `python-numpy` and `gst-plugin-pipewire` (Arch names; other distros have equivalents).
 
+The QML windows run under the system `qml6` on Linux (the corner HUD and screen selector use KDE layer-shell through
+the Linux-only wrappers `corner_popup.qml` / `screen_overlay.qml`). A PySide6 host (`lumitron_host.ui.pyside_host`,
+`uv sync --extra ui`) runs the same QML with plain windows; it is the Windows path and opt-in on Linux with
+`LUMITRON_UI_HOST=pyside`.
+
 It combines:
 
 1. **Monitor-like LG webOS power management** (optional)

@@ -23,6 +23,7 @@ from .lumitron_config import ConfigUnreadable
 from .config import AppConfig
 from .kde import DisplayManager, PowerInhibitor, activate_window_by_caption, install_kwin_corner_script
 from .mouse import MouseTracker, wait_for_pointer_activity
+from . import ui
 from .screen import ScreenMirror
 from .wayland_idle import WaylandIdleMonitor
 from .webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down, wake_and_wait
@@ -685,13 +686,11 @@ class LGC6Daemon:
             self._popup_hide_task = None
         if self._popup_proc is not None and self._popup_proc.returncode is None:
             return
-        qml_path = Path(__file__).resolve().parent / "corner_popup.qml"
-        if not qml_path.exists():
+        if not ui.window_path("corner").exists():
             return
         try:
             self._popup_proc = await asyncio.create_subprocess_exec(
-                "qml6",
-                str(qml_path),
+                *ui.qml_argv("corner"),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -1464,12 +1463,7 @@ class LGC6Daemon:
         if rc == 0:
             ok = await activate_window_by_caption(LUMITRON_UI_CAPTION)
             return 200, {"ok": True, "action": "activated" if ok else "running", "unit": LUMITRON_UI_UNIT}
-        argv = [
-            "systemd-run", "--user", "--collect", "--quiet", f"--unit={LUMITRON_UI_UNIT}",
-            "qml6", str(LUMITRON_UI_QML),
-        ]
-        if tab:
-            argv += ["--", "--tab", tab]
+        argv = ui.systemd_unit_argv(LUMITRON_UI_UNIT, "manager", ["--tab", tab] if tab else [])
         rc, err = await run(*argv)
         if rc != 0:
             return 500, {"error": f"systemd-run failed: {err or rc}", "unit": LUMITRON_UI_UNIT}
