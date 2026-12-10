@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Lumitron picture</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>Lumitron picture</h1>
+  <p class="lead" id="lead">A friend sent you a picture for a Lumitron LED panel.</p>
+
+  <section id="ok" hidden>
+    <div class="stage"><canvas id="view" width="64" height="64" aria-label="Picture preview"></canvas></div>
+    <p class="meta" id="meta"></p>
+    <div class="actions">
+      <a class="button primary" id="send" href="#">Send to Lumitron</a>
+      <button type="button" class="button" id="copy">Copy code</button>
+    </div>
+    <p class="hint">"Send to Lumitron" opens the Lumitron app on this PC, which shows the picture on your panel.
+      On a phone, or if nothing happens, copy the code and paste it into the Lumitron app on your PC.</p>
+  </section>
+
+  <section id="bad" hidden>
+    <p class="error" id="error"></p>
+    <p class="hint">Ask your friend to send the link again; some messengers cut long links.</p>
+  </section>
+
+  <section id="none" hidden>
+    <p class="hint">This page shows pictures shared as Lumitron links (<code>…/lumitron/p#…</code>).
+      The picture is in the part after <code>#</code>, which your browser never sends to any server.</p>
+  </section>
+</main>
+<script src="sharecode.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
