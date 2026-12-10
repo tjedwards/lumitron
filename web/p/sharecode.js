@@ -14,7 +14,7 @@
 
   var MAX_INPUT_CHARS = 32768, MAX_DATA_CHARS = 22000, MAX_BODY = 16384;
   var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  var B64_VAL = {};
+  var B64_VAL = Object.create(null);
   for (var bi = 0; bi < 64; bi++) B64_VAL[B64[bi]] = bi;
 
   function hexPal(s) {
@@ -63,6 +63,7 @@
   }
 
   function b64urlDecode(s) {
+    for (var j = 0; j < s.length; j++) if (!(s[j] in B64_VAL)) fail("bad base64");
     var rem = s.length % 4;
     if (rem === 1) fail("bad base64 length");
     var last = B64_VAL[s[s.length - 1]];

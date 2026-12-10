@@ -1320,12 +1320,20 @@ def check_picture():
           and st == {"w": 21, "h": 31, "frames": 4, "badge": True} and lp._badge in c.out.overlays,
           "picture: show() leases the hidden scene and lights the badge (%s)" % st)
     check("picture" in scenes.SCENES and scenes.SCENES["picture"]["kind"] == "notify"
-          and lp.HIDE_OVERLAYS == ("picture",), "picture: hidden notify scene hides its own badge")
-    c.out.overlays = []                               # what a config apply does
-    lp.keep_badge(c)
+          and lp.HIDE_OVERLAYS == ("picture", "clock"), "picture: hidden notify scene hides its badge and the clock")
+    c.apply_pushed_config({"selection": {"scene": "fire"}, "wifi": False, "control": False})
     check(lp._badge in c.out.overlays, "picture: a lit badge survives a config apply")
+    c.switch_to = "picture"                           # queued behind the old scene's fade-out
     lp.dismiss(c)
-    check(lp.state()["badge"] is False, "picture: dismiss turns the badge off")
+    check(lp.state()["badge"] is False and c.pending is None and c.switch_to is None,
+          "picture: dismiss turns the badge off and drops a picture still waiting to play")
+
+    import lumitron_coord
+    check("picture" not in c.scene_names() and "fire" in c.scene_names()
+          and lumitron_coord.resolve_selection({"selection": {"scene": "picture"}}) == scenes.DEFAULT_SCENE
+          and lumitron_coord.resolve_selection({"playlist": ["picture", "fire"]}) == "fire",
+          "picture: the notify scene is never in the scene list or the selection")
+    check("lumitron_picture" in lumitron_coord.KEEP_MODULES, "picture: module state survives scene unloads")
     lp._pic = lp._badge = None
 
 

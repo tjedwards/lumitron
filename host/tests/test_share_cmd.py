@@ -20,6 +20,8 @@ class FakeCtl:
         self.host, self.pong = host, pong
         self.reply = reply or {"ok": True, "play_s": 3.2, "v": 1}
         self.sent = []
+        self.keeper = type("K", (), {"sent": {}})()
+        self._want_lease = None
 
         ctl = self
 
@@ -59,6 +61,26 @@ class HttpShare(unittest.TestCase):
         refused = FakeCtl(reply={"ok": False, "error": "bad palette", "v": 1})
         self.assertEqual(asyncio.run(share_cmd.http_share(refused, {"code": self.c31})), (502, {"error": "bad palette"}))
 
+    def test_link_errors_are_502(self):
+        from lumitron_host.lumitron_client import LumitronError
+        for exc in (LumitronError("no reply to show_picture"), OSError("unreachable"), asyncio.TimeoutError()):
+            ctl = FakeCtl()
+
+            async def boom(fn, exc=exc):
+                raise exc
+            ctl._tcp_call = boom
+            self.assertEqual(asyncio.run(share_cmd.http_share(ctl, {"code": self.c31}))[0], 502, exc)
+
+    def test_daemon_lease_wins(self):
+        """Screen mirror or lock/idle blank: the picture is refused, the panel is not woken."""
+        ctl = FakeCtl()
+        ctl.keeper.sent["scene"] = ("blank", 0.0)
+        self.assertEqual(asyncio.run(share_cmd.http_share(ctl, {"code": self.c31}))[0], 409)
+        ctl = FakeCtl()
+        ctl._want_lease = "screen"
+        self.assertEqual(asyncio.run(share_cmd.http_share(ctl, {"code": self.c31}))[0], 409)
+        self.assertEqual(ctl.sent, [])
+
 
 class Cli(unittest.TestCase):
     def test_parser(self):
@@ -80,7 +102,12 @@ class Cli(unittest.TestCase):
         self.assertIn("Exec=/home/u/.local/bin/lumitron share open -- %u\n", text)
         self.assertIn("MimeType=x-scheme-handler/lumitron;\n", text)
         spaced = share_cmd.handler_desktop_entry(Path('/home/a b/bin/lumi"tron'))
-        self.assertIn('Exec="/home/a b/bin/lumi\\"tron" share open -- %u\n', spaced)
+        # Exec quoting gives \" , then the .desktop string escape doubles the backslash
+        self.assertIn('Exec="/home/a b/bin/lumi\\\\"tron" share open -- %u\n', spaced)
+        self.assertEqual(share_cmd._exec_arg("/opt/100%/lumitron"), "/opt/100%%/lumitron")
+        self.assertEqual(share_cmd._exec_arg("/a b/x\\y"), '"/a b/x\\\\\\\\y"')
+        with self.assertRaises(ValueError):
+            share_cmd._exec_arg("/a\nb")
 
     def test_send_text_rejects_bad_code_before_any_io(self):
         with mock.patch("lumitron_host.cli._daemon_lumitron") as d:

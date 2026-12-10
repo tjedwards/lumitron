@@ -48,6 +48,18 @@ class ConfirmedSwitching(SwitchCase):
         await self.tick(1.0)
         self.assertEqual(self.panel.selects(), ["fire"])  # nothing more to do
 
+    async def test_share_picture_is_not_fought(self) -> None:
+        """The panel's hidden `picture` scene runs on its own lease: no `play <selection>` over it."""
+        await self.start()
+        self.panel.scene = "picture"
+        for _ in range(3):
+            await self.tick(5.1)
+        self.assertEqual(self.panel.selects(), [])
+        self.panel.scene = "fire"  # the lease ran out to some other scene: back to the selection
+        await self.tick(5.1)
+        await self.tick()
+        self.assertEqual(self.panel.selects(), ["forest"])
+
     async def test_polls_fast_while_switching(self) -> None:
         await self.start()
         self.panel.switch_delay = 0.3

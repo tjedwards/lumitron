@@ -25,8 +25,9 @@ class _FakeTransport:
     def sendto(self, data, addr):
         req = json.loads(data)
         self.sent.append(req)
+        # a request that repeats (state before and after show_picture) gets its replies in order
         reply = dict(self.replies[req["cmd"], json.dumps({k: v for k, v in req.items() if k != "id"},
-                                                        sort_keys=True)])
+                                                        sort_keys=True)].pop(0))
         reply["id"] = req["id"]
         asyncio.get_running_loop().call_soon(self.client._on_datagram, json.dumps(reply).encode(), addr)
 
@@ -103,7 +104,7 @@ class ProtocolFixtureTests(unittest.TestCase):
             for c in cases:
                 args = {k: v for k, v in c["request"].items() if k not in ("id", "cmd")}
                 key = json.dumps({"cmd": c["request"]["cmd"], **args}, sort_keys=True)
-                replies[c["request"]["cmd"], key] = c["reply"]
+                replies.setdefault((c["request"]["cmd"], key), []).append(c["reply"])
             client._transport = _FakeTransport(client, replies)
             got = []
             for c in cases:

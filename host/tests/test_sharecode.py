@@ -20,18 +20,36 @@ except ImportError:
     HAVE_PIL = False
 
 
-def _png(w, h, palette, rows, depth=8):
-    """A palette PNG (colour type 3), filter 0, written with stdlib only."""
+def _paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    return a if pa <= pb and pa <= pc else b if pb <= pc else c
+
+
+def _filter(ft, line, prev):
+    out = bytearray(len(line))
+    for i, v in enumerate(line):
+        a, b, c = (line[i - 1] if i else 0), prev[i], (prev[i - 1] if i else 0)
+        pred = (0, a, b, (a + b) // 2, _paeth(a, b, c))[ft]
+        out[i] = (v - pred) & 0xFF
+    return out
+
+
+def _png(w, h, palette, rows, depth=8, filters=(0,)):
+    """A palette PNG (colour type 3), row filters cycling through `filters`, written with stdlib only."""
     def chunk(t, d):
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
     raw = bytearray()
     per = 8 // depth
-    for r in rows:
-        raw.append(0)
+    prev = bytearray((w * depth + 7) // 8)
+    for y, r in enumerate(rows):
+        ft = filters[y % len(filters)]
         line = bytearray((w * depth + 7) // 8)
         for x, v in enumerate(r):
             line[x // per] |= v << (8 - depth * (x % per + 1))
-        raw += line
+        raw.append(ft)
+        raw += _filter(ft, line, prev)
+        prev = line
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, 3, 0, 0, 0))
             + chunk(b"PLTE", b"".join(bytes(c) for c in palette)) + chunk(b"IDAT", zlib.compress(bytes(raw)))
             + chunk(b"IEND", b""))
@@ -126,6 +144,34 @@ class Images(unittest.TestCase):
                 self.assertEqual((pic.w, pic.h), (3, 2))
                 self.assertEqual(pic.palette, [(9, 9, 9), (200, 0, 0), (1, 2, 3)])   # unused entry 2 dropped
                 self.assertEqual(pic.frames[0], bytes([0, 1, 1, 1, 0, 2]))
+
+    def test_indexed_png_filters_1_to_4(self):
+        pal = [(i * 16, 255 - i * 16, i) for i in range(16)]
+        rows = [[(x * 7 + y * 3) % 16 for x in range(9)] for y in range(8)]
+        want = sc._read_indexed_png(_png(9, 8, pal, rows)).frames[0]
+        for filters in ((1,), (2,), (3,), (4,), (0, 1, 2, 3, 4)):
+            with self.subTest(filters=filters):
+                self.assertEqual(sc._read_indexed_png(_png(9, 8, pal, rows, 8, filters)).frames[0], want)
+
+    def test_corrupt_png_is_a_share_code_error(self):
+        pal = [(0, 0, 0), (255, 0, 0)]
+        good = _png(3, 2, pal, [[0, 1, 1], [1, 0, 1]])
+        idat = good.index(b"IDAT")
+        bad_filter = bytearray(zlib.decompress(good[idat + 4:good.index(b"IEND") - 8]))
+        bad_filter[0] = 9
+        cases = {
+            "truncated": good[:40],
+            "bad filter": good[:idat - 4] + struct.pack(">I", len(zlib.compress(bytes(bad_filter))))
+            + b"IDAT" + zlib.compress(bytes(bad_filter)) + b"\0\0\0\0" + good[good.index(b"IEND") - 4:],
+            "index past palette": _png(3, 2, pal, [[0, 1, 2], [1, 0, 1]]),
+            "bomb": _png(3, 2, pal, [[0, 1, 1], [1, 0, 1]])[:idat - 4]
+            + struct.pack(">I", len(zlib.compress(bytes(1 << 20)))) + b"IDAT" + zlib.compress(bytes(1 << 20))
+            + b"\0\0\0\0" + good[good.index(b"IEND") - 4:],
+            "no palette": good.replace(b"PLTE", b"pLTE"),
+        }
+        for name, data in cases.items():
+            with self.subTest(name), self.assertRaises(sc.ShareCodeError):
+                sc._read_indexed_png(data)
 
     def test_rgb_png_without_pillow_is_refused(self):
         with self.assertRaises(sc.ShareCodeError):

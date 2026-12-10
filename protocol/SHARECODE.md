@@ -49,6 +49,8 @@ zlib rules (with `cmf` = byte 1, `flg` = byte 2):
 - At least 6 bytes of zlib stream (`len(data) >= 7`).
 - `(cmf & 0x0F) == 8` (deflate), `(cmf >> 4) <= 7` (window ≤ 32 KB), `((cmf << 8) | flg) % 31 == 0`,
   `(flg & 0x20) == 0` (no preset dictionary). `FLEVEL` (top 2 bits of `flg`) is ignored.
+  Decoders do not check back-reference distances against the declared window (stock zlib doesn't either; bodies are
+  ≤ 16 KB anyway). Encoders should write `CINFO = 7` (zlib's default) so strict decoders agree.
 - The deflate data must be valid (RFC 1951) and reach its final block.
 - The 4-byte big-endian Adler-32 trailer must match the inflated body.
 - The stream must end exactly at the end of the data: any byte after the Adler-32 is rejected.

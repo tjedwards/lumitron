@@ -36,6 +36,9 @@
   }
 
   function load() {
+    if (timer) { clearInterval(timer); timer = null; }
+    $("send").href = "#";
+    $("copy").onclick = null;
     var text = location.hash.slice(1);
     if (!text) { show("none"); return; }
     var data, pic;
@@ -57,10 +60,15 @@
       var btn = $("copy");
       var done = function (ok) { btn.textContent = ok ? "Copied" : "Copy failed"; setTimeout(function () { btn.textContent = "Copy code"; }, 1500); };
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(location.href).then(function () { done(true); }, function () { done(false); });
+        navigator.clipboard.writeText(shareText(data)).then(function () { done(true); }, function () { done(false); });
       } else done(false);
     };
     show("ok");
+  }
+
+  // A clean preview link on the web, else the bare code (file://, a nested lumitron:// hash, ...)
+  function shareText(data) {
+    return /^https?:$/.test(location.protocol) ? location.origin + location.pathname + "#" + data : data;
   }
 
   window.addEventListener("hashchange", load);

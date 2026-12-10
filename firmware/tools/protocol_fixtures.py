@@ -31,6 +31,7 @@ sys.path.insert(0, TOOLS)
 
 import check_runtime  # noqa: E402  (sets up sys.path and the headless simulator)
 import lumitron_control  # noqa: E402
+import lumitron_picture  # noqa: E402
 
 ADDR = ("127.0.0.1", 9999)
 TOKEN = "fixture-token"
@@ -59,6 +60,12 @@ UDP_CASES = [
     ("unknown_cmd", {"id": 17, "cmd": "next"}),
     ("picture_dismiss", {"id": 19, "cmd": "picture", "action": "dismiss"}),
     ("picture_replay_none", {"id": 20, "cmd": "picture", "action": "replay"}),
+]
+
+
+UDP_AFTER_TCP = [
+    ("state_with_picture", {"id": 21, "cmd": "state"}),
+    ("picture_replay", {"id": 22, "cmd": "picture", "action": "replay"}),
 ]
 
 
@@ -161,6 +168,8 @@ def generate():
         udp.append({"name": "bad_token", "request": bad, "reply": run_udp(ctl, bad, token=TOKEN)})
         tcp_replies = run_tcp(ctl, [(h, b) for _, h, b in TCP_CASES])
         tcp_replies += run_tcp(ctl, [({"cmd": "scenes", "token": "wrong"}, None)], token=TOKEN)
+        # after show_picture_ok: a non-null `picture` state key and a replay that plays
+        udp += [{"name": n, "request": r, "reply": run_udp(ctl, r)} for n, r in UDP_AFTER_TCP]
         tcp = []
         for (name, hdr, body), reply in zip(TCP_CASES + [("bad_token", {"cmd": "scenes", "token": "wrong"}, None)],
                                             tcp_replies):
@@ -173,6 +182,7 @@ def generate():
         pong = ctl.pong.decode()
         ctl.close()
     finally:
+        lumitron_picture._pic = lumitron_picture._badge = None
         sys.stdout.close()
         sys.stdout = real
         shutil.rmtree(tmpdir, ignore_errors=True)

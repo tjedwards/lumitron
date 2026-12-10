@@ -36,7 +36,7 @@ LUMITRON_UI_CAPTION = "Lumitron"
 HTTP_STATUS = {
     200: "200 OK", 400: "400 Bad Request", 404: "404 Not Found", 405: "405 Method Not Allowed",
     409: "409 Conflict", 413: "413 Payload Too Large", 422: "422 Unprocessable Entity",
-    500: "500 Internal Server Error", 503: "503 Service Unavailable",
+    500: "500 Internal Server Error", 502: "502 Bad Gateway", 503: "503 Service Unavailable",
 }
 
 DBUS_NAME = "org.freedesktop.DBus"

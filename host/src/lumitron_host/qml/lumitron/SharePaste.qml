@@ -17,7 +17,7 @@ ColumnLayout {
         busy = true; note = "";
         Store.request("POST", "/lumitron/share", { "code": code }, function(status, body) {
             busy = false;
-            noteOk = status === 200;
+            noteOk = status === 200 && !!body;
             note = noteOk ? "Showing a " + body.w + "×" + body.h + (body.frames > 1 ? " animation" : " picture") + " on the panel."
                           : Store.errText(status, body);
             if (noteOk) field.text = "";

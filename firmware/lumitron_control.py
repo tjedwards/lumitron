@@ -86,6 +86,7 @@ Leases are tracked with monotonic ticks, so if the PC daemon dies every override
 simply expires and the panel goes back to its selection.
 """
 
+import gc
 import json
 import os
 import random
@@ -203,7 +204,6 @@ class Control:
             if d >= 1000:
                 self.uptime_s += d // 1000
                 self._up_t = now - (d % 1000)
-            lumitron_picture.keep_badge(self.coord)   # a config apply rebuilds the overlays
             await sleep_ms(5 if got else POLL_MS)
 
     def _send(self, obj, addr):
@@ -459,6 +459,7 @@ class Control:
         return {"ok": True, "hash": self.coord.config_hash}
 
     async def _show_picture(self, reader, extra, n):
+        gc.collect()                  # a replaced 16 KB picture may still be live
         buf = bytearray(n)            # one allocation, filled in place
         pos = [0]
 
@@ -511,7 +512,8 @@ class Control:
                 else:
                     reply = await self._check_config(reader, extra, n)
             elif cmd == "show_picture":
-                if hdr.get("fmt") != lumitron_picture.FMT:
+                fmt = hdr.get("fmt")
+                if not isinstance(fmt, int) or isinstance(fmt, bool) or fmt != lumitron_picture.FMT:
                     raise ValueError("unknown fmt")
                 n = hdr.get("len")
                 if (not isinstance(n, int) or isinstance(n, bool) or n <= 0

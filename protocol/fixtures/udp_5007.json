@@ -25,8 +25,7 @@
           "screen",
           "clock",
           "mouse",
-          "blank",
-          "picture"
+          "blank"
         ],
         "rail": "main",
         "budget_ma": 2096,
@@ -74,8 +73,7 @@
           "screen",
           "clock",
           "mouse",
-          "blank",
-          "picture"
+          "blank"
         ],
         "rail": "main",
         "budget_ma": 2096,
@@ -372,6 +370,91 @@
         "v": 1,
         "ok": false,
         "error": "bad token"
+      }
+    },
+    {
+      "name": "state_with_picture",
+      "request": {
+        "id": 21,
+        "cmd": "state"
+      },
+      "reply": {
+        "scene": null,
+        "scene_seq": 0,
+        "pending": "picture",
+        "scene_error": {
+          "scene": "does_not_exist",
+          "error": "unknown scene"
+        },
+        "selection": {
+          "scene": "fire"
+        },
+        "scenes": [
+          "fire",
+          "matrix",
+          "forest",
+          "desert",
+          "screen",
+          "clock",
+          "mouse",
+          "blank"
+        ],
+        "rail": "main",
+        "budget_ma": 2096,
+        "est_ma": 500,
+        "dim": 1.0,
+        "overlays": {
+          "clock": true,
+          "orientation": true,
+          "picture": true
+        },
+        "clock": {
+          "layout": "stack",
+          "anchor": "tr",
+          "blocking": "box",
+          "opacity": 70
+        },
+        "orientation": {
+          "invert_x": true,
+          "invert_y": false
+        },
+        "time_valid": true,
+        "config_hash": "0a1b2c3d",
+        "boot_id": 123456789,
+        "device_id": "a1b2c3d4e5f6",
+        "uptime_s": 42,
+        "presence": "away",
+        "led": "flash",
+        "manual_dim": null,
+        "picture": {
+          "w": 21,
+          "h": 31,
+          "frames": 2,
+          "badge": true
+        },
+        "ok": true,
+        "id": 21,
+        "v": 1
+      }
+    },
+    {
+      "name": "picture_replay",
+      "request": {
+        "id": 22,
+        "cmd": "picture",
+        "action": "replay"
+      },
+      "reply": {
+        "picture": {
+          "w": 21,
+          "h": 31,
+          "frames": 2,
+          "badge": true
+        },
+        "play_s": 2.0,
+        "ok": true,
+        "id": 22,
+        "v": 1
       }
     }
   ]

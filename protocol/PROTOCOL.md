@@ -184,7 +184,13 @@ inflates anything**.
 - The panel reads the body into one preallocated buffer, keeps the picture in RAM (lost on reboot) and plays the
   hidden `picture` scene as a lease: still = 8 s, animation = `loops` (0 = 3) x `frames` x `delay_ms`, capped at
   60 s, plus the fade. Then the selection resumes and a small pulsing badge (top-right corner, overlay `picture`)
-  stays lit until UDP `picture` `{"action": "dismiss"}`. A new picture replaces the old one (and restarts playback).
+  stays lit until UDP `picture` `{"action": "dismiss"}`. While the picture plays, the badge and the clock overlay are
+  hidden. A new picture replaces the old one (and restarts playback).
+- `dismiss` also drops a picture still waiting behind a fade-out. `picture` is a `notify` scene: it is never in a
+  `scenes` list (TCP or UDP `state`), never a valid selection, and `play scene=picture` is refused.
+- PC side: while the panel reports `scene` or `pending` = `picture`, the daemon does not re-assert the selection. While
+  the daemon holds its own scene lease (screen mirror, lock/idle `blank`), `POST /lumitron/share` answers 409 and
+  sends nothing, so a picture never wakes a locked screen.
 - Indices `>=` the palette size draw black on the panel; the PC has already rejected such codes.
 - Do-not-disturb hours don't exist on the panel yet; when they do, a picture arriving during them only queues
   (badge on) and plays when they end (TODO in `firmware/lumitron_picture.py`).

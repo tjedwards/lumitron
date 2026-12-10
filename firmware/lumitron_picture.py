@@ -20,7 +20,7 @@ from lumitron_run import ticks_ms
 TITLE = "PICTURE"
 BRIGHTNESS = 0.15
 FRAME_MS = 20
-HIDE_OVERLAYS = ("picture",)    # no badge while the picture itself plays
+HIDE_OVERLAYS = ("picture", "clock")  # the badge and the clock stay off a friend's picture
 
 FMT = 1
 MAX_BODY = 16384
@@ -97,16 +97,21 @@ def badge(coord, on):
 
 
 def keep_badge(coord):
-    """A config apply rebuilds the overlay list: put a lit badge back (called every control tick)."""
+    """Put a lit badge (back) on the overlay list; a config apply rebuilds it and calls this."""
     b = _badge
     if b is not None and b.visible and b not in coord.out.overlays:
         coord.out.overlays.append(b)
 
 
 def dismiss(coord):
+    """Badge off, and stop the picture: playing (release its lease) or still queued behind a fade."""
     badge(coord, False)
     if coord.current == "picture":
         coord.request_release()
+    if coord.pending is not None and coord.pending.get("scene") == "picture":
+        coord.pending = None
+    if coord.switch_to == "picture":
+        coord.switch_to = "reload" if coord._reload else None
 
 
 def replay(coord):

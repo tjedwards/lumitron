@@ -101,7 +101,7 @@ DEFAULTS = {
 KEEP_MODULES = (
     "devices", "scenes", "local_secrets", "lumitron_coord", "lumitron_run", "lumitron_out",
     "lumitron_power", "lumitron_net", "lumitron_time", "lumitron_font", "lumitron_mock",
-    "lumitron_control", "lumitron_led", "ov_clock", "ov_orient", "json", "math", "random", "array", "socket",
+    "lumitron_control", "lumitron_picture", "lumitron_led", "ov_clock", "ov_orient", "json", "math", "random", "array", "socket",
     "struct", "select", "errno",
 )
 
@@ -190,7 +190,7 @@ def resolve_selection(config):
     sel = config.get("selection")
     if isinstance(sel, dict):
         name = sel.get("scene")
-        if isinstance(name, str) and name in scenes.SCENES:
+        if _selectable(name):
             return name
     pl = config.get("playlist")
     if isinstance(pl, list):
@@ -201,9 +201,15 @@ def resolve_selection(config):
                 name = item.get("scene")
             else:
                 name = None
-            if isinstance(name, str) and name in scenes.SCENES:
+            if _selectable(name):
                 return name
     return scenes.DEFAULT_SCENE
+
+
+def _selectable(name):
+    """A scene the selection may name: registered and not a hidden notify scene (picture)."""
+    reg = scenes.SCENES.get(name) if isinstance(name, str) else None
+    return reg is not None and reg.get("kind") != "notify"
 
 
 # --- Resume state in RTC memory (survives soft reset, no flash wear) ---------------
@@ -471,6 +477,9 @@ class Coordinator:
             self._set_dim_target(self._wanted_dim(), self.fade_ms)
         self.out.overlays = []
         self._setup_overlays(self._overlay_conf().get("clock"))
+        pic = sys.modules.get("lumitron_picture")
+        if pic is not None:
+            pic.keep_badge(self)    # a lit share-code badge survives the overlay rebuild
         now = ticks_ms()
         for name in list(self._ov_leases):   # live PC overlay leases stay on top
             show, until = self._ov_leases[name]
@@ -996,7 +1005,7 @@ class Coordinator:
 
     # --- commands (lumitron_control calls these) -----------------------------------------
     def scene_names(self):
-        return list(scenes.SCENES)
+        return [n for n in scenes.SCENES if _selectable(n)]
 
     def overlay_states(self):
         return {getattr(o, "name", "?"): o.visible for o in self.out.overlays}

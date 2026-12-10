@@ -180,10 +180,7 @@ def inflate_bounded(z: bytes, limit: int = MAX_BODY) -> bytes:
             buf = d.unconsumed_tail
             if not buf or d.eof:
                 break
-        if not d.eof:
-            out += d.flush(limit + 1 - len(out))
-            if len(out) > limit:
-                raise ShareCodeError("body too large")
+        # input used up with <= limit bytes out and no end-of-stream: nothing is held back, it is truncated
     except zlib.error as e:
         msg = str(e)
         raise ShareCodeError("checksum mismatch" if "check" in msg else "bad zlib") from None
@@ -361,9 +358,13 @@ def _read_indexed_png(data: bytes) -> Picture:
     pos, idat, plte, ihdr = 8, bytearray(), b"", None
     while pos + 8 <= len(data):
         n, typ = struct.unpack_from(">I4s", data, pos)
+        if pos + 12 + n > len(data):
+            raise ShareCodeError("bad PNG (truncated chunk)")
         chunk = data[pos + 8:pos + 8 + n]
         pos += 12 + n
         if typ == b"IHDR":
+            if n != 13:
+                raise ShareCodeError("bad PNG header")
             ihdr = struct.unpack(">IIBBBBB", chunk)
         elif typ == b"PLTE":
             plte = chunk
@@ -378,11 +379,22 @@ def _read_indexed_png(data: bytes) -> Picture:
         raise ShareCodeError("only palette PNGs are supported without Pillow")
     if not (1 <= w <= MAX_W and 1 <= h <= MAX_H):
         raise ShareCodeError(f"image is {w}x{h}, max {MAX_W}x{MAX_H}")
+    if not plte or len(plte) % 3:
+        raise ShareCodeError("bad PNG palette")
     stride = (w * depth + 7) // 8
-    raw = zlib.decompress(bytes(idat))
+    want = h * (stride + 1)
+    try:
+        d = zlib.decompressobj()
+        raw = d.decompress(bytes(idat), want + 1)
+    except zlib.error:
+        raise ShareCodeError("bad PNG data") from None
+    if len(raw) != want:
+        raise ShareCodeError("bad PNG data (wrong size)")
     rows, prev = [], bytearray(stride)
     for y in range(h):
         ft = raw[y * (stride + 1)]
+        if ft > 4:
+            raise ShareCodeError("bad PNG filter")
         line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
         for i in range(stride):
             a = line[i - 1] if i else 0
@@ -408,6 +420,8 @@ def _read_indexed_png(data: bytes) -> Picture:
             px.append((byte >> shift) & ((1 << depth) - 1))
     full = [tuple(plte[i:i + 3]) for i in range(0, len(plte), 3)]
     used = sorted(set(px))
+    if used[-1] >= len(full):
+        raise ShareCodeError("bad PNG (pixel outside the palette)")
     if len(used) > 16:
         raise ShareCodeError(f"image uses {len(used)} colours, max 16")
     lut = {old: new for new, old in enumerate(used)}

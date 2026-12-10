@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import sharecode as sc
+from .lumitron_client import LumitronError
 
 HANDLER_DESKTOP = "lumitron-share.desktop"
 SCHEME_MIME = "x-scheme-handler/lumitron"
@@ -40,7 +42,14 @@ async def http_share(ctl: Any, data: dict[str, Any]) -> tuple[int, dict[str, Any
         fitted = sc.fit(pic, pong.cols, pong.rows)
     except sc.ShareCodeError as e:
         return 400, {"error": str(e)}
-    reply = await ctl._tcp_call(lambda: sc.send_to_panel(ctl.client, host, pong.cols, pong.rows, fitted))
+    sent = ctl.keeper.sent.get("scene")
+    lease = sent[0] if sent else ctl._want_lease
+    if lease is not None:
+        return 409, {"error": f"the panel is showing {lease!r} for the PC (screen mirror or lock/idle): try later"}
+    try:
+        reply = await ctl._tcp_call(lambda: sc.send_to_panel(ctl.client, host, pong.cols, pong.rows, fitted))
+    except (LumitronError, OSError, asyncio.TimeoutError) as e:
+        return 502, {"error": f"could not send the picture: {e}"}
     if not reply.get("ok"):
         return 502, {"error": str(reply.get("error") or "the panel refused the picture")}
     return 200, {"ok": True, "w": fitted.w, "h": fitted.h, "frames": len(fitted.frames),
@@ -183,16 +192,22 @@ async def _picture_action(action: str) -> tuple[bool, str]:
 def _notify(title: str, body: str) -> None:
     exe = shutil.which("notify-send")
     if exe:
-        subprocess.run([exe, "--app-name=Lumitron", title, body], check=False)
+        try:
+            subprocess.run([exe, "--app-name=Lumitron", "--", title, body], check=False, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 # --- link handler -----------------------------------------------------------------------------
 
 def _exec_arg(s: str) -> str:
-    """Quote one Exec= argument per the Desktop Entry spec when it needs it."""
-    if not any(c in s for c in ' \t\n"\'\\><~|&;$*?#()`'):
-        return s
-    return '"' + "".join("\\" + c if c in '"`$\\' else c for c in s) + '"'
+    """One Exec= argument per the Desktop Entry spec: Exec quoting first ("`$\\ get a backslash inside
+    double quotes), then the string-value escape of every backslash; a literal % is doubled."""
+    if any(c in s for c in "\n\r"):
+        raise ValueError("a newline cannot be put in a .desktop Exec line")
+    if any(c in s for c in ' \t"\'\\><~|&;$*?#()`'):
+        s = '"' + "".join("\\" + c if c in '"`$\\' else c for c in s) + '"'
+    return s.replace("\\", "\\\\").replace("%", "%%")
 
 
 def handler_desktop_entry(exe: Path) -> str:
