@@ -1,0 +1,1648 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+// Corner Park HUD (shared body). Launched through a wrapper that places it in the bottom-left
+// corner: ../../corner_popup.qml (KDE layer-shell) or ../plain/corner_popup.qml (PySide6 host).
+Window {
+    id: win
+
+    property int daemonPort: parsePortArg(Qt.application.arguments, 49152)
+    property bool expanded: false
+    property bool hovered: false
+    property int dimPercent: 30
+    property int idleSeconds: 300
+    property bool syncReady: false
+
+    // Live LG C6 & display status fields
+    property bool tvConnected: false
+    property string tvIp: ""
+    property string currentAppId: ""
+    property int tvVolume: 0
+    property bool tvMuted: false
+    property bool hasVolume: false
+    property int parkedSeconds: 0
+    property string displaySummary: ""
+
+    // PipeWire audio output quick-switch state
+    property string defaultSink: ""
+    property bool defaultSinkMuted: false
+    property string editingSinkName: ""
+
+    // Bluetooth adapter state
+    property bool btAvailable: false
+    property bool btEnabled: false
+    property int btConnectedCount: 0
+
+    // Lumitron screen mirror state ("off" | "starting" | "selecting" | "streaming")
+    property bool screenAvailable: true
+    property string screenState: "off"
+    property bool screenPaused: false
+    property string screenError: ""
+    property bool screenDismissHud: true
+
+    // Lumitron panel (the `lumitron` object in /status). The icon is shown whenever the
+    // coordinator control is enabled, even before a panel is found (the manager still edits
+    // lumitron.json then); right-click toggles screen mirror and shows an active ring/badge.
+    property bool lumitronAvailable: false
+    property bool lumitronHasPanel: false
+    property string lumitronSceneTitle: ""
+    property string lumitronWhy: ""
+    property string lumitronError: ""
+    property bool lumitronBusy: false
+    // Set once the manager opened from here: stop holding the HUD so it goes away.
+    property bool dismissing: false
+
+    // KDE's normal brightness (0-100, -1 until known): the range slider's right handle.
+    property int normalBrightness: -1
+
+    // Live brightness readout (fast-polled from /dim-state). The number counts down from KDE's
+    // normal brightness to the parked level when the dim lands and snaps back up when it lifts.
+    property bool dimApplied: false
+    property int appliedDim: 100
+    property int appliedNormal: 100
+    property bool dimPollBusy: false
+    property bool dimStateKnown: false
+    property real shownDim: 100
+    // Always shown once known: KDE's normal brightness, or the parked level while dimmed.
+    property bool dimReadoutVisible: dimStateKnown
+    onDimAppliedChanged: animateDim()
+    onAppliedDimChanged: animateDim()
+    onAppliedNormalChanged: {
+        if (win.dimApplied) return;
+        if (dimAnim.running) animateDim();  // rising: retarget to the new normal
+        else win.shownDim = win.appliedNormal;
+    }
+
+    function animateDim() {
+        if (!win.dimStateKnown) return;
+        var target = win.dimApplied ? win.appliedDim : win.appliedNormal;
+        if (Math.abs(target - win.shownDim) < 0.5 && !dimAnim.running) return;
+        dimAnim.stop();
+        // Race down as the dim lands; snap back up quickly when it lifts.
+        var falling = target < win.shownDim;
+        dimAnim.to = target;
+        dimAnim.duration = falling ? 750 : 260;
+        dimAnim.easing.type = falling ? Easing.OutCubic : Easing.OutQuad;
+        dimAnim.start();
+    }
+
+    NumberAnimation {
+        id: dimAnim
+        target: win
+        property: "shownDim"
+    }
+
+    property int baseCompactWidth: (parkedSeconds >= 60 ? 168 : 134)
+        + (btAvailable ? 30 : 0)
+        + (lumitronAvailable ? 30 : 0)
+    property int compactQuickWidth: 0
+    property int cardWidth: expanded
+        ? 348
+        : (quickSinksModel.count > 0 ? Math.max(baseCompactWidth, compactQuickWidth) : baseCompactWidth)
+    property int cardHeight: Math.max(42, Math.ceil(mainLayout.implicitHeight) + 20)
+
+    width: cardWidth + 14
+    height: cardHeight + 14
+    color: "transparent"
+    visible: true
+    flags: Qt.FramelessWindowHint
+
+    ListModel {
+        id: audioSinksModel
+    }
+
+    ListModel {
+        id: quickSinksModel
+    }
+
+    function parsePortArg(args, dflt) {
+        for (var i = 0; i < args.length; i++) {
+            var a = String(args[i]);
+            var raw = "";
+            if (a === "--port" && i + 1 < args.length) raw = String(args[i + 1]);
+            else if (a.indexOf("--port=") === 0) raw = a.substring(7);
+            if (raw) {
+                var n = parseInt(raw, 10);
+                if (n > 0 && n <= 65535) return n;
+            }
+        }
+        return dflt;
+    }
+
+    function formatAppId(appId) {
+        if (!appId) return "Unknown";
+        if (appId.indexOf("com.webos.app.hdmi") === 0) {
+            return "HDMI " + appId.substring("com.webos.app.hdmi".length);
+        }
+        return appId.replace("com.webos.app.", "");
+    }
+
+    function formatDuration(secs) {
+        if (secs < 60) return "";
+        var mins = Math.floor(secs / 60);
+        if (mins < 60) return mins + "m";
+        var hrs = Math.floor(mins / 60);
+        return hrs + "h " + (mins % 60) + "m";
+    }
+
+    function httpGet(path, callback) {
+        try {
+            var xhr = new XMLHttpRequest();
+            xhr.open("GET", "http://127.0.0.1:" + win.daemonPort + path);
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState === XMLHttpRequest.DONE && callback) {
+                    callback(xhr.status, xhr.responseText);
+                }
+            };
+            xhr.send();
+        } catch (e) {
+            console.warn("LG_C6_HUD:", e);
+        }
+    }
+
+    function httpPost(path, payload, callback) {
+        try {
+            var xhr = new XMLHttpRequest();
+            xhr.open("POST", "http://127.0.0.1:" + win.daemonPort + path);
+            xhr.setRequestHeader("Content-Type", "application/json");
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState === XMLHttpRequest.DONE && callback) {
+                    callback(xhr.status, xhr.responseText);
+                }
+            };
+            xhr.send(JSON.stringify(payload));
+        } catch (e) {
+            console.warn("LG_C6_HUD:", e);
+            if (callback) callback(0, "");
+        }
+    }
+
+    function applyAudioState(audio) {
+        if (!audio) return;
+        win.defaultSink = audio.default_sink || "";
+        if (audio.default_muted !== undefined && audio.default_muted !== null) {
+            win.defaultSinkMuted = !!audio.default_muted;
+        }
+
+        var sinks = audio.sinks || [];
+        var sameSinks = (audioSinksModel.count === sinks.length);
+        if (sameSinks) {
+            for (var i = 0; i < sinks.length; ++i) {
+                if (audioSinksModel.get(i).sinkName !== sinks[i].name) {
+                    sameSinks = false;
+                    break;
+                }
+            }
+        }
+
+        if (sameSinks) {
+            for (var j = 0; j < sinks.length; ++j) {
+                var s = sinks[j];
+                audioSinksModel.setProperty(j, "description", s.description || s.name);
+                audioSinksModel.setProperty(j, "defaultLabel", s.default_label || s.name);
+                audioSinksModel.setProperty(j, "label", s.label || s.default_label || s.name);
+                audioSinksModel.setProperty(j, "selected", !!s.selected);
+                audioSinksModel.setProperty(j, "active", !!s.active);
+                if (win.editingSinkName !== s.name) {
+                    audioSinksModel.setProperty(j, "customLabel", s.custom_label || "");
+                }
+            }
+        } else {
+            audioSinksModel.clear();
+            for (var k = 0; k < sinks.length; ++k) {
+                var item = sinks[k];
+                audioSinksModel.append({
+                    sinkName: item.name || "",
+                    description: item.description || item.name || "",
+                    defaultLabel: item.default_label || item.name || "",
+                    customLabel: item.custom_label || "",
+                    label: item.label || item.default_label || item.name || "",
+                    selected: !!item.selected,
+                    active: !!item.active
+                });
+            }
+        }
+
+        var quick = audio.quick_sinks || [];
+        var sameQuick = (quickSinksModel.count === quick.length);
+        if (sameQuick) {
+            for (var q = 0; q < quick.length; ++q) {
+                if (quickSinksModel.get(q).sinkName !== quick[q].name) {
+                    sameQuick = false;
+                    break;
+                }
+            }
+        }
+
+        var totalPillW = 0;
+        if (sameQuick) {
+            for (var m = 0; m < quick.length; ++m) {
+                var qLabel = quick[m].label || quick[m].default_label || quick[m].name;
+                quickSinksModel.setProperty(m, "label", qLabel);
+                quickSinksModel.setProperty(m, "active", !!quick[m].active);
+                totalPillW += Math.min(136, Math.max(46, Math.ceil(qLabel.length * 6.4) + 26));
+            }
+        } else {
+            quickSinksModel.clear();
+            for (var n = 0; n < quick.length; ++n) {
+                var qItem = quick[n];
+                var lbl = qItem.label || qItem.default_label || qItem.name || "";
+                quickSinksModel.append({
+                    sinkName: qItem.name || "",
+                    label: lbl,
+                    active: !!qItem.active
+                });
+                totalPillW += Math.min(136, Math.max(46, Math.ceil(lbl.length * 6.4) + 26));
+            }
+        }
+
+        if (quick.length > 0) {
+            totalPillW += (quick.length - 1) * 5 + 28 + 22;
+            win.compactQuickWidth = Math.min(340, totalPillW);
+        } else {
+            win.compactQuickWidth = 0;
+        }
+    }
+
+    function toggleAudioMute() {
+        var nextMuted = !win.defaultSinkMuted;
+        win.defaultSinkMuted = nextMuted;
+        httpPost("/audio/mute", { muted: nextMuted }, function(status, text) {
+            if (status === 200) {
+                try {
+                    win.applyAudioState(JSON.parse(text));
+                } catch (e) {}
+            }
+        });
+    }
+
+    function applyBluetoothState(bt) {
+        if (!bt) return;
+        win.btAvailable = !!bt.available;
+        win.btEnabled = !!bt.enabled;
+        win.btConnectedCount = bt.connected_count || 0;
+    }
+
+    function toggleBluetooth() {
+        var nextEnabled = !win.btEnabled;
+        win.btEnabled = nextEnabled;
+        httpPost("/bluetooth", { enabled: nextEnabled }, function(status, text) {
+            if (status === 200) {
+                try {
+                    win.applyBluetoothState(JSON.parse(text));
+                } catch (e) {}
+            }
+        });
+    }
+
+    function applyScreenState(sc) {
+        if (!sc) return;
+        win.screenAvailable = (sc.available !== undefined) ? !!sc.available : true;
+        win.screenState = sc.state || "off";
+        win.screenPaused = !!sc.paused;
+        win.screenError = sc.error || "";
+        if (sc.dismiss_hud_on_select !== undefined) win.screenDismissHud = !!sc.dismiss_hud_on_select;
+    }
+
+    function applyLumitronState(b) {
+        // No `lumitron` object (older daemon) or the coordinator control disabled: hide the icon.
+        win.lumitronAvailable = !!(b && b.enabled);
+        if (!win.lumitronAvailable) return;
+        win.lumitronHasPanel = !!b.host;
+        // Right after switching, keep the last scene instead of flashing "unknown scene".
+        if (b.host && !b.scene && win.lumitronSceneTitle) return;
+        win.lumitronSceneTitle = b.scene_title || b.scene || "";
+        win.lumitronWhy = b.why || "";
+    }
+
+    function lumitronTooltip() {
+        var head;
+        if (win.lumitronError) {
+            head = "Lumitron: " + win.lumitronError;
+        } else if (win.screenError) {
+            head = "Lumitron mirror: " + win.screenError;
+        } else if (win.screenState === "streaming") {
+            head = win.screenPaused ? "Lumitron: Mirror paused (locked)" : "Lumitron: Mirroring live";
+        } else if (win.screenState === "selecting") {
+            head = "Lumitron: Selecting mirror region…";
+        } else if (win.screenState === "starting") {
+            head = "Lumitron: Starting screen mirror…";
+        } else if (!win.lumitronHasPanel) {
+            return "Lumitron: no panel found yet · click: scenes";
+        } else {
+            head = "Lumitron: " + (win.lumitronSceneTitle || "unknown scene")
+                + (win.lumitronWhy ? (" (" + win.lumitronWhy + ")") : "");
+        }
+        return head + " · click: scenes · right-click: screen mirror";
+    }
+
+    function openLumitronManager() {
+        if (win.lumitronBusy) return;
+        win.lumitronBusy = true;
+        win.lumitronError = "";
+        httpPost("/lumitron/ui", { tab: "scenes" }, function(status, text) {
+            win.lumitronBusy = false;
+            if (status === 200) {
+                // Same as leaving the HUD: drop the hold so the daemon hides it shortly.
+                win.dismissing = true;
+                win.expanded = false;
+                win.updateHold();
+                dismissFallback.restart();
+            } else {
+                var msg = "";
+                try { msg = JSON.parse(text).error || ""; } catch (e) {}
+                win.lumitronError = msg || (status === 0 ? "daemon not reachable" : ("error " + status));
+                lumitronErrorExpiry.restart();
+            }
+        });
+    }
+
+    function lumitronToggleScreen() {
+        if (win.lumitronBusy || (!win.lumitronHasPanel && win.screenState === "off")) return;
+        win.lumitronBusy = true;
+        win.lumitronError = "";
+        if (win.screenState === "off") win.screenState = "starting";
+        httpPost("/screen", { action: "toggle" }, function(status, text) {
+            win.lumitronBusy = false;
+            if (status === 200) {
+                try {
+                    win.applyScreenState(JSON.parse(text));
+                } catch (e) {}
+            } else {
+                var msg = "";
+                try { msg = JSON.parse(text).error || ""; } catch (e) {}
+                win.lumitronError = msg || (status === 0 ? "daemon not reachable" : ("error " + status));
+                lumitronErrorExpiry.restart();
+            }
+            // The panel switches within a control tick; refresh once it has reported back.
+            lumitronRefresh.restart();
+        });
+    }
+
+    function selectAudioSink(sinkName) {
+        if (!sinkName) return;
+        win.defaultSink = sinkName;
+        win.defaultSinkMuted = false;
+        for (var i = 0; i < audioSinksModel.count; ++i) {
+            audioSinksModel.setProperty(i, "active", audioSinksModel.get(i).sinkName === sinkName);
+        }
+        for (var j = 0; j < quickSinksModel.count; ++j) {
+            quickSinksModel.setProperty(j, "active", quickSinksModel.get(j).sinkName === sinkName);
+        }
+        httpPost("/audio/select", { sink: sinkName }, function(status, text) {
+            if (status === 200) {
+                try {
+                    win.applyAudioState(JSON.parse(text));
+                } catch (e) {}
+            }
+        });
+    }
+
+    function toggleAudioPin(sinkName, nextSelected) {
+        if (!sinkName) return;
+        for (var i = 0; i < audioSinksModel.count; ++i) {
+            if (audioSinksModel.get(i).sinkName === sinkName) {
+                audioSinksModel.setProperty(i, "selected", !!nextSelected);
+                break;
+            }
+        }
+        httpPost("/audio/config", { sink: sinkName, selected: !!nextSelected }, function(status, text) {
+            if (status === 200) {
+                try {
+                    win.applyAudioState(JSON.parse(text));
+                } catch (e) {}
+            }
+        });
+    }
+
+    function saveAudioLabel(sinkName, rawLabel) {
+        if (!sinkName) return;
+        var trimmed = (rawLabel || "").trim();
+        for (var i = 0; i < audioSinksModel.count; ++i) {
+            if (audioSinksModel.get(i).sinkName === sinkName) {
+                if ((audioSinksModel.get(i).customLabel || "") === trimmed) {
+                    return;
+                }
+                audioSinksModel.setProperty(i, "customLabel", trimmed);
+                var eff = trimmed.length > 0 ? trimmed : audioSinksModel.get(i).defaultLabel;
+                audioSinksModel.setProperty(i, "label", eff);
+                break;
+            }
+        }
+        httpPost("/audio/config", { sink: sinkName, label: trimmed }, function(status, text) {
+            if (status === 200) {
+                try {
+                    win.applyAudioState(JSON.parse(text));
+                } catch (e) {}
+            }
+        });
+    }
+
+    function loadConfig() {
+        httpGet("/config", function(status, text) {
+            if (status === 200) {
+                try {
+                    var data = JSON.parse(text);
+                    if (data.dim_percent !== undefined) win.dimPercent = data.dim_percent;
+                    if (data.normal_brightness !== undefined && data.normal_brightness !== null) {
+                        win.normalBrightness = data.normal_brightness;
+                    }
+                    if (data.idle_screen_off_s !== undefined) win.idleSeconds = data.idle_screen_off_s;
+                    if (data.screen_dismiss_hud !== undefined) win.screenDismissHud = !!data.screen_dismiss_hud;
+                    win.syncReady = true;
+                } catch (e) {}
+            }
+        });
+    }
+
+    function loadStatus() {
+        httpGet("/status", function(status, text) {
+            if (status === 200) {
+                try {
+                    var s = JSON.parse(text);
+                    win.tvConnected = !!s.tv_connected;
+                    if (s.tv_ip) win.tvIp = s.tv_ip;
+                    win.currentAppId = s.current_app_id || "";
+                    if (s.tv_volume !== null && s.tv_volume !== undefined) {
+                        win.tvVolume = s.tv_volume;
+                        win.hasVolume = true;
+                    }
+                    if (s.tv_muted !== null && s.tv_muted !== undefined) {
+                        win.tvMuted = !!s.tv_muted;
+                    }
+                    win.parkedSeconds = s.parked_seconds || 0;
+
+                    var d = s.display || {};
+                    var parts = [];
+                    if (d.resolution) parts.push(d.resolution);
+                    if (d.refresh_hz) parts.push(d.refresh_hz + "Hz");
+                    if (d.hdr) parts.push("HDR");
+                    win.displaySummary = parts.join(" · ");
+                    // Brightness keys / the Plasma applet may have moved it; don't fight a drag.
+                    if (s.normal_brightness !== null && s.normal_brightness !== undefined
+                            && !dimSlider.second.pressed) {
+                        win.normalBrightness = s.normal_brightness;
+                    }
+
+                    if (s.audio) {
+                        win.applyAudioState(s.audio);
+                    }
+                    if (s.bluetooth) {
+                        win.applyBluetoothState(s.bluetooth);
+                    }
+                    if (s.screen) {
+                        win.applyScreenState(s.screen);
+                    }
+                    win.applyLumitronState(s.lumitron);
+                } catch (e) {}
+            }
+        });
+    }
+
+    function applyConfig(params) {
+        var qs = [];
+        for (var k in params) {
+            qs.push(encodeURIComponent(k) + "=" + encodeURIComponent(params[k]));
+        }
+        httpGet("/config?" + qs.join("&"), null);
+    }
+
+    function pollDimState() {
+        if (win.dimPollBusy) return;
+        win.dimPollBusy = true;
+        httpGet("/dim-state", function(status, text) {
+            win.dimPollBusy = false;
+            if (status !== 200) return;
+            try {
+                var d = JSON.parse(text);
+                if (d.normal_brightness !== undefined && d.normal_brightness !== null) {
+                    win.appliedNormal = d.normal_brightness;
+                }
+                if (!win.dimStateKnown) {
+                    // First reading: start the readout at the normal level so a dim that
+                    // lands next counts down from there.
+                    win.shownDim = win.appliedNormal;
+                    win.dimStateKnown = true;
+                }
+                if (d.dim_percent !== undefined) win.appliedDim = d.dim_percent;
+                win.dimApplied = !!d.dimmed;
+            } catch (e) {}
+        });
+    }
+
+    function updateHold() {
+        var hold = !win.dismissing && (win.expanded || win.hovered);
+        httpGet("/popup-hold?hold=" + (hold ? "1" : "0"), null);
+    }
+
+    function setExpanded(state) {
+        win.expanded = state;
+        if (state) {
+            loadStatus();
+        } else {
+            win.editingSinkName = "";
+        }
+        updateHold();
+    }
+
+    Component.onCompleted: {
+        loadConfig();
+        loadStatus();
+        fadeAnim.start();
+    }
+
+    Timer {
+        id: statusPoll
+        interval: 3000
+        repeat: true
+        running: true
+        onTriggered: win.loadStatus()
+    }
+
+    Timer {
+        id: dimPoll
+        interval: 100
+        repeat: true
+        running: true
+        triggeredOnStart: true
+        onTriggered: win.pollDimState()
+    }
+
+    Timer {
+        id: lumitronRefresh
+        interval: 1500
+        repeat: false
+        onTriggered: win.loadStatus()
+    }
+
+    // An error shows in the Lumitron tooltip for a while, then the live state again.
+    Timer {
+        id: lumitronErrorExpiry
+        interval: 8000
+        repeat: false
+        onTriggered: win.lumitronError = ""
+    }
+
+    // The daemon keeps the HUD while the pointer is (again) parked in the corner. If it is
+    // still here after the dismiss, behave normally again (hover / expand hold it).
+    Timer {
+        id: dismissFallback
+        interval: 2000
+        repeat: false
+        onTriggered: {
+            win.dismissing = false;
+            win.updateHold();
+        }
+    }
+
+    Timer {
+        id: dimDebounce
+        interval: 60
+        repeat: false
+        onTriggered: {
+            if (win.syncReady) {
+                win.applyConfig({ "dim_percent": win.dimPercent });
+            }
+        }
+    }
+
+    Timer {
+        id: normalDebounce
+        interval: 60
+        repeat: false
+        onTriggered: {
+            if (win.syncReady && win.normalBrightness >= 0) {
+                win.applyConfig({ "normal_brightness": win.normalBrightness });
+            }
+        }
+    }
+
+    Timer {
+        id: volDebounce
+        interval: 80
+        repeat: false
+        onTriggered: {
+            win.httpGet("/tv/volume?level=" + win.tvVolume, null);
+        }
+    }
+
+    // Invisible bottom-left corner click target: left-click while parked -> TV Standby (wakes on leave).
+    // Cover the full 14px left & bottom margin strips outside `card` so dynamic height/width updates
+    // (e.g. when quick audio pills load) never strand a stationary corner pointer in dead space.
+    MouseArea {
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: 14
+        acceptedButtons: Qt.LeftButton
+        onClicked: win.httpGet("/corner-standby", null)
+    }
+
+    MouseArea {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: 14
+        acceptedButtons: Qt.LeftButton
+        onClicked: win.httpGet("/corner-standby", null)
+    }
+
+    Rectangle {
+        id: card
+        anchors.fill: parent
+        anchors.leftMargin: 14
+        anchors.bottomMargin: 14
+        radius: 13
+        color: "#EC111318"
+        border.color: "#28FFFFFF"
+        border.width: 1
+        opacity: 0.0
+
+        HoverHandler {
+            id: cardHover
+            onHoveredChanged: {
+                win.hovered = hovered;
+                win.updateHold();
+            }
+        }
+
+        NumberAnimation {
+            id: fadeAnim
+            target: card
+            property: "opacity"
+            from: 0.0
+            to: 1.0
+            duration: 180
+            easing.type: Easing.OutCubic
+        }
+
+        Rectangle {
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: 14
+            anchors.rightMargin: 14
+            height: 1
+            color: "#1AFFFFFF"
+        }
+
+        ColumnLayout {
+            id: mainLayout
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.margins: 10
+            spacing: win.expanded ? 10 : 6
+
+            // --- Compact Header Pill Row ---
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Text {
+                    visible: text.length > 0
+                    text: win.formatDuration(win.parkedSeconds)
+                    color: "#9CA3AF"
+                    font.pixelSize: 12
+                    font.weight: Font.Medium
+                    Layout.alignment: Qt.AlignVCenter
+                }
+
+                Text {
+                    text: Math.round(win.shownDim) + "%"
+                    color: "#E5E7EB"
+                    font.pixelSize: 12
+                    font.weight: Font.Medium
+                    horizontalAlignment: Text.AlignRight
+                    // Fixed width so the counting digits don't nudge the layout.
+                    Layout.preferredWidth: 32
+                    Layout.alignment: Qt.AlignVCenter
+                    opacity: win.dimReadoutVisible ? 1.0 : 0.0
+                    Behavior on opacity { NumberAnimation { duration: 220 } }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Rectangle {
+                    id: lumitronBtn
+                    visible: win.lumitronAvailable
+                    property bool mirrorActive: win.screenState !== "off"
+                    property bool mirrorLive: win.screenState === "streaming" && !win.screenPaused
+                    width: 24
+                    height: 24
+                    radius: 7
+                    color: mirrorActive
+                        ? (lumitronArea.containsMouse ? "#4738BDF8" : "#3338BDF8")
+                        : (lumitronArea.containsMouse ? "#22FFFFFF" : "transparent")
+                    border.color: mirrorActive
+                        ? "#38BDF8"
+                        : (lumitronArea.containsMouse ? "#28FFFFFF" : "transparent")
+                    border.width: mirrorActive ? 1.5 : 1
+
+                    Canvas {
+                        id: lumitronIcon
+                        anchors.centerIn: parent
+                        width: 11
+                        height: 15
+                        // 3x4 LED panel grid drawn as crisp white and HUD-accent-blue squares.
+                        property bool online: win.lumitronHasPanel || lumitronBtn.mirrorActive
+                        property bool hovered: lumitronArea.containsMouse
+                        onOnlineChanged: requestPaint()
+                        onHoveredChanged: requestPaint()
+                        onVisibleChanged: if (visible) requestPaint()
+                        onPaint: {
+                            var ctx = getContext("2d");
+                            ctx.clearRect(0, 0, width, height);
+                            var blueSquare = online ? "#38BDF8" : (hovered ? "#9938BDF8" : "#6638BDF8");
+                            var whiteSquare = online ? "#F1F5F9" : (hovered ? "#9CA3AF" : "#6B7280");
+                            for (var r = 0; r < 4; r++) {
+                                for (var c = 0; c < 3; c++) {
+                                    ctx.fillStyle = ((r + c) % 2 === 0) ? blueSquare : whiteSquare;
+                                    ctx.fillRect(0.5 + c * 3.8, 0.5 + r * 3.8, 2.5, 2.5);
+                                }
+                            }
+                        }
+                    }
+
+                    // Active live indicator dot on the corner while screen mirror is streaming
+                    Rectangle {
+                        visible: lumitronBtn.mirrorLive
+                        width: 6
+                        height: 6
+                        radius: 3
+                        anchors.top: parent.top
+                        anchors.right: parent.right
+                        anchors.topMargin: -1
+                        anchors.rightMargin: -1
+                        color: "#38BDF8"
+                        border.color: "#EC111318"
+                        border.width: 1
+                    }
+
+                    SequentialAnimation on opacity {
+                        running: win.screenState === "starting"
+                        loops: Animation.Infinite
+                        NumberAnimation { to: 0.45; duration: 450 }
+                        NumberAnimation { to: 1.0; duration: 450 }
+                        onRunningChanged: if (!running) lumitronBtn.opacity = win.lumitronBusy ? 0.55 : 1.0
+                    }
+
+                    opacity: win.lumitronBusy ? 0.55 : 1.0
+
+                    MouseArea {
+                        id: lumitronArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: function(mouse) {
+                            if (mouse.button === Qt.RightButton) win.lumitronToggleScreen();
+                            else win.openLumitronManager();
+                        }
+                    }
+
+                    ToolTip.visible: lumitronArea.containsMouse
+                    ToolTip.delay: 400
+                    ToolTip.text: win.lumitronTooltip()
+                }
+
+                Rectangle {
+                    id: btBtn
+                    visible: win.btAvailable
+                    width: 24
+                    height: 24
+                    radius: 7
+                    color: win.btEnabled
+                        ? (btArea.containsMouse ? "#4738BDF8" : "#3338BDF8")
+                        : (btArea.containsMouse ? "#22FFFFFF" : "transparent")
+                    border.color: win.btEnabled
+                        ? "#8038BDF8"
+                        : (btArea.containsMouse ? "#28FFFFFF" : "transparent")
+                    border.width: 1
+
+                    Canvas {
+                        id: btIcon
+                        anchors.centerIn: parent
+                        width: 12
+                        height: 14
+                        property string strokeColor: win.btEnabled
+                            ? "#7DD3FC"
+                            : (btArea.containsMouse ? "#9CA3AF" : "#6B7280")
+                        onStrokeColorChanged: requestPaint()
+                        onPaint: {
+                            var ctx = getContext("2d");
+                            ctx.clearRect(0, 0, width, height);
+                            ctx.strokeStyle = strokeColor;
+                            ctx.lineWidth = 1.45;
+                            ctx.lineCap = "round";
+                            ctx.lineJoin = "round";
+                            ctx.beginPath();
+                            ctx.moveTo(2.6, 4.3);
+                            ctx.lineTo(9.4, 9.7);
+                            ctx.lineTo(6.0, 12.4);
+                            ctx.lineTo(6.0, 1.6);
+                            ctx.lineTo(9.4, 4.3);
+                            ctx.lineTo(2.6, 9.7);
+                            ctx.stroke();
+                        }
+                    }
+
+                    MouseArea {
+                        id: btArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: win.toggleBluetooth()
+                    }
+
+                    ToolTip.visible: btArea.containsMouse
+                    ToolTip.delay: 400
+                    ToolTip.text: win.btEnabled
+                        ? (win.btConnectedCount > 0
+                            ? ("Bluetooth On (" + win.btConnectedCount + " connected)")
+                            : "Bluetooth On")
+                        : "Bluetooth Off"
+                }
+
+                Rectangle {
+                    id: gearBtn
+                    width: 24
+                    height: 24
+                    radius: 7
+                    color: win.expanded ? "#3338BDF8" : (gearArea.containsMouse ? "#22FFFFFF" : "transparent")
+                    border.color: win.expanded ? "#6638BDF8" : "transparent"
+                    border.width: 1
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: win.expanded ? "✕" : "⚙"
+                        color: win.expanded ? "#7DD3FC" : "#9CA3AF"
+                        font.pixelSize: win.expanded ? 11 : 13
+                    }
+
+                    MouseArea {
+                        id: gearArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: win.setExpanded(!win.expanded)
+                    }
+                }
+            }
+
+            // --- Compact Quick Audio Output Switcher ---
+            ColumnLayout {
+                visible: !win.expanded && quickSinksModel.count > 0
+                Layout.fillWidth: true
+                spacing: 6
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 1
+                    color: "#16FFFFFF"
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Rectangle {
+                        id: audioMuteBtn
+                        width: 22
+                        height: 22
+                        radius: 6
+                        Layout.alignment: Qt.AlignTop
+                        color: win.defaultSinkMuted
+                            ? "#33F87171"
+                            : (audioMuteArea.containsMouse ? "#22FFFFFF" : "#12FFFFFF")
+                        border.color: win.defaultSinkMuted ? "#80F87171" : "#1AFFFFFF"
+                        border.width: 1
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: win.defaultSinkMuted ? "🔇" : "🔊"
+                            font.pixelSize: 11
+                        }
+
+                        MouseArea {
+                            id: audioMuteArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: win.toggleAudioMute()
+                        }
+
+                        ToolTip.visible: audioMuteArea.containsMouse
+                        ToolTip.delay: 400
+                        ToolTip.text: win.defaultSinkMuted ? "Unmute audio output" : "Mute audio output"
+                    }
+
+                    Flow {
+                        id: quickAudioFlow
+                        Layout.fillWidth: true
+                        spacing: 5
+
+                        Repeater {
+                            model: quickSinksModel
+                            delegate: Rectangle {
+                                required property string sinkName
+                                required property string label
+                                required property bool active
+
+                                height: 22
+                                width: Math.min(136, Math.max(44, pillContent.implicitWidth + 14))
+                                radius: 6
+                                color: active
+                                    ? "#3338BDF8"
+                                    : (pillArea.containsMouse ? "#22FFFFFF" : "#12FFFFFF")
+                                border.color: active ? "#8038BDF8" : "#1AFFFFFF"
+                                border.width: 1
+
+                                Row {
+                                    id: pillContent
+                                    anchors.centerIn: parent
+                                    spacing: 5
+
+                                    Rectangle {
+                                        visible: active
+                                        width: 5
+                                        height: 5
+                                        radius: 2.5
+                                        color: win.defaultSinkMuted ? "#F87171" : "#34D399"
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    Text {
+                                        text: label
+                                        color: active ? "#E0F2FE" : "#D1D5DB"
+                                        font.pixelSize: 10
+                                        font.weight: active ? Font.DemiBold : Font.Medium
+                                        elide: Text.ElideRight
+                                        width: Math.min(implicitWidth, 112)
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: pillArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: win.selectAudioSink(sinkName)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Expanded Minimalist Config + LG C6 Status Drawer ---
+            ColumnLayout {
+                visible: win.expanded
+                Layout.fillWidth: true
+                spacing: 10
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 1
+                    color: "#1AFFFFFF"
+                }
+
+                // --- LG C6 & Display Status Card ---
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: statusCol.implicitHeight + 14
+                    radius: 9
+                    color: "#12FFFFFF"
+                    border.color: "#1AFFFFFF"
+                    border.width: 1
+
+                    ColumnLayout {
+                        id: statusCol
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        spacing: 4
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Rectangle {
+                                width: 7
+                                height: 7
+                                radius: 3.5
+                                color: win.tvConnected ? "#34D399" : "#F59E0B"
+                            }
+
+                            Text {
+                                text: "LG C6 OLED"
+                                color: "#F3F4F6"
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                                Layout.fillWidth: true
+                            }
+
+                            Text {
+                                text: win.tvConnected ? "Connected" : "Offline"
+                                color: win.tvConnected ? "#6EE7B7" : "#FCD34D"
+                                font.pixelSize: 10
+                                font.weight: Font.Medium
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Text {
+                                text: (win.tvIp ? win.tvIp + " · " : "") + win.formatAppId(win.currentAppId)
+                                color: "#9CA3AF"
+                                font.pixelSize: 10
+                                Layout.fillWidth: true
+                            }
+                        }
+
+                        Text {
+                            visible: win.displaySummary.length > 0
+                            text: win.displaySummary
+                            color: "#D1D5DB"
+                            font.pixelSize: 10
+                            Layout.fillWidth: true
+                        }
+                    }
+                }
+
+                // --- Dimming Slider ---
+                Item {
+                    Layout.fillWidth: true
+                    implicitHeight: dimCol.implicitHeight
+
+                    HoverHandler {
+                        id: dimAreaHover
+                        onHoveredChanged: {
+                            if (!hovered && !dimSlider.first.pressed && !dimSlider.second.pressed) {
+                                win.httpGet("/preview-dim?active=0", null);
+                            }
+                        }
+                    }
+
+                    ColumnLayout {
+                        id: dimCol
+                        anchors.fill: parent
+                        spacing: 4
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text {
+                                text: "Brightness"
+                                color: "#9CA3AF"
+                                font.pixelSize: 11
+                                Layout.fillWidth: true
+                            }
+                            Text {
+                                text: "Dimmed " + win.dimPercent + "%"
+                                color: dimSlider.first.pressed ? "#7DD3FC" : "#D1D5DB"
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                text: "·"
+                                color: "#6B7280"
+                                font.pixelSize: 11
+                            }
+                            Text {
+                                text: "Normal " + (win.normalBrightness >= 0 ? win.normalBrightness + "%" : "—")
+                                color: dimSlider.second.pressed ? "#7DD3FC" : "#F3F4F6"
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                            }
+                        }
+
+                        // Left handle: brightness while parked. Right handle: KDE's normal
+                        // brightness (the Plasma brightness setting).
+                        RangeSlider {
+                            id: dimSlider
+                            Layout.fillWidth: true
+                            from: 0
+                            to: 100
+                            stepSize: 1
+                            snapMode: RangeSlider.SnapAlways
+                            enabled: win.normalBrightness >= 0
+
+                            function sync() {
+                                if (first.pressed || second.pressed) return;
+                                var hi = win.normalBrightness >= 0 ? win.normalBrightness : 100;
+                                setValues(Math.min(win.dimPercent, hi), hi);
+                            }
+                            Component.onCompleted: sync()
+                            Connections {
+                                target: win
+                                function onDimPercentChanged() { dimSlider.sync(); }
+                                function onNormalBrightnessChanged() { dimSlider.sync(); }
+                            }
+
+                            first.onMoved: {
+                                win.dimPercent = Math.round(first.value);
+                                dimDebounce.restart();
+                            }
+                            second.onMoved: {
+                                win.normalBrightness = Math.round(second.value);
+                                // Normal dragged below the dimmed level pushes it down too.
+                                if (win.dimPercent > win.normalBrightness) {
+                                    win.dimPercent = win.normalBrightness;
+                                    dimDebounce.restart();
+                                }
+                                normalDebounce.restart();
+                            }
+                            first.onPressedChanged: {
+                                if (!first.pressed && !dimAreaHover.hovered) {
+                                    win.httpGet("/preview-dim?active=0", null);
+                                }
+                            }
+                            second.onPressedChanged: {
+                                if (!second.pressed && !dimAreaHover.hovered) {
+                                    win.httpGet("/preview-dim?active=0", null);
+                                }
+                            }
+
+                            background: Rectangle {
+                                x: dimSlider.leftPadding
+                                y: dimSlider.topPadding + dimSlider.availableHeight / 2 - height / 2
+                                implicitWidth: 200
+                                implicitHeight: 4
+                                width: dimSlider.availableWidth
+                                height: implicitHeight
+                                radius: 2
+                                color: "#26FFFFFF"
+
+                                // Span between the dimmed and normal levels.
+                                Rectangle {
+                                    x: dimSlider.first.visualPosition * parent.width
+                                    width: (dimSlider.second.visualPosition - dimSlider.first.visualPosition) * parent.width
+                                    height: parent.height
+                                    color: "#38BDF8"
+                                    radius: 2
+                                }
+                            }
+
+                            // Dimmed: hollow dark handle.
+                            first.handle: Rectangle {
+                                x: dimSlider.leftPadding + dimSlider.first.visualPosition * (dimSlider.availableWidth - width)
+                                y: dimSlider.topPadding + dimSlider.availableHeight / 2 - height / 2
+                                implicitWidth: 14
+                                implicitHeight: 14
+                                radius: 7
+                                color: dimSlider.first.pressed ? "#0C4A6E" : "#111318"
+                                border.color: "#38BDF8"
+                                border.width: 2
+                            }
+
+                            // Normal: bright filled handle.
+                            second.handle: Rectangle {
+                                x: dimSlider.leftPadding + dimSlider.second.visualPosition * (dimSlider.availableWidth - width)
+                                y: dimSlider.topPadding + dimSlider.availableHeight / 2 - height / 2
+                                implicitWidth: 14
+                                implicitHeight: 14
+                                radius: 7
+                                color: dimSlider.second.pressed ? "#BAE6FD" : "#F8FAFC"
+                                border.color: "#38BDF8"
+                                border.width: 2
+                            }
+                        }
+                    }
+                }
+
+                // --- TV Volume & Mute ---
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    opacity: win.tvConnected ? 1.0 : 0.45
+
+                    Rectangle {
+                        width: 24
+                        height: 24
+                        radius: 6
+                        color: win.tvMuted ? "#33F87171" : (muteArea.containsMouse ? "#22FFFFFF" : "#12FFFFFF")
+                        border.color: win.tvMuted ? "#80F87171" : "#18FFFFFF"
+                        border.width: 1
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: win.tvMuted ? "🔇" : "🔊"
+                            font.pixelSize: 11
+                        }
+
+                        MouseArea {
+                            id: muteArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            enabled: win.tvConnected
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                win.tvMuted = !win.tvMuted;
+                                win.httpGet("/tv/mute?muted=" + (win.tvMuted ? "1" : "0"), null);
+                            }
+                        }
+                    }
+
+                    Slider {
+                        id: volSlider
+                        Layout.fillWidth: true
+                        from: 0
+                        to: 100
+                        stepSize: 1
+                        value: win.tvVolume
+                        enabled: win.tvConnected
+                        onMoved: {
+                            win.tvVolume = Math.round(value);
+                            volDebounce.restart();
+                        }
+
+                        background: Rectangle {
+                            x: volSlider.leftPadding
+                            y: volSlider.topPadding + volSlider.availableHeight / 2 - height / 2
+                            implicitWidth: 130
+                            implicitHeight: 4
+                            width: volSlider.availableWidth
+                            height: implicitHeight
+                            radius: 2
+                            color: "#26FFFFFF"
+
+                            Rectangle {
+                                width: volSlider.visualPosition * parent.width
+                                height: parent.height
+                                color: "#F59E0B"
+                                radius: 2
+                            }
+                        }
+
+                        handle: Rectangle {
+                            x: volSlider.leftPadding + volSlider.visualPosition * (volSlider.availableWidth - width)
+                            y: volSlider.topPadding + volSlider.availableHeight / 2 - height / 2
+                            implicitWidth: 13
+                            implicitHeight: 13
+                            radius: 6.5
+                            color: volSlider.pressed ? "#FDE68A" : "#F8FAFC"
+                            border.color: "#F59E0B"
+                            border.width: 2
+                        }
+                    }
+
+                    Text {
+                        text: win.hasVolume ? ("Vol " + win.tvVolume) : "Vol —"
+                        color: "#FCD34D"
+                        font.pixelSize: 11
+                        font.weight: Font.Medium
+                        Layout.preferredWidth: 42
+                        horizontalAlignment: Text.AlignRight
+                    }
+                }
+
+                // --- Idle OLED Screen-Off Selector ---
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Text {
+                        text: "Idle Off"
+                        color: "#9CA3AF"
+                        font.pixelSize: 11
+                        Layout.preferredWidth: 44
+                    }
+
+                    Repeater {
+                        model: [
+                            { label: "Off", secs: 0 },
+                            { label: "3m", secs: 180 },
+                            { label: "5m", secs: 300 },
+                            { label: "10m", secs: 600 },
+                            { label: "15m", secs: 900 }
+                        ]
+                        delegate: Rectangle {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            height: 22
+                            radius: 6
+                            color: win.idleSeconds === modelData.secs ? "#3338BDF8" : (idleArea.containsMouse ? "#1FFFFFFF" : "#12FFFFFF")
+                            border.color: win.idleSeconds === modelData.secs ? "#8038BDF8" : "#18FFFFFF"
+                            border.width: 1
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData.label
+                                color: win.idleSeconds === modelData.secs ? "#7DD3FC" : "#D1D5DB"
+                                font.pixelSize: 10
+                                font.weight: Font.Medium
+                            }
+
+                            MouseArea {
+                                id: idleArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    win.idleSeconds = modelData.secs;
+                                    win.applyConfig({ "idle_screen_off_s": modelData.secs });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // --- Lumitron Screen Mirror: hide this HUD while selecting ---
+                RowLayout {
+                    visible: win.screenAvailable
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Text {
+                        text: "Screen select hides HUD"
+                        color: "#9CA3AF"
+                        font.pixelSize: 11
+                        Layout.fillWidth: true
+                    }
+
+                    Rectangle {
+                        width: 34
+                        height: 18
+                        radius: 9
+                        color: win.screenDismissHud ? "#3338BDF8" : "#12FFFFFF"
+                        border.color: win.screenDismissHud ? "#8038BDF8" : "#28FFFFFF"
+                        border.width: 1
+
+                        Rectangle {
+                            width: 12
+                            height: 12
+                            radius: 6
+                            y: 3
+                            x: win.screenDismissHud ? parent.width - width - 3 : 3
+                            color: win.screenDismissHud ? "#7DD3FC" : "#6B7280"
+                            Behavior on x { NumberAnimation { duration: 120 } }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                win.screenDismissHud = !win.screenDismissHud;
+                                win.applyConfig({ "screen_dismiss_hud": win.screenDismissHud ? 1 : 0 });
+                            }
+                        }
+                    }
+                }
+
+                // --- PC Audio Outputs (Quick-Switch Selection & Short Names) ---
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: audioSettingsCol.implicitHeight + 16
+                    radius: 9
+                    color: "#12FFFFFF"
+                    border.color: "#1AFFFFFF"
+                    border.width: 1
+
+                    ColumnLayout {
+                        id: audioSettingsCol
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.margins: 8
+                        spacing: 6
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Text {
+                                text: "Audio Outputs"
+                                color: "#F3F4F6"
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                                Layout.fillWidth: true
+                            }
+
+                            Text {
+                                text: "Pin · Short name"
+                                color: "#6B7280"
+                                font.pixelSize: 9
+                            }
+                        }
+
+                        Text {
+                            visible: audioSinksModel.count === 0
+                            text: "No PipeWire audio outputs detected"
+                            color: "#6B7280"
+                            font.pixelSize: 10
+                            Layout.fillWidth: true
+                        }
+
+                        Flickable {
+                            visible: audioSinksModel.count > 0
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Math.min(audioListCol.implicitHeight, 136)
+                            contentWidth: width
+                            contentHeight: audioListCol.implicitHeight
+                            clip: true
+                            boundsBehavior: Flickable.StopAtBounds
+                            interactive: contentHeight > height
+
+                            ColumnLayout {
+                                id: audioListCol
+                                width: parent.width
+                                spacing: 5
+
+                                Repeater {
+                                    model: audioSinksModel
+                                    delegate: RowLayout {
+                                        required property string sinkName
+                                        required property string description
+                                        required property string defaultLabel
+                                        required property string customLabel
+                                        required property bool selected
+                                        required property bool active
+
+                                        Layout.fillWidth: true
+                                        spacing: 6
+
+                                        // Pin-to-popup checkbox
+                                        Rectangle {
+                                            width: 18
+                                            height: 18
+                                            radius: 5
+                                            color: selected
+                                                ? "#3338BDF8"
+                                                : (pinArea.containsMouse ? "#22FFFFFF" : "#10FFFFFF")
+                                            border.color: selected ? "#8038BDF8" : "#30FFFFFF"
+                                            border.width: 1
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                visible: selected
+                                                text: "✓"
+                                                color: "#7DD3FC"
+                                                font.pixelSize: 11
+                                                font.bold: true
+                                            }
+
+                                            MouseArea {
+                                                id: pinArea
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: win.toggleAudioPin(sinkName, !selected)
+                                            }
+                                        }
+
+                                        // Clickable device name (also switches active output)
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            implicitHeight: 22
+                                            radius: 5
+                                            color: devArea.containsMouse ? "#18FFFFFF" : "transparent"
+
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 4
+                                                anchors.rightMargin: 4
+                                                spacing: 5
+
+                                                Rectangle {
+                                                    width: 6
+                                                    height: 6
+                                                    radius: 3
+                                                    color: active ? "#34D399" : "#4B5563"
+                                                }
+
+                                                Text {
+                                                    id: devLabel
+                                                    text: description
+                                                    color: active ? "#6EE7B7" : "#D1D5DB"
+                                                    font.pixelSize: 10
+                                                    font.weight: active ? Font.Medium : Font.Normal
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+                                            }
+
+                                            MouseArea {
+                                                id: devArea
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: win.selectAudioSink(sinkName)
+                                            }
+
+                                            ToolTip.visible: devArea.containsMouse && devLabel.truncated
+                                            ToolTip.delay: 400
+                                            ToolTip.text: description
+                                        }
+
+                                        // Custom short name input
+                                        TextField {
+                                            id: nameField
+                                            Layout.preferredWidth: 100
+                                            implicitHeight: 22
+                                            text: customLabel
+                                            placeholderText: defaultLabel
+                                            placeholderTextColor: "#6B7280"
+                                            color: "#F3F4F6"
+                                            selectionColor: "#4D38BDF8"
+                                            selectedTextColor: "#F8FAFC"
+                                            font.pixelSize: 10
+                                            leftPadding: 6
+                                            rightPadding: 6
+                                            topPadding: 2
+                                            bottomPadding: 2
+                                            selectByMouse: true
+                                            maximumLength: 24
+
+                                            background: Rectangle {
+                                                radius: 5
+                                                color: nameField.activeFocus ? "#30000000" : "#1C000000"
+                                                border.color: nameField.activeFocus ? "#8038BDF8" : "#26FFFFFF"
+                                                border.width: 1
+                                            }
+
+                                            Timer {
+                                                id: labelSaveTimer
+                                                interval: 450
+                                                repeat: false
+                                                onTriggered: win.saveAudioLabel(sinkName, nameField.text)
+                                            }
+
+                                            onTextEdited: labelSaveTimer.restart()
+
+                                            onAccepted: {
+                                                labelSaveTimer.stop();
+                                                win.saveAudioLabel(sinkName, text);
+                                                nameField.focus = false;
+                                            }
+
+                                            onActiveFocusChanged: {
+                                                if (activeFocus) {
+                                                    win.editingSinkName = sinkName;
+                                                    win.requestActivate();
+                                                } else {
+                                                    if (win.editingSinkName === sinkName) {
+                                                        win.editingSinkName = "";
+                                                    }
+                                                    if (labelSaveTimer.running) {
+                                                        labelSaveTimer.stop();
+                                                    }
+                                                    win.saveAudioLabel(sinkName, text);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // --- Footer: TV Standby Button ---
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Text {
+                        text: "Click corner → TV Standby"
+                        color: "#6B7280"
+                        font.pixelSize: 10
+                        Layout.fillWidth: true
+                    }
+
+                    Rectangle {
+                        height: 24
+                        width: 92
+                        radius: 6
+                        color: standbyArea.containsMouse ? "#33F87171" : "#18F87171"
+                        border.color: "#4DF87171"
+                        border.width: 1
+                        opacity: win.tvConnected ? 1.0 : 0.45
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "⏻ Standby"
+                            color: "#FCA5A5"
+                            font.pixelSize: 10
+                            font.weight: Font.Medium
+                        }
+
+                        MouseArea {
+                            id: standbyArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            enabled: win.tvConnected
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                win.httpGet("/tv/standby", null);
+                                win.setExpanded(false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -13,6 +13,10 @@ dependencies = [
     "websockets>=17.4",
 ]
 
+[project.optional-dependencies]
+# PySide6 QML host (lumitron_host.ui.pyside_host): the Windows UI path, opt-in on Linux.
+ui = ["PySide6-Essentials>=6.8,<7"]
+
 [project.urls]
 Homepage = "https://github.com/tjedwards/lumitron"
 Repository = "https://github.com/tjedwards/lumitron"

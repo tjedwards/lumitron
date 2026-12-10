@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from . import ui
 from .config import DEFAULT_CONFIG_PATH, AppConfig
 from .daemon import LGC6Daemon
 from .displays import available_backends, resolve_backend_name
@@ -250,8 +251,7 @@ def _lumitron_ui_direct() -> int:
     if subprocess.run(["systemctl", "--user", "is-active", "--quiet", LUMITRON_UI_UNIT]).returncode == 0:
         print("The Lumitron Manager is already open (the daemon is not running, so it cannot be raised).")
         return 0
-    r = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit={LUMITRON_UI_UNIT}",
-                        "qml6", str(LUMITRON_UI_QML)])
+    r = subprocess.run(ui.systemd_unit_argv(LUMITRON_UI_UNIT, "manager"))
     return 0 if r.returncode == 0 else 1
 
 

@@ -20,13 +20,13 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from . import ui
 from .config import CONFIG_DIR, ScreenConfig
 
 logger = logging.getLogger("lumitron_host.screen")
 
 _HERE = Path(__file__).resolve().parent
 WORKER_PATH = _HERE / "screen_worker.py"
-OVERLAY_QML = _HERE / "screen_overlay.qml"
 TOKEN_PATH = CONFIG_DIR / "screen_restore_token"
 
 SAMPLERS = ("linear", "detail", "sharp", "pixel", "outline")
@@ -286,7 +286,7 @@ class ScreenMirror:
         await self._suspend_dim()
         await self._kill_overlay()
         self._overlay = await asyncio.create_subprocess_exec(
-            "qml6", str(OVERLAY_QML),
+            *ui.qml_argv("overlay"),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )

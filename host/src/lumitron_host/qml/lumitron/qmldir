@@ -3,6 +3,7 @@ singleton Store Store.qml
 Badge Badge.qml
 BrightnessSlider BrightnessSlider.qml
 Card Card.qml
+CornerHud CornerHud.qml
 ClockSettings ClockSettings.qml
 ColorPickerPopup ColorPickerPopup.qml
 Hint Hint.qml
@@ -10,6 +11,7 @@ Pill Pill.qml
 SceneInspector SceneInspector.qml
 SceneThumb SceneThumb.qml
 SceneTile SceneTile.qml
+ScreenSelector ScreenSelector.qml
 SectionLabel SectionLabel.qml
 SegmentedChoice SegmentedChoice.qml
 SettingsTab SettingsTab.qml
