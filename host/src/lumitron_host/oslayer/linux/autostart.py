@@ -31,7 +31,9 @@ class SystemdUserAutostart(Autostart):
         return self.unit_path
 
     def enable(self, start_now: bool = True) -> str:
-        """daemon-reload, then enable (and start) the unit. ``install_unit()`` first."""
+        """Install the unit if it isn't yet, daemon-reload, then enable (and start) it."""
+        if self.unit_source is not None and not self.unit_path.exists():
+            self.install_unit()
         self._run(["systemctl", "--user", "daemon-reload"], check=True)
         if start_now:
             self._run(["systemctl", "--user", "enable", "--now", SERVICE_NAME], check=True)

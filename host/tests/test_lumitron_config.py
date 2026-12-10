@@ -1,6 +1,7 @@
 """lumitron_config: validators, push compiler, legacy keys, settings/clock patches, store."""
 
 import json
+import os
 import shutil
 import stat
 import tempfile
@@ -178,7 +179,8 @@ class Files(unittest.TestCase):
         self.assertEqual(store.load_writable(), {})
         sha = store.write({"a": 1})
         self.assertEqual(store.sha(), sha)
-        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        if os.name == "posix":  # Windows has no POSIX modes
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         self.assertEqual(store.load_writable(), {"a": 1})
         self.assertEqual([p.name for p in self.dir.iterdir()], ["lumitron.json"])
         self.path.write_text("{oops")

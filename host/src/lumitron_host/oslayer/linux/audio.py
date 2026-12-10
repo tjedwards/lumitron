@@ -42,6 +42,8 @@ def derive_default_label(sink: dict[str, Any]) -> str:
 class AudioManager:
     """Async PipeWire/PulseAudio sink lister and switcher backed by pactl."""
 
+    available = True
+
     async def _run_pactl(self, *args: str) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
             "pactl",

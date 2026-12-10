@@ -13,7 +13,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 from lumitron_host import webos
-from lumitron_host.oslayer.linux import mouse  # stdlib-only at import; the evdev tests are Linux-only
+
+if sys.platform.startswith("linux"):
+    from lumitron_host.oslayer.linux import mouse  # the evdev tests (PointerActivity) are Linux-only
 from lumitron_host.config import TVConfig
 from lumitron_host.daemon import LGC6Daemon
 from lumitron_host.webos import tv_power_going_down, wake_and_wait

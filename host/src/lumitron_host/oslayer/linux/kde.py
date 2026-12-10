@@ -266,6 +266,8 @@ class DisplayManager:
 class PowerInhibitor:
     """Async sleep & screensaver inhibitor across PowerDevil, ScreenSaver, and systemd-logind."""
 
+    supported = True
+
     def __init__(
         self,
         corner_cfg: CornerConfig,

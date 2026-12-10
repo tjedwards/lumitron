@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,29 +39,6 @@ if TYPE_CHECKING:
     from ...config import CornerConfig, MouseConfig
     from .session import LinuxBuses
 
-_registered = False
-
-
-def _register_adapters() -> None:
-    """The moved Linux modules keep their classes as they were; declare which interface each implements."""
-    global _registered
-    if _registered:
-        return
-    from .audio import AudioManager
-    from .bluetooth import BluetoothManager
-    from .kde import DisplayManager, PowerInhibitor
-    from .mouse import MouseTracker
-    from .wayland_idle import WaylandIdleMonitor
-
-    AudioBackend.register(AudioManager)
-    BluetoothBackend.register(BluetoothManager)
-    DesktopDimmer.register(DisplayManager)
-    KeepAwake.register(PowerInhibitor)
-    PointerTracker.register(MouseTracker)
-    IdleMonitor.register(WaylandIdleMonitor)
-    _registered = True
-
-
 class LinuxLayer(OsLayer):
     name = "linux"
     caps = Capabilities(
@@ -84,7 +62,7 @@ class LinuxLayer(OsLayer):
         self._paths = HomePaths()
         self._lan = ProcArpLan()
         self._buses: LinuxBuses | None = None
-        self._bt_managers: list[Any] = []
+        self._bt_managers: weakref.WeakSet[Any] = weakref.WeakSet()
 
     # -- shared resources
 
@@ -140,8 +118,9 @@ class LinuxLayer(OsLayer):
     def idle_monitor(
         self, timeout_ms: int, on_idle: NoArgHandler, on_resume: NoArgHandler, poll_interval_s: float = 1.0
     ) -> IdleMonitor:
-        _register_adapters()
         from .wayland_idle import WaylandIdleMonitor
+
+        IdleMonitor.register(WaylandIdleMonitor)
 
         return WaylandIdleMonitor(timeout_ms=timeout_ms, on_idle=on_idle, on_resume=on_resume)
 
@@ -150,8 +129,9 @@ class LinuxLayer(OsLayer):
 
     def keep_awake(self, corner_cfg: CornerConfig) -> KeepAwake:
         """Uses the daemon's buses once ``start()`` ran; before that it connects (and owns) its own."""
-        _register_adapters()
         from .kde import PowerInhibitor
+
+        KeepAwake.register(PowerInhibitor)
 
         b = self._buses
         return PowerInhibitor(
@@ -161,8 +141,9 @@ class LinuxLayer(OsLayer):
         )
 
     def pointer_tracker(self, mouse_cfg: MouseConfig) -> PointerTracker:
-        _register_adapters()
         from .mouse import MouseTracker
+
+        PointerTracker.register(MouseTracker)
 
         return MouseTracker(mouse_cfg)
 
@@ -172,25 +153,28 @@ class LinuxLayer(OsLayer):
         return await wait_for_pointer_activity(min_travel)
 
     def display_dimmer(self, dim_percent: int = 30) -> DesktopDimmer:
-        _register_adapters()
         from .kde import DisplayManager
+
+        DesktopDimmer.register(DisplayManager)
 
         return DisplayManager(dim_percent)
 
     def audio(self) -> AudioBackend:
-        _register_adapters()
         from .audio import AudioManager
+
+        AudioBackend.register(AudioManager)
 
         return AudioManager()
 
     def bluetooth(self) -> BluetoothBackend:
         """Gets the shared system bus when ``start()`` runs (until then it connects per call)."""
-        _register_adapters()
         from .bluetooth import BluetoothManager
+
+        BluetoothBackend.register(BluetoothManager)
 
         b = self._buses
         mgr = BluetoothManager(b.system_bus if b is not None else None)
-        self._bt_managers.append(mgr)
+        self._bt_managers.add(mgr)
         return mgr
 
     def notifier(self) -> Notifier:

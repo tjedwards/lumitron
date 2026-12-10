@@ -431,6 +431,11 @@ class LGC6Daemon:
     async def _set_mouse_streaming(self, want: bool) -> None:
         """Lumitron selection changed to / away from the mouse scene.
         Not saved to config.toml: the selection (lumitron.json) is the persisted state."""
+        if want and not self.os.caps.pointer:  # else NotImplementedError on every controller tick
+            if not getattr(self, "_mouse_unsupported_logged", False):
+                logger.info("Mouse streaming is not supported on %s; skipping", self.os.name)
+                self._mouse_unsupported_logged = True
+            return
         await self.mouse_tracker.set_enabled(want)
 
     async def _on_screen_select_start(self) -> None:

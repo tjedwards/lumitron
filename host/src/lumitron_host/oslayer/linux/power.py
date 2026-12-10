@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 
 from dbus_fast import Message, MessageType
 
@@ -60,9 +61,11 @@ class FdDelayLock(DelayLock):
     def __init__(self, fd: int, what: str):
         self.fd: int | None = fd
         self.what = what
+        self._lock = threading.Lock()
 
     def release(self) -> None:
-        fd, self.fd = self.fd, None
+        with self._lock:
+            fd, self.fd = self.fd, None
         if fd is not None:
             try:
                 os.close(fd)

@@ -14,7 +14,6 @@ Shared plan for wave D (from the G2b review):
 
 from __future__ import annotations
 
-from ..base import DelayKind, DelayLock
 from ..null import (
     NullAutostart,
     NullDisplayState,
@@ -36,9 +35,6 @@ class Win32PowerEvents(NullPowerEvents):
     no SIGTERM follows). ``acquire_delay("shutdown")`` -> ``ShutdownBlockReasonCreate`` /
     ``ShutdownBlockReasonDestroy`` (marshalled to the window thread); ``acquire_delay("sleep")`` -> None
     (Windows has no sleep delay; PBT_APMSUSPEND allows ~2 s inside the window procedure)."""
-
-    async def acquire_delay(self, kind: DelayKind, why: str) -> DelayLock | None:
-        return None
 
 
 class Win32SessionLockMonitor(NullLockMonitor):

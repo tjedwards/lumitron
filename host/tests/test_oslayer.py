@@ -353,6 +353,9 @@ class LinuxFactories(unittest.TestCase):
         for obj, cls, iface in pairs:
             self.assertIsInstance(obj, cls)
             self.assertIsInstance(obj, iface)
+        # registered (not subclassed) adapters still carry the interface flags
+        self.assertTrue(pairs[3][0].available)
+        self.assertTrue(pairs[1][0].supported and pairs[5][0].supported)
 
     def test_stop_handler_uses_add_signal_handler(self):
         loop = mock.Mock()

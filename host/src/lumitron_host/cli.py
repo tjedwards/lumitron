@@ -605,7 +605,7 @@ def _run_install(cfg: AppConfig, start_now: bool = True) -> int:
     print(f"Linked {LOCAL_BIN} -> {VENV_BIN}")
 
     # 3. Install systemd user service
-    unit_dst = autostart.install_unit()  # type: ignore[attr-defined]  # Linux: SystemdUserAutostart
+    unit_dst = autostart.install_unit()  # Linux-only step (SystemdUserAutostart); enable() reloads + enables
     print(f"Installed systemd unit: {unit_dst}")
 
     # 3b. Lumitron Manager launcher (app menu entry; bind a KDE global shortcut to it)

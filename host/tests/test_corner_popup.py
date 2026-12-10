@@ -59,6 +59,7 @@ class StderrDrain(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(d._popup_stderr_task, 5)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "XDG .desktop launcher (Linux)")
 class Launcher(unittest.TestCase):
     def test_desktop_entry_gets_an_absolute_exec(self) -> None:
         src = PROJECT_ROOT / LUMITRON_DESKTOP

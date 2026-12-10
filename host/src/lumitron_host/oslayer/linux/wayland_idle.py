@@ -25,6 +25,8 @@ def _wl_msg(obj_id: int, opcode: int, payload: bytes = b"") -> bytes:
 class WaylandIdleMonitor:
     """Watches KWin's ext_idle_notifier_v1 for instant, inhibitor-aware idle/resume events."""
 
+    supported = True
+
     def __init__(
         self,
         timeout_ms: int,
