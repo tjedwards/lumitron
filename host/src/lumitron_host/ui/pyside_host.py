@@ -37,15 +37,19 @@ def _split_args(argv: Sequence[str]) -> tuple[str, list[str], int | None]:
     return window, rest, check_ms
 
 
-def _exclude_from_capture(win: Any) -> None:
+def _exclude_from_capture(win: Any, platform_name: str) -> None:
     """Keep the selector out of screen captures. Windows only, and only from the owning process."""
-    if sys.platform != "win32":
-        return  # KDE: screen.py's KWin script does it for the qml6 layer-shell surface
+    if sys.platform != "win32" or platform_name != "windows":
+        return  # KDE: screen.py's KWin script does it for the qml6 layer-shell surface; offscreen: nothing to hide
     import ctypes
+    from ctypes import wintypes
 
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
+    user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
     hwnd = int(win.winId())
-    if not ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
-        print(f"SetWindowDisplayAffinity failed (error {ctypes.GetLastError()})", file=sys.stderr)
+    if hwnd and not user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
+        print(f"SetWindowDisplayAffinity failed (error {ctypes.get_last_error()})", file=sys.stderr)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -60,14 +64,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"PySide6 is not installed ({e}); install the ui extra: uv sync --extra ui", file=sys.stderr)
         return 2
 
-    import os
-
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     # argv[0] stays first so Qt never takes a QML argument for the program name.
     app = QGuiApplication([argv[0], *qml_args])
     app.setApplicationName("Lumitron")
-    if not os.environ.get("QT_QUICK_CONTROLS_STYLE"):
-        QQuickStyle.setStyle("Basic")  # native styles (Windows) refuse the customised controls
+    # Always Basic: native styles (Windows) refuse the customised controls, and a session's
+    # QT_QUICK_CONTROLS_STYLE (Plasma exports org.kde.desktop) is not bundled with PySide6.
+    QQuickStyle.setStyle("Basic")
 
     engine = QQmlApplicationEngine()
     warnings: list[str] = []
@@ -83,10 +86,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         del engine
         return 1
     root = roots[0]
-    # Tool windows may not count for quit-on-last-window-closed: quit when the root hides.
-    root.visibleChanged.connect(lambda visible: None if visible else app.quit())
+    # Tool windows may not count for quit-on-last-window-closed: quit once the root stays hidden
+    # (re-checked after a beat, so a native window re-created by a flags change does not quit).
+    def _hidden_check() -> None:
+        if not root.isVisible():
+            app.quit()
+
+    root.visibleChanged.connect(lambda visible: None if visible else QTimer.singleShot(200, _hidden_check))
     if window == "overlay":
-        _exclude_from_capture(root)
+        _exclude_from_capture(root, app.platformName())
     if check_ms is not None:
         QTimer.singleShot(max(0, check_ms), app.quit)
 

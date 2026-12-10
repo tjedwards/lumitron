@@ -128,7 +128,8 @@ class OverlaySelectAndUiTab(PanelCase):
             # First call: systemctl is-active -> 3 (inactive); second: systemd-run -> 0
             return _FakeProc(3 if argv[0] == "systemctl" else 0)
 
-        with mock.patch("lumitron_host.daemon.asyncio.create_subprocess_exec", fake_exec):
+        with mock.patch("lumitron_host.daemon.asyncio.create_subprocess_exec", fake_exec), \
+                mock.patch.dict("os.environ", {"LUMITRON_UI_HOST": "qml6"}):
             code, body = await self.http("POST", "/lumitron/ui", {"tab": "scenes"})
         self.assertEqual((code, body["action"]), (200, "spawned"))
         self.assertEqual(calls[1][-3:], ("--", "--tab", "scenes"))

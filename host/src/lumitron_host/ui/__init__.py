@@ -43,25 +43,43 @@ def host_kind() -> str:
     return "qml6" if sys.platform.startswith("linux") else "pyside"
 
 
+def _check(window: str, host: str | None) -> str:
+    if window not in WINDOWS:
+        raise ValueError(f"unknown UI window {window!r}")
+    host = host or host_kind()
+    if host not in HOSTS:
+        raise ValueError(f"unknown UI host {host!r}: expected one of {', '.join(HOSTS)}")
+    return host
+
+
 def window_path(window: str, host: str | None = None) -> Path:
     """The QML file ``host`` loads for ``window``."""
+    host = _check(window, host)
     qml6_path, pyside_path = WINDOWS[window]
-    return qml6_path if (host or host_kind()) == "qml6" else pyside_path
+    return qml6_path if host == "qml6" else pyside_path
+
+
+def _gui_python() -> str:
+    """The interpreter for the PySide6 host: pythonw.exe on Windows (no console window flash)."""
+    exe = Path(sys.executable)
+    if sys.platform == "win32" and exe.name.lower() == "python.exe":
+        windowed = exe.with_name("pythonw.exe")
+        if windowed.is_file():
+            return str(windowed)
+    return sys.executable
 
 
 def qml_argv(window: str, args: Sequence[str] = (), host: str | None = None) -> list[str]:
     """argv that opens ``window`` (``manager`` | ``corner`` | ``overlay``) with QML-side ``args``.
 
     qml6:   ``qml6 <file> [-- args...]`` (the QML reads ``Qt.application.arguments``)
-    pyside: ``<python> -m lumitron_host.ui.pyside_host <window> [args...]``
+    pyside: ``<python> -m lumitron_host.ui.pyside_host <window> [args...]`` (pythonw.exe on Windows)
     """
-    host = host or host_kind()
-    if window not in WINDOWS:
-        raise ValueError(f"unknown UI window {window!r}")
+    host = _check(window, host)
     if host == "qml6":
         argv = ["qml6", str(window_path(window, host))]
         return argv + ["--", *args] if args else argv
-    return [sys.executable, "-m", "lumitron_host.ui.pyside_host", window, *args]
+    return [_gui_python(), "-m", "lumitron_host.ui.pyside_host", window, *args]
 
 
 def systemd_unit_argv(unit: str, window: str, args: Sequence[str] = (), host: str | None = None) -> list[str]:

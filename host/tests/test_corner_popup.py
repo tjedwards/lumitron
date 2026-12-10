@@ -50,7 +50,8 @@ class StderrDrain(unittest.IsolatedAsyncioTestCase):
         d._popup_hide_task = None
         d._popup_proc = None
         d._popup_stderr_task = None
-        with mock.patch("lumitron_host.daemon.asyncio.create_subprocess_exec", fake_exec):
+        with mock.patch("lumitron_host.daemon.asyncio.create_subprocess_exec", fake_exec), \
+                mock.patch.dict("os.environ", {"LUMITRON_UI_HOST": "qml6"}):
             await d._show_corner_popup()
         self.assertEqual(launched[0][0], "qml6")
         self.assertTrue(launched[0][1].endswith("corner_popup.qml"))

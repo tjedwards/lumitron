@@ -686,9 +686,9 @@ class LGC6Daemon:
             self._popup_hide_task = None
         if self._popup_proc is not None and self._popup_proc.returncode is None:
             return
-        if not ui.window_path("corner").exists():
-            return
         try:
+            if not ui.window_path("corner").exists():
+                return
             self._popup_proc = await asyncio.create_subprocess_exec(
                 *ui.qml_argv("corner"),
                 stdout=asyncio.subprocess.DEVNULL,
