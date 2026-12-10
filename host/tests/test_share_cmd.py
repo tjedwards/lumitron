@@ -79,6 +79,8 @@ class Cli(unittest.TestCase):
         self.assertIn("xdg-mime not found", msg)
         self.assertIn("Exec=/home/u/.local/bin/lumitron share open -- %u\n", text)
         self.assertIn("MimeType=x-scheme-handler/lumitron;\n", text)
+        spaced = share_cmd.handler_desktop_entry(Path('/home/a b/bin/lumi"tron'))
+        self.assertIn('Exec="/home/a b/bin/lumi\\"tron" share open -- %u\n', spaced)
 
     def test_send_text_rejects_bad_code_before_any_io(self):
         with mock.patch("lumitron_host.cli._daemon_lumitron") as d:

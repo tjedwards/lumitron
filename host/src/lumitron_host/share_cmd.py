@@ -4,6 +4,7 @@
     lumitron share send <code-or-link>        (via the daemon if it runs, else straight to the panel)
     lumitron share open lumitron://p/<data>   (what the desktop runs when a "Send to Lumitron" link is clicked)
     lumitron share register                   (install the x-scheme-handler; `lumitron install` does it too)
+    lumitron share dismiss | replay           (the panel's corner badge off / play the last picture again)
 """
 
 from __future__ import annotations
@@ -74,6 +75,8 @@ def add_parser(sub: Any) -> None:
     o = ssub.add_parser("open", help="Handler for lumitron:// links (shows the picture, reports by notification)")
     o.add_argument("uri")
     ssub.add_parser("register", help="Register this app as the lumitron:// link handler (Linux)")
+    ssub.add_parser("dismiss", help="Turn off the panel's new-picture badge")
+    ssub.add_parser("replay", help="Play the last received picture again")
 
 
 def run(cfg: Any, args: argparse.Namespace) -> int:
@@ -88,6 +91,10 @@ def run(cfg: Any, args: argparse.Namespace) -> int:
         exe = LOCAL_BIN if LOCAL_BIN.exists() else Path(sys.argv[0]).resolve()
         print(register_handler(APPLICATIONS_DIR, exe))
         return 0
+    if cmd in ("dismiss", "replay"):
+        ok, msg = asyncio.run(_picture_action(cmd))
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
     text = " ".join(args.code) if cmd == "send" else args.uri
     ok, msg = asyncio.run(send_text(cfg, text))
     print(msg, file=sys.stdout if ok else sys.stderr)
@@ -154,6 +161,25 @@ async def _send_direct(pic: sc.Picture) -> tuple[bool, str]:
     return False, f"The panel refused it: {reply.get('error')}"
 
 
+async def _picture_action(action: str) -> tuple[bool, str]:
+    from .cli import _lumitron_host
+    from .lumitron import LumitronClient, LumitronError, load_lumitron_file
+
+    pc = load_lumitron_file().pc
+    async with LumitronClient(pc.token) as client:
+        host = await _lumitron_host(None, client, pc, None)
+        if host is None:
+            return False, "No Lumitron panel found on the LAN."
+        try:
+            r = await client.request(host, "picture", action=action)
+        except (LumitronError, OSError, TimeoutError) as e:
+            return False, f"Lumitron at {host}: {e}"
+    if r.get("ok"):
+        return True, "Badge off." if action == "dismiss" else f"Playing it again ({r.get('play_s')} s)."
+    err = r.get("error")
+    return False, "This panel's firmware has no pictures yet (update it)." if err == "unknown cmd" else f"Refused: {err}"
+
+
 def _notify(title: str, body: str) -> None:
     exe = shutil.which("notify-send")
     if exe:
@@ -162,6 +188,13 @@ def _notify(title: str, body: str) -> None:
 
 # --- link handler -----------------------------------------------------------------------------
 
+def _exec_arg(s: str) -> str:
+    """Quote one Exec= argument per the Desktop Entry spec when it needs it."""
+    if not any(c in s for c in ' \t\n"\'\\><~|&;$*?#()`'):
+        return s
+    return '"' + "".join("\\" + c if c in '"`$\\' else c for c in s) + '"'
+
+
 def handler_desktop_entry(exe: Path) -> str:
     # %u is one argument, passed without a shell; "--" stops option parsing so the URI is never a flag
     return "\n".join([
@@ -169,7 +202,7 @@ def handler_desktop_entry(exe: Path) -> str:
         "Type=Application",
         "Name=Lumitron share link",
         "Comment=Show a Lumitron share code on your panel",
-        f"Exec={exe} share open -- %u",
+        f"Exec={_exec_arg(str(exe))} share open -- %u",
         "MimeType=x-scheme-handler/lumitron;",
         "NoDisplay=true",
         "Terminal=false",
