@@ -613,6 +613,10 @@ def _run_install(cfg: AppConfig, start_now: bool = True) -> int:
     else:
         print(f"Skipping the Lumitron launcher ({desktop_src} not found)")
 
+    from .share_cmd import register_handler
+
+    print(register_handler(APPLICATIONS_DIR, LOCAL_BIN))  # lumitron:// share links
+
     old_desktop = APPLICATIONS_DIR / "lg-c6-buddy.desktop"  # pre-Lumitron launcher
     if old_desktop.exists() or old_desktop.is_symlink():
         old_desktop.unlink()
@@ -717,6 +721,10 @@ def build_parser() -> argparse.ArgumentParser:
     b_cfg = bsub.add_parser("config", help="Push ~/.config/lumitron/lumitron.json to the panel")
     b_cfg.add_argument("action", choices=["push"])
 
+    from . import share_cmd
+
+    share_cmd.add_parser(sub)
+
     sub.add_parser("daemon", help="Run the unified background daemon")
     sub.add_parser("test-corner", help="Run a 3-second self-test of corner dimming and sleep inhibition")
 
@@ -772,6 +780,10 @@ def main(argv: list[str] | None = None) -> int:
             return _run_screen(cfg, args.action, args.value)
         if args.command == "lumitron":
             return asyncio.run(_run_lumitron(cfg, args))
+        if args.command == "share":
+            from . import share_cmd
+
+            return share_cmd.run(cfg, args)
         if args.command == "pair":
             return asyncio.run(_run_pair(cfg))
         if args.command == "status":

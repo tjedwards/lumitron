@@ -1383,7 +1383,7 @@ class LGC6Daemon:
             "/lumitron/scenes": ("GET",), "/lumitron/config": ("GET", "PUT"), "/lumitron/select": ("POST",),
             "/lumitron/dim": ("POST", "DELETE"), "/lumitron/ui": ("POST",), "/lumitron/state": ("GET",),
             "/lumitron/settings": ("PUT",), "/lumitron/orientation-preview": ("POST",),
-            "/lumitron/overlay/clock": ("PUT",),
+            "/lumitron/overlay/clock": ("PUT",), "/lumitron/share": ("POST",),
         }
         if path not in routes:
             return 404, {"error": f"no such endpoint {path}"}
@@ -1396,6 +1396,10 @@ class LGC6Daemon:
                 return await b.settings_put(data)
             if path == "/lumitron/overlay/clock":
                 return await b.clock_put(data)
+            if path == "/lumitron/share":  # a share code (protocol/SHARECODE.md) -> show_picture
+                from .share_cmd import http_share
+
+                return await http_share(b, data)
             if path == "/lumitron/orientation-preview":
                 show, ix, iy = data.get("show", True), data.get("invert_x"), data.get("invert_y")
                 if not isinstance(show, bool) or any(v is not None and not isinstance(v, bool) for v in (ix, iy)):

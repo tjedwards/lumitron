@@ -126,6 +126,7 @@ ApplicationWindow {
                             item: Store.clockItem; active: Store.clockOn; inspected: Store.inspectedKey === "overlay:clock"
                             onClicked: { Store.inspectedKey = "overlay:clock"; Store.setClock(!Store.clockOn); }
                         }
+                        SharePaste { Layout.fillWidth: true; Layout.topMargin: 6 }
                     }
                 }
                 SceneInspector { Layout.preferredWidth: 276; Layout.fillHeight: true; Layout.margins: 16; Layout.leftMargin: 4 }
