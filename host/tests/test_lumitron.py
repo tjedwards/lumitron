@@ -574,6 +574,23 @@ class WithFakePanel(unittest.IsolatedAsyncioTestCase):
         finally:
             await ctl.stop()
 
+    async def test_bad_token_clears_once_the_panel_answers(self) -> None:
+        """Re-paired (or a different panel): the old "bad token" must not stay in /lumitron/state."""
+        self.panel.token = "secret"
+        ctl = self.controller({"presence": "away_idle"})
+        try:
+            await self.found(ctl)
+            t = time.monotonic()
+            await ctl._step(t)
+            self.assertIn("bad token", ctl.get_state()["error"])
+            self.panel.token = None  # the panel now accepts this PC
+            for i in range(1, 30):
+                await ctl._step(t + i * 0.25)
+            self.assertEqual(ctl.get_state()["error"], "")
+            self.assertTrue(ctl.get_state()["reported"]["online"])
+        finally:
+            await ctl.stop()
+
     async def test_reload_error_keeps_settings(self) -> None:
         ctl = self.controller({"presence": "present"}, pc={"token": "secret"})
         try:

@@ -383,6 +383,7 @@ class LumitronController(LumitronApiMixin):
                 self._switch_ended(self.switch.abort(f"state refused: {err}", sw.LOST), now)
             self._warn_once(err, "Lumitron at %s refused state: %s", self.host, err)
             return
+        self.last_error = ""  # the link works again: an old error (or another panel's "bad token") no longer applies
         if "v" in st and st["v"] not in PROTOS:  # e.g. a fixed host whose firmware was upgraded
             self._warn_once(
                 f"v {self.host} {st['v']}",
