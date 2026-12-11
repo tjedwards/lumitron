@@ -980,6 +980,14 @@ class DimmerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(dm.is_dimmed)
         self.assertEqual(fb.calls, [])  # software dimming untouched
 
+    async def test_restore_at_writes_only_the_new_level(self):
+        dm, disp, _ = self.make()
+        await dm.dim()
+        disp.calls.clear()
+        await dm.restore_at(45)  # HUD slider while dimmed: no flash of the old 70%
+        self.assertEqual(disp.calls, [("set", 45)])
+        self.assertEqual((disp.level, dm.normal_pct, dm.is_dimmed), (45, 45, False))
+
     async def test_changed_while_parked_is_kept(self):
         dm, disp, _ = self.make()
         await dm.dim()

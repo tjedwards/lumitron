@@ -17,7 +17,7 @@ sections below where they conflict.
 | B | Share codes (format below) | done |
 | C | OTA design + manifest schema, release pipeline + Pages feed + Windows installer, updater code | done |
 | D | Windows port: Win32 adapters, tray app with the daemon in-process, CI on windows-latest (screen-mirror worker, mouse scene, hot corner still to do) | in progress |
-| D | DDC/CI backend (`displays/ddcci.py`): brightness on Linux + Windows, profiles, `lumitron displays`; OMEN 27q profile is an unprobed draft | done (D2) |
+| D | DDC/CI backend (`displays/ddcci.py`): brightness on Linux + Windows, profiles, `lumitron displays`; OMEN 27q profile is an unprobed draft | done |
 | D | "Set up panel" over USB + dev `tools/provision.py` | done (D3) |
 
 ## 0. Decisions that override later sections

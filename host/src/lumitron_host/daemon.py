@@ -769,9 +769,15 @@ class LGC6Daemon:
                 val = max(0, min(100, int(query["normal_brightness"][0])))
                 # Being set from the HUD (pointer off the corner): show the real level, not
                 # the dimmed one. KDE persists brightness itself, so nothing goes in our config.
+                restore_at = getattr(self.display_mgr, "restore_at", None)
                 if self.display_mgr.is_dimmed and not self.corner_parked and not self._oled_black_active:
-                    await self.display_mgr.restore()
-                await self.display_mgr.set_brightness(val)
+                    if restore_at is not None:
+                        await restore_at(val)  # one write: no flash of the old level (DDC/CI)
+                    else:
+                        await self.display_mgr.restore()
+                        await self.display_mgr.set_brightness(val)
+                else:
+                    await self.display_mgr.set_brightness(val)
             except ValueError:
                 pass
             except Exception as e:

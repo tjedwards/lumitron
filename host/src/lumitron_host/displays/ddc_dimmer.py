@@ -122,12 +122,26 @@ class DisplayBrightnessDimmer(DesktopDimmer):
 
     @_serialized
     async def restore(self) -> None:
+        await self._restore()
+
+    @_serialized
+    async def restore_at(self, percent: int) -> None:
+        """Leave the dim straight at a new normal level (HUD slider while dimmed): one write, no flash of the old level."""
+        await self._restore(max(0, min(100, int(percent))))
+
+    async def _restore(self, target: int | None = None) -> None:
         self.blacked_out = False
         if self._via_fallback or self.fallback.blacked_out or self.fallback.is_dimmed:
             await self.fallback.restore()
             self._via_fallback = False
         parked, self._parked_pct = self._parked_pct, None
-        if parked is not None:
+        if target is not None:
+            self.normal_pct = target
+            try:
+                await self.display.set_brightness(target)
+            except Exception as e:
+                logger.warning("DDC restore failed: %s", e)
+        elif parked is not None:
             now = await self._read()
             if now is not None and abs(now - parked) > 1:
                 logger.info("DDC brightness changed to %d%% while parked (we left %d%%); keeping it", now, parked)
