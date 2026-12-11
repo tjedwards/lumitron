@@ -292,7 +292,7 @@ class NullLayer(OsLayer):
     def hot_corner(self) -> HotCorner:
         return NullHotCorner()
 
-    async def activate_window(self, caption: str) -> bool:
+    async def activate_window(self, caption: str, pid: int | None = None) -> bool:
         return False
 
 

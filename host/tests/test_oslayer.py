@@ -1,4 +1,4 @@
-"""OS layer: platform selection, the Windows stubs, the Linux adapters (mocked) and the daemon wiring."""
+"""OS layer: platform selection, what stays hidden on Windows, the Linux adapters (mocked) and the daemon wiring."""
 
 from __future__ import annotations
 
@@ -59,44 +59,24 @@ class Selection(unittest.TestCase):
         linux = oslayer.select("linux").caps
         self.assertTrue(linux.power_events and linux.screen_lock and linux.audio and linux.bluetooth)
         self.assertFalse(linux.display_state)
-        self.assertFalse(any(oslayer.select("win32").caps))  # stubs until wave D
+        win = oslayer.select("win32").caps
+        self.assertTrue(win.power_events and win.screen_lock and win.idle and win.display_state and win.keep_awake)
+        self.assertTrue(win.autostart and win.notifications and win.window_activate and win.screen_capture)
+        self.assertFalse(win.audio or win.bluetooth or win.hot_corner or win.pointer or win.delay_inhibit)
+        self.assertFalse(linux.screen_capture)  # Linux captures in screen_worker.py
         self.assertEqual(set(linux._asdict()), set(base.Capabilities._fields))
 
 
-class WindowsStubs(unittest.IsolatedAsyncioTestCase):
-    """Run anywhere: the Windows layer is stdlib-only."""
+class WindowsLayerHiddenFeatures(unittest.IsolatedAsyncioTestCase):
+    """Run anywhere: what stays unsupported on Windows (roadmap section 0). The real adapters are tested in
+    test_oslayer_windows.py against a fake Win32 API."""
 
     def setUp(self):
         self.win = oslayer.select("win32")
-        cfg = SimpleNamespace(enabled=False)
-        self.objs = {
-            "power": self.win.power_events(),
-            "lock": self.win.lock_monitor(),
-            "display": self.win.display_state(),
-            "keep": self.win.keep_awake(cfg),
-            "pointer": self.win.pointer_tracker(cfg),
-            "notify": self.win.notifier(),
-            "autostart": self.win.autostart(),
-            "lan": self.win.lan,
-            "idle": self.win.idle_monitor(1000, None, None),
-        }
 
-    async def test_queries_report_unsupported(self):
-        o = self.objs
-        await o["power"].start(None, None)
-        self.assertIsNone(await o["power"].acquire_delay("sleep", "x"))
-        self.assertIsNone(await o["power"].acquire_delay("shutdown", "x"))
-        self.assertFalse(await o["power"].is_shutting_down())
-        await o["lock"].start(None)
-        await o["display"].start(None)
-        await o["keep"].inhibit()
-        await o["keep"].uninhibit()
-        self.assertFalse(o["pointer"].get_state()["available"])
-        self.assertFalse(await self.win.wait_for_pointer_activity())
-        self.assertFalse(await o["notify"].notify("t", "b"))
-        self.assertFalse(o["autostart"].is_enabled())
-        self.assertEqual(o["lan"].neighbour_ips(), [])
-        self.assertFalse(await self.win.activate_window("Lumitron"))
+    async def test_hidden_features_report_unsupported(self):
+        cfg = SimpleNamespace(enabled=False)
+        self.assertFalse(self.win.pointer_tracker(cfg).get_state()["available"])
         self.assertEqual(await self.win.audio().list_sinks(), ([], ""))
         self.assertFalse((await self.win.bluetooth().get_state())["available"])
         dim = self.win.display_dimmer(40)
@@ -105,7 +85,7 @@ class WindowsStubs(unittest.IsolatedAsyncioTestCase):
         await dim.restore()
         self.assertEqual(await dim.get_enabled_outputs(), [])
 
-    async def test_mutations_raise_not_implemented(self):
+    async def test_hidden_mutations_raise_not_implemented(self):
         with self.assertRaises(NotImplementedError):
             await self.win.audio().set_default_sink("x")
         with self.assertRaises(NotImplementedError):
@@ -113,32 +93,9 @@ class WindowsStubs(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(NotImplementedError):
             await self.win.bluetooth().set_enabled(True)
         with self.assertRaises(NotImplementedError):
-            await self.objs["pointer"].set_enabled(True)
-        with self.assertRaises(NotImplementedError):
-            self.objs["autostart"].enable()
+            await self.win.pointer_tracker(SimpleNamespace()).set_enabled(True)
 
-    async def test_idle_stub_runs_until_stopped(self):
-        idle = self.objs["idle"]
-        task = asyncio.create_task(idle.run())
-        await asyncio.sleep(0)
-        self.assertFalse(task.done())
-        idle.stop()
-        await asyncio.wait_for(task, 1.0)
-
-    def test_stubs_name_their_win32_api(self):
-        expected = {
-            "power": "RegisterSuspendResumeNotification",
-            "lock": "WTSRegisterSessionNotification",
-            "display": "RegisterPowerSettingNotification",
-            "keep": "SetThreadExecutionState",
-            "pointer": "RegisterRawInputDevices",
-            "autostart": "CurrentVersion\\Run",
-            "lan": "GetIpNetTable2",
-            "idle": "GetLastInputInfo",
-        }
-        for key, api in expected.items():
-            self.assertIn(api, type(self.objs[key]).__doc__ or "", key)
-
+    @unittest.skipIf(sys.platform == "win32", "uses the real console handler there")
     def test_stop_handler_uses_signal_not_add_signal_handler(self):
         loop = mock.Mock()
         with mock.patch.object(signal, "signal") as sig:
@@ -194,6 +151,7 @@ class SimulatedWindowsImport(unittest.TestCase):
             sys.meta_path.insert(0, Block())
             sys.platform = "win32"
             import lumitron_host, lumitron_host.cli, lumitron_host.daemon, lumitron_host.config
+            import lumitron_host.desktop_app, lumitron_host.oslayer.windows.capture
             from lumitron_host import oslayer
             assert oslayer.current().name == "windows", oslayer.current().name
             assert "dbus_fast" not in sys.modules

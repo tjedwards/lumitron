@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -348,6 +349,11 @@ class ScreenMirror:
                 return self.get_state()
             if not self.cfg.enabled:
                 self.error = "screen mirror disabled in config"
+                return self.get_state()
+            if not sys.platform.startswith("linux"):
+                # The capture worker is GStreamer/PipeWire; the Windows worker over oslayer ScreenCapture is not
+                # written yet (roadmap section 8).
+                self.error = "the screen mirror is not supported on this OS yet"
                 return self.get_state()
             self.error = ""
             self._reselect_from_stream = self.state == "streaming"

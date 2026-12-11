@@ -1,8 +1,8 @@
 """Entry point of the frozen Windows app (PyInstaller, `Lumitron.exe`). See RELEASING.md.
 
-    Lumitron.exe                       the desktop app (today: the Manager window; the tray + daemon come with the
-                                       Windows port, wave D). Holds the single-instance mutex and runs a scheduled
-                                       update before anything else starts.
+    Lumitron.exe                       the desktop app: tray icon + the daemon in-process (lumitron_host.desktop_app).
+                                       Holds the single-instance mutex and runs a scheduled update before anything
+                                       else starts. A second start raises the Manager of the running one instead.
     Lumitron.exe --ui-host <window> .. a QML window (lumitron_host.ui.pyside_host): `python -m` is not available
                                        in a frozen app
     Lumitron.exe <cli args>            the `lumitron` CLI (never installs updates)
@@ -39,6 +39,48 @@ def _release_mutex(handle):
         close(handle)
 
 
+_HARD_EXIT = [False]  # the tray app path ends with os._exit (see main)
+
+
+def _exit(rc):
+    """End the process. After the tray app: flush logs and leave at once (os._exit), so no non-daemon thread
+    (asyncio.to_thread workers) or atexit hook keeps Lumitron.exe alive after the daemon has stopped."""
+    if not _HARD_EXIT[0]:
+        sys.exit(rc)
+    import logging
+    import os
+
+    logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    os._exit(rc if isinstance(rc, int) else 1)
+
+
+def _raise_running_app():
+    """Ask the running instance's daemon to show the Manager (POST /lumitron/ui on its loopback port)."""
+    import urllib.request
+
+    try:
+        from lumitron_host.oslayer.windows.adapters import allow_foreground
+
+        allow_foreground()  # we were just started by the user: let the Manager come to the front
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from lumitron_host.config import AppConfig
+
+        port = AppConfig.load(None).corner.http_port
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/lumitron/ui", data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=3).close()
+    except Exception:  # noqa: BLE001 - nothing to raise, or the other instance is still starting / exiting
+        pass
+
+
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
     if len(argv) > 1 and argv[1] == "--ui-host":
@@ -51,7 +93,8 @@ def main(argv=None):
     handle, primary = _hold_app_mutex()
     if not primary:
         _release_mutex(handle)
-        return 0  # already running (wave D: raise the existing window instead)
+        _raise_running_app()
+        return 0
     from lumitron_host import host_update
     try:
         host_update.prune()
@@ -62,12 +105,15 @@ def main(argv=None):
         # Exit at once. The mutex is released by the kernel when this process is gone (not before), which is
         # what the installer waits for before it replaces files; it then relaunches us.
         return 0
-    from lumitron_host.ui import pyside_host
-    try:
-        return pyside_host.main([argv[0], "manager"])
-    finally:
-        _release_mutex(handle)
+    from lumitron_host import desktop_app
+
+    # Returns when the daemon stops: tray Quit, an "Update now" that started the installer
+    # (HostUpdateSource.on_restart), the session ending, or a crash. The mutex stays held until the process is
+    # gone (the kernel releases it): closing it earlier would let the installer start replacing files while
+    # interpreter shutdown still waits on worker threads (an update check can take 15 s).
+    _HARD_EXIT[0] = True
+    return desktop_app.run(argv[1:])
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    _exit(main())

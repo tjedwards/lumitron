@@ -109,7 +109,10 @@ jobs:
         run: uv sync --locked --extra ui --group packaging
       # --no-sync: a plain `uv run` would re-sync to the default groups and drop the ui extra / PyInstaller.
       - name: Smoke import
-        run: uv run --no-sync python -c "import lumitron_host.host_update, lumitron_host.ui.pyside_host, PySide6"
+        run: >-
+          uv run --no-sync python -c "import lumitron_host.host_update, lumitron_host.ui.pyside_host,
+          lumitron_host.desktop_app, lumitron_host.oslayer.windows, mss, windows_toasts, PySide6.QtWidgets;
+          from lumitron_host import oslayer; assert oslayer.current().name == 'windows'"
       - name: PyInstaller onedir app
         run: uv run --no-sync pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/windows/lumitron.spec
       - name: Inno Setup (pinned)

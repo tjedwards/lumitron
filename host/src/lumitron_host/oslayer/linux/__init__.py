@@ -187,7 +187,7 @@ class LinuxLayer(OsLayer):
 
         return KWinHotCorner()
 
-    async def activate_window(self, caption: str) -> bool:
+    async def activate_window(self, caption: str, pid: int | None = None) -> bool:
         from .kde import activate_window_by_caption
 
         return await activate_window_by_caption(caption)
