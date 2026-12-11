@@ -251,6 +251,26 @@ async def run_setup(req: SetupRequest, progress: Progress,
                     transport: Any = None, find_timeout: float = FIND_TIMEOUT_S,
                     client_factory: Any = None) -> SetupResult:
     """The whole flow. ``save_pairing(device_id, token)`` persists the pairing (file or daemon)."""
+    running: list[str] = []
+    outer = progress
+
+    def progress(step: str, state: str, detail: str) -> None:  # noqa: F811 - tracks the step in flight
+        if state == "running":
+            running[:] = [step]
+        elif running == [step]:
+            running.clear()
+        outer(step, state, detail)
+
+    try:
+        return await _run_setup(req, progress, save_pairing, transport, find_timeout, client_factory)
+    except BaseException as e:
+        if running:  # the step that failed shows as failed, not stuck "running"
+            outer(running[0], "failed", str(e) if isinstance(e, (SetupError, PanelUsbError)) else "error")
+        raise
+
+
+async def _run_setup(req: SetupRequest, progress: Progress, save_pairing: Callable[[str, str], Awaitable[None]],
+                     transport: Any, find_timeout: float, client_factory: Any) -> SetupResult:
     if req.ssid is not None:
         why = check_wifi(req.ssid, req.password or "")
         if why:

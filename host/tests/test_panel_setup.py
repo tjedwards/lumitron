@@ -335,6 +335,18 @@ class FlowTests(FastSleep):
         self.assertEqual(b.fs["/device.json"], before)
         self.assertTrue(b.reset_scheduled)
 
+    def test_the_failing_step_is_marked_failed(self):
+        steps = []
+
+        async def save(device_id, token):
+            pass
+
+        with self.assertRaises(ps.SetupError):
+            asyncio.run(ps.run_setup(ps.SetupRequest("x", "Home", "not the password", None),
+                                     lambda *a: steps.append(a), save, board(), 1, factory()))
+        self.assertEqual(steps[-1][:2], ("wifi", "failed"))
+        self.assertIn("wrong password", steps[-1][2])
+
     def test_old_firmware_is_refused(self):
         b = board(supports_setup=False)
         with self.assertRaises(ps.SetupError) as cm:

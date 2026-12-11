@@ -145,7 +145,15 @@ ScrollView {
             Level { visible: Store.setting("lock_idle.action", "") === "dim"; label: "Dim to"; path: "lock_idle.level"; dflt: 0.2 }
             Hint { text: "Applied while your PC is locked or away; the panel returns to your selection automatically." }
         }
+
+        Card {
+            title: "Panel setup"
+            Layout.fillWidth: true
+            Hint { text: "New panel, new Wi-Fi network or a new PC? Plug the panel in over USB to set its Wi-Fi and timezone and pair it with this PC." }
+            Pill { text: "Set up panel over USB…"; enabled: Store.apiUp; onClicked: setup.openSetup() }
+        }
     }
 
     ColorPickerPopup { id: picker }
+    PanelSetup { id: setup }
 }
