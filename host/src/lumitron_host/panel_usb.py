@@ -112,10 +112,16 @@ class RawRepl:
         self.timeout = timeout
         if transport is None:
             serial = _serial()
-            try:
-                transport = serial.Serial(port, BAUD, timeout=0.05, write_timeout=5)
-            except (OSError, serial.SerialException) as e:
-                raise PanelUsbError(open_error_hint(port, e)) from e
+            end = time.monotonic() + 8.0  # a panel that was just reset re-enumerates for a few seconds
+            while True:
+                try:
+                    transport = serial.Serial(port, BAUD, timeout=0.05, write_timeout=5)
+                    break
+                except (OSError, serial.SerialException) as e:
+                    gone = "No such file" in str(e) or "FileNotFound" in type(e).__name__ or "cannot find" in str(e)
+                    if not gone or time.monotonic() > end:
+                        raise PanelUsbError(open_error_hint(port, e)) from e
+                    time.sleep(0.5)
         self.ser = transport
         self.in_raw = False
 

@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 TOKEN_CHARS = set(string.ascii_letters + string.digits + "_-")
 FIND_TIMEOUT_S = 90.0   # reset + Wi-Fi connect (12 s) + NTP + coordinator start, with margin
+PAIR_TIMEOUT_S = 30.0   # state replies after the first BPONG (the control loop settles after boot)
 STEPS = ("connect", "check", "wifi", "write", "save", "reboot", "find", "pair")
 
 Progress = Callable[[str, str, str], None]   # (step, state: running/done/skipped/failed, detail)
@@ -174,7 +175,10 @@ def usb_phase(req: SetupRequest, progress: Progress,
     with the panel still halted at the raw REPL: the caller saves the pairing, then calls panel.reset().
     On any error the panel is reset here."""
     progress("connect", "running", req.port)
-    panel = Panel.open(req.port, transport)
+    try:
+        panel = Panel.open(req.port, transport)
+    except PanelUsbError as e:
+        raise SetupError(str(e)) from e
     try:
         progress("connect", "done", req.port)
         progress("check", "running", "")
@@ -234,11 +238,17 @@ async def find_and_pair(device_id: str, token: str, first: str | None, progress:
             return None
         progress("find", "done", found)
         progress("pair", "running", found)
-        try:
-            r = await client.request(found, "state", timeout=0.6, tries=5)
-        except LumitronError as e:
-            progress("pair", "failed", str(e))
-            return None
+        # right after boot the panel answers BPONG before its control loop settles (Wi-Fi/NTP): keep asking
+        pair_end = loop.time() + PAIR_TIMEOUT_S
+        while True:
+            try:
+                r = await client.request(found, "state", timeout=1.0, tries=3)
+                break
+            except LumitronError as e:
+                if loop.time() >= pair_end:
+                    progress("pair", "failed", str(e))
+                    return None
+                await asyncio.sleep(1.0)
         if not r.get("ok"):
             progress("pair", "failed", str(r.get("error") or "refused"))
             return None
