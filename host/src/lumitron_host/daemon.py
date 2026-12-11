@@ -17,7 +17,7 @@ from .lumitron import LumitronController, LumitronSuspended, Inputs
 from .lumitron_config import ConfigUnreadable
 from .config import AppConfig
 from . import ui
-from .oslayer.base import DelayLock, IdleMonitor, KeepAwake, PowerEvents, ScreenLockMonitor
+from .oslayer.base import DelayLock, DisplayStateEvents, IdleMonitor, KeepAwake, PowerEvents, ScreenLockMonitor
 from .screen import ScreenMirror
 from .displays import Capability, create_display
 from .displays.lg_webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down
@@ -94,6 +94,10 @@ class LGC6Daemon:
         self.os = oslayer.current()
         self.power: PowerEvents | None = None
         self.lock_monitor: ScreenLockMonitor | None = None
+        self.display_state: DisplayStateEvents | None = None
+        self.display_off = False
+        self._ui_proc: asyncio.subprocess.Process | None = None
+        self._ui_lock = asyncio.Lock()
         self.notifier = self.os.notifier()
         self.display_mgr = self.os.display_dimmer(cfg.corner.dim_percent)
         self.audio_mgr = self.os.audio()
@@ -635,6 +639,19 @@ class LGC6Daemon:
         self._update_away_timestamp()
         if not self.screen_locked and not self.corner_parked and not self.suspending and not self.panel_off_by_daemon:
             await self._turn_panel_off("idle")
+
+    async def _on_display_state(self, state: str) -> None:
+        """Windows display on/off (GUID_CONSOLE_DISPLAY_STATE): off (monitor timeout, or Modern Standby entry before
+        its PBT_APMSUSPEND) blanks the panel with reason "display"; on undoes only that. Kept apart from the idle
+        monitor's ``idle_active`` so the two never undo each other. "dimmed" changes nothing."""
+        if state == "off":
+            self.display_off = True
+            if not self.screen_locked and not self.corner_parked and not self.suspending and not self.panel_off_by_daemon:
+                await self._turn_panel_off("display")
+        elif state == "on":
+            self.display_off = False
+            if self.panel_off_by_daemon and self.panel_off_reason == "display":
+                await self._turn_panel_on("activity")
 
     async def _on_wayland_resume(self) -> None:
         self.idle_active = False
@@ -1507,6 +1524,10 @@ class LGC6Daemon:
             _, err = await _communicate(proc, 5.0)
             return proc.returncode or 0, err.decode("utf-8", errors="ignore").strip()
 
+        layer = getattr(self, "os", None) or oslayer.current()
+        if layer.name != "linux":
+            return await self._open_lumitron_ui_process(tab)
+
         rc, _ = await run("systemctl", "--user", "is-active", "--quiet", LUMITRON_UI_UNIT)
         if rc == 0:
             ok = await self.os.activate_window(LUMITRON_UI_CAPTION)
@@ -1517,6 +1538,49 @@ class LGC6Daemon:
             return 500, {"error": f"systemd-run failed: {err or rc}", "unit": LUMITRON_UI_UNIT}
         logger.info("Started the Lumitron Manager (%s)", LUMITRON_UI_UNIT)
         return 200, {"ok": True, "action": "spawned", "unit": LUMITRON_UI_UNIT}
+
+    async def _open_lumitron_ui_process(self, tab: str | None = None) -> tuple[int, dict[str, Any]]:
+        """No systemd (Windows): one Manager process owned by the daemon; raise it if it is still running."""
+        if getattr(self, "_ui_lock", None) is None:
+            self._ui_lock = asyncio.Lock()
+        async with self._ui_lock:
+            stop_ev = getattr(self, "_stop_event", None)
+            if stop_ev is not None and stop_ev.is_set():
+                return 503, {"error": "daemon is shutting down"}
+            proc = getattr(self, "_ui_proc", None)
+            if proc is not None and proc.returncode is None:
+                ok = await self.os.activate_window(LUMITRON_UI_CAPTION, pid=proc.pid)
+                return 200, {"ok": True, "action": "activated" if ok else "running", "pid": proc.pid}
+            argv = ui.qml_argv("manager", ["--tab", tab] if tab else [])
+            try:
+                self._ui_proc = await asyncio.create_subprocess_exec(
+                    *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL, **ui.spawn_kwargs(),
+                )
+            except OSError as e:
+                return 500, {"error": f"could not start the Lumitron Manager: {e}"}
+            logger.info("Started the Lumitron Manager (pid %s)", self._ui_proc.pid)
+            return 200, {"ok": True, "action": "spawned", "pid": self._ui_proc.pid}
+
+    async def _close_lumitron_ui_process(self, timeout_s: float = 2.0) -> None:
+        """Windows: the Manager is our child; end it with the daemon (an update must not find its files in use)."""
+        if getattr(self, "_ui_lock", None) is None:
+            self._ui_lock = asyncio.Lock()
+        async with self._ui_lock:
+            proc, self._ui_proc = getattr(self, "_ui_proc", None), None
+            if proc is None or proc.returncode is not None:
+                return
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout_s)
+            except TimeoutError:  # before OSError: TimeoutError is one
+                try:
+                    proc.kill()
+                    await asyncio.wait_for(proc.wait(), 1.0)  # TerminateProcess is asynchronous
+                except (TimeoutError, ProcessLookupError, OSError):
+                    pass
+            except (ProcessLookupError, OSError):
+                pass
 
     # --- OS Setup & Main Lifecycle ---
 
@@ -1531,6 +1595,10 @@ class LGC6Daemon:
         await self.power.start(self._on_prepare_for_sleep, self._on_prepare_for_shutdown)
         await self._acquire_sleep_delay_lock()
         await self._acquire_shutdown_delay_lock()
+        if self.os.caps.display_state:
+            # Windows: display off/on (sleep itself, Modern Standby included, comes through power_events)
+            self.display_state = self.os.display_state()
+            await self.display_state.start(self._on_display_state)
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -1583,6 +1651,13 @@ class LGC6Daemon:
         await self.shutdown()
 
     async def shutdown(self) -> None:
+        try:
+            await self._shutdown_steps()
+        finally:
+            # Always: releases the OS layer (Windows: a WM_ENDSESSION handler waits for this)
+            await self.os.close()
+
+    async def _shutdown_steps(self) -> None:
         logger.info("Shutting down LG C6 daemon...")
         # SIGTERM can beat PrepareForShutdown (or its delay lock may be missing): make sure
         # the panel is on the USB budget before the client goes away.
@@ -1612,6 +1687,7 @@ class LGC6Daemon:
             await self._http_server.wait_closed()
 
         await self._hide_corner_popup()
+        await self._close_lumitron_ui_process()
         await self.display_mgr.restore()
         if self.inhibitor:
             await self.inhibitor.uninhibit()
@@ -1634,6 +1710,7 @@ class LGC6Daemon:
             await self.power.stop()
         if self.lock_monitor:
             await self.lock_monitor.stop()
+        if getattr(self, "display_state", None) is not None:
+            await self.display_state.stop()
         if hasattr(self.notifier, "stop"):
             self.notifier.stop()
-        await self.os.close()

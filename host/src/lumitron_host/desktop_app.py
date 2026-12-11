@@ -1,0 +1,295 @@
+"""The Windows desktop app: a tray icon (PySide6) with the daemon running in-process on a background thread.
+
+Started by the frozen entry ``packaging/windows/lumitron_app.py`` after it took the single-instance mutex and ran
+any scheduled update. The app lives exactly as long as the daemon: whenever the daemon stops (tray "Quit",
+``HostUpdateSource.on_restart`` before the installer runs, ``WM_ENDSESSION``, a crash) the Qt loop quits, the entry
+returns and the process exits, which releases the mutex the installer waits on.
+
+``DaemonThread`` is Qt-free (tested on every OS); Qt is imported only inside ``run()``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger("lumitron_host.desktop_app")
+
+STOP_GRACE_S = 10.0  # a stop request that hasn't finished the daemon by then quits the app anyway
+POLL_MS = 250
+TRAY_ICON = Path(__file__).resolve().parent / "lumitron_assets" / "screen.png"
+
+
+class DaemonThread:
+    """Runs ``daemon.run()`` in its own asyncio loop on a background thread.
+
+    ``factory`` builds the daemon *inside* the thread (``LGC6Daemon.__init__`` creates asyncio objects).
+    ``finished`` is set when ``run()`` returns or raises; ``error`` keeps the exception.
+    """
+
+    def __init__(self, factory: Callable[[], Any], name: str = "lumitron-daemon"):
+        self._factory = factory
+        self.daemon: Any = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.error: BaseException | None = None
+        self.started = threading.Event()
+        self.finished = threading.Event()
+        self.stop_requested_at: float | None = None
+        self._thread = threading.Thread(target=self._main, name=name, daemon=True)
+
+    def start(self, timeout: float = 30.0) -> bool:
+        """Start the thread; True once the daemon object exists and its loop runs (False: it failed first)."""
+        self._thread.start()
+        self.started.wait(timeout)
+        return self.started.is_set() and not self.finished.is_set()
+
+    def _main(self) -> None:
+        loop = asyncio.new_event_loop()
+        self.loop = loop
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._amain())
+        except BaseException as e:  # noqa: BLE001 - reported through .error; the app quits on .finished
+            self.error = e
+            logger.exception("The Lumitron daemon stopped with an error")
+        finally:
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:  # noqa: BLE001
+                pass
+            loop.close()
+            self.started.set()  # never leave start() waiting
+            self.finished.set()
+
+    async def _amain(self) -> None:
+        self.daemon = self._factory()
+        if self.stop_requested_at is not None:  # Quit clicked before the loop existed
+            self.daemon._stop_event.set()
+        self.started.set()
+        await self.daemon.run()
+
+    def request_stop(self) -> None:
+        """Ask the daemon to shut down (thread-safe, idempotent)."""
+        if self.stop_requested_at is None:
+            self.stop_requested_at = time.monotonic()
+        loop, daemon = self.loop, self.daemon
+        if loop is None or daemon is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(daemon._stop_event.set)
+        except RuntimeError:  # loop closed meanwhile
+            pass
+
+    def should_quit(self, now: float | None = None) -> bool:
+        """True when the app should end: the daemon finished, or a stop request ran past ``STOP_GRACE_S``."""
+        if self.finished.is_set():
+            return True
+        if self.stop_requested_at is None:
+            return False
+        return (time.monotonic() if now is None else now) - self.stop_requested_at > STOP_GRACE_S
+
+    def remaining_grace(self, now: float | None = None) -> float:
+        """Seconds left in ``STOP_GRACE_S`` since ``request_stop()`` (0.0 if expired)."""
+        if self.stop_requested_at is None:
+            return STOP_GRACE_S
+        elapsed = (time.monotonic() if now is None else now) - self.stop_requested_at
+        return max(0.0, STOP_GRACE_S - elapsed)
+
+    def submit(self, coro_fn: Callable[[], Any]) -> Any:
+        """Run ``coro_fn()`` on the daemon loop; returns the concurrent future (None if the daemon is gone)."""
+        loop = self.loop
+        if loop is None or self.finished.is_set() or loop.is_closed():
+            return None
+        coro = coro_fn()
+        try:
+            return asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            if inspect.iscoroutine(coro):
+                coro.close()
+            return None
+
+    def join(self, timeout: float | None = None) -> None:
+        self._thread.join(timeout)
+
+
+def setup_logging(log_dir: Path, debug: bool = False) -> None:
+    """A rotating log file (the windowed exe has no console)."""
+    from logging.handlers import RotatingFileHandler
+
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG if debug else logging.INFO)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(log_dir / "lumitron.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
+    except OSError:
+        pass
+    if sys.stderr is not None:
+        sh = logging.StreamHandler()
+        sh.setFormatter(fmt)
+        root.addHandler(sh)
+    if not debug:
+        logging.getLogger("websockets").setLevel(logging.WARNING)
+
+
+def default_daemon_factory() -> Any:
+    from .config import AppConfig
+    from .daemon import LGC6Daemon
+
+    return LGC6Daemon(AppConfig.load())
+
+
+def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daemon_factory) -> int:
+    """Tray + in-process daemon until the daemon stops. Needs PySide6 (the ``ui`` extra)."""
+    from . import oslayer
+
+    layer = oslayer.current()
+    setup_logging(layer.paths.log_dir, debug="--debug" in (argv or []))
+    try:
+        from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
+        from PySide6.QtGui import QAction, QIcon
+        from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+    except ImportError as e:
+        logger.error("PySide6 is not installed (%s); install the ui extra", e)
+        return 2
+
+    prepare = getattr(layer, "prepare_app", None)
+    if prepare is not None:
+        prepare()  # Windows: AppUserModelID for toasts, before any window exists
+
+    app = QApplication([sys.argv[0] if sys.argv else "lumitron"])
+    app.setApplicationName("Lumitron")
+    app.setQuitOnLastWindowClosed(False)
+
+    # The daemon gets the same (cached) notifier: wire the balloon fallback before it can notify anything
+    notifier = layer.notifier()
+    dt = DaemonThread(factory)
+    if not dt.start():
+        logger.error("The Lumitron daemon did not start: %s", dt.error)
+        return 1
+
+    tray = QSystemTrayIcon(QIcon(str(TRAY_ICON)) if TRAY_ICON.exists() else QIcon(), app)
+    tray.setToolTip("Lumitron")
+    menu = QMenu()
+
+    def open_manager() -> None:
+        allow = getattr(layer, "allow_foreground", None)
+        if allow is not None:
+            allow()  # this click gives us the foreground right; pass it on to the Manager process
+        dt.submit(lambda: dt.daemon._open_lumitron_ui())
+
+    act_open = QAction("Open Lumitron", menu)
+    act_open.triggered.connect(open_manager)
+    menu.addAction(act_open)
+
+    autostart = layer.autostart()
+    if layer.caps.autostart:
+        act_login = QAction("Start at login", menu)
+        act_login.setCheckable(True)
+        act_login.setChecked(autostart.is_enabled())
+
+        def toggle_login(on: bool) -> None:
+            try:
+                if on:
+                    autostart.enable(start_now=False)
+                else:
+                    autostart.disable()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Start at login: %s", e)
+            was = act_login.blockSignals(True)
+            try:
+                act_login.setChecked(autostart.is_enabled())
+            finally:
+                act_login.blockSignals(was)
+
+        act_login.triggered.connect(toggle_login)
+        menu.addAction(act_login)
+
+    menu.addSeparator()
+    act_quit = QAction("Quit Lumitron", menu)
+    act_quit.triggered.connect(dt.request_stop)
+    menu.addAction(act_quit)
+    tray.setContextMenu(menu)
+    tray.activated.connect(
+        lambda reason: open_manager() if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                                                     QSystemTrayIcon.ActivationReason.DoubleClick) else None)
+
+    # Balloon fallback for notifications (no toast channel): clicking the message runs the first action.
+    # balloon() is called on the daemon thread; the queued slot updates pending_click and shows on the GUI thread.
+    supports_messages = QSystemTrayIcon.supportsMessages()
+    pending_click: dict[str, Any] = {}
+    tray_shown = threading.Event()
+
+    class _Bridge(QObject):
+        show_message = Signal(str, str, object)
+
+        @Slot(str, str, object)
+        def _show(self, title: str, body: str, click_fn: Any) -> None:
+            if not tray_shown.is_set():
+                return
+            pending_click.clear()
+            if click_fn is not None:
+                pending_click["fn"] = click_fn
+            tray.showMessage(title, body, QSystemTrayIcon.MessageIcon.Information)
+
+    bridge = _Bridge(app)
+    bridge.show_message.connect(bridge._show, Qt.ConnectionType.QueuedConnection)
+
+    def balloon(title: str, body: str, actions: Any = None, on_action: Any = None) -> bool:
+        if not tray_shown.is_set() or not supports_messages:
+            return False
+        click_fn = (on_action, list(actions)[0][0]) if (actions and on_action is not None) else None
+        bridge.show_message.emit(title, body, click_fn)
+        return True
+
+    def on_message_clicked() -> None:
+        fn = pending_click.pop("fn", None)
+        if fn is None:
+            return
+        cb, action_id = fn
+
+        async def _run() -> None:
+            res = cb(action_id)
+            if inspect.isawaitable(res):
+                await res
+
+        dt.submit(_run)
+
+    tray.messageClicked.connect(on_message_clicked)
+    if hasattr(notifier, "set_fallback"):
+        notifier.set_fallback(balloon)
+    tray.show()
+    tray_shown.set()
+
+    def poll() -> None:
+        if dt.should_quit():
+            timer.stop()
+            tray_shown.clear()
+            tray.hide()
+            app.quit()
+
+    timer = QTimer()
+    timer.timeout.connect(poll)
+    timer.start(POLL_MS)
+    app.aboutToQuit.connect(dt.request_stop)
+
+    try:
+        rc = app.exec()
+    finally:
+        # Qt may leave exec() on its own (session end): never return while the daemon still shuts down
+        if hasattr(notifier, "set_fallback"):
+            notifier.set_fallback(None)
+        tray_shown.clear()
+        tray.hide()
+        dt.request_stop()
+        dt.join(dt.remaining_grace())
+    return 1 if (dt.error is not None and rc == 0) else rc

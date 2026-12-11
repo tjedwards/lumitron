@@ -55,8 +55,18 @@ Type: filesandordirs; Name: "{app}\_internal"
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[Tasks]
+Name: "startup"; Description: "Start Lumitron when I sign in"; Flags: checkedonce
+
 [Icons]
-Name: "{userprograms}\Lumitron"; Filename: "{app}\Lumitron.exe"
+; AppUserModelID: toasts (and their "Update now" button) are attributed to this shortcut's app.
+Name: "{userprograms}\Lumitron"; Filename: "{app}\Lumitron.exe"; AppUserModelID: "Lumitron.App"
+
+[Registry]
+; Same value the tray's "Start at login" writes (oslayer.windows.adapters.RegistryRunAutostart): quoted path.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Lumitron"; ValueData: """{app}\Lumitron.exe"""; Tasks: startup; Flags: uninsdeletevalue
+; Written by the app at start (toast attribution); removed with it.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Lumitron.App"; Flags: uninsdeletekey dontcreatekey
 
 [Run]
 ; First (interactive) install: a "Launch Lumitron" checkbox on the last page.

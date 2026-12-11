@@ -20,10 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-    # Windows stays informational until the Windows port (docs/roadmap.md, wave D). Linux-only code is
-    # in lumitron_host.oslayer.linux and screen_worker (reported as "expected" by import_report.py);
-    # Linux-adapter tests skip there. Anything else failing on Windows is a regression to fix.
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    # Both gate. Linux-only code is in lumitron_host.oslayer.linux and screen_worker (reported as "expected" by
+    # import_report.py on Windows); Linux-adapter tests skip there, Windows-adapter API tests skip on Linux (their
+    # logic runs everywhere against fakes: tests/test_oslayer_windows.py).
     defaults:
       run:
         working-directory: host
@@ -34,11 +33,16 @@ jobs:
           enable-cache: true
       - name: Install
         run: uv sync --locked
+      - name: Install the ui extra (Windows: PySide6 host, tray)
+        if: matrix.os == 'windows-latest'
+        run: uv sync --locked --extra ui
       - name: Import report
         shell: bash
-        run: uv run python tools/import_report.py | tee -a "$GITHUB_STEP_SUMMARY"
+        run: uv run --no-sync python tools/import_report.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Unit tests (incl. protocol fixtures)
-        run: uv run python -m unittest discover -s tests -q
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run --no-sync python -m unittest discover -s tests -q
 
   firmware:
     name: firmware desktop sim + bundle

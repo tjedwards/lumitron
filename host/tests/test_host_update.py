@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -255,6 +256,20 @@ class ApplyTests(unittest.TestCase):
         self.assertTrue(argv[5].startswith("/LOG="))
         self.assertEqual(json.loads((self.dir / hu.ATTEMPT_FILE).read_text()), {"version": "0.5.0"})
         self.assertEqual([p.name for p in self.dir.iterdir() if p.suffix == ".part"], [])
+
+    def test_launch_installer_flags_exclude_detached_process(self):
+        with mock.patch.object(hu.subprocess, "DETACHED_PROCESS", 0x00000008, create=True), \
+                mock.patch.object(hu.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200, create=True), \
+                mock.patch.object(hu.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
+                mock.patch.object(hu.subprocess, "Popen") as popen:
+            hu._launch_installer(Path("setup.exe"), Path("install.log"))
+        popen.assert_called_once()
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv, ["setup.exe", *hu.INSTALLER_ARGS, "/LOG=install.log"])
+        flags = popen.call_args.kwargs["creationflags"]
+        self.assertTrue(flags & 0x00000200)
+        self.assertTrue(flags & 0x08000000)
+        self.assertFalse(flags & 0x00000008, "DETACHED_PROCESS and CREATE_NO_WINDOW are exclusive")
 
     def test_hash_mismatch_never_runs(self):
         self.opener.routes[hu.installer_url("0.5.0")] = INSTALLER[:-1] + b"X"

@@ -73,13 +73,26 @@ def qml_argv(window: str, args: Sequence[str] = (), host: str | None = None) -> 
     """argv that opens ``window`` (``manager`` | ``corner`` | ``overlay``) with QML-side ``args``.
 
     qml6:   ``qml6 <file> [-- args...]`` (the QML reads ``Qt.application.arguments``)
-    pyside: ``<python> -m lumitron_host.ui.pyside_host <window> [args...]`` (pythonw.exe on Windows)
+    pyside: ``<python> -m lumitron_host.ui.pyside_host <window> [args...]`` (pythonw.exe on Windows);
+            frozen app: ``Lumitron.exe --ui-host <window> [args...]``
     """
     host = _check(window, host)
     if host == "qml6":
         argv = ["qml6", str(window_path(window, host))]
         return argv + ["--", *args] if args else argv
+    if getattr(sys, "frozen", False):  # PyInstaller app: no `-m`; Lumitron.exe dispatches --ui-host itself
+        return [sys.executable, "--ui-host", window, *args]
     return [_gui_python(), "-m", "lumitron_host.ui.pyside_host", window, *args]
+
+
+def spawn_kwargs() -> dict[str, object]:
+    """Extra subprocess arguments for a UI process: on Windows no console window and its own process group
+    (so a Ctrl+C in the daemon's console doesn't take the window down). Empty elsewhere."""
+    if sys.platform != "win32":
+        return {}
+    import subprocess
+
+    return {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
 
 
 def systemd_unit_argv(unit: str, window: str, args: Sequence[str] = (), host: str | None = None) -> list[str]:

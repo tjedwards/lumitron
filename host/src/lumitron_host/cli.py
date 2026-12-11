@@ -247,6 +247,14 @@ def _lumitron_ui_direct() -> int:
     if not LUMITRON_UI_QML.exists():
         print(f"The Lumitron Manager window is not installed yet ({LUMITRON_UI_QML}).", file=sys.stderr)
         return 1
+    if oslayer.current().name != "linux":  # no systemd: a detached window process (pythonw / Lumitron.exe)
+        try:
+            subprocess.Popen(ui.qml_argv("manager"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True, **ui.spawn_kwargs())
+        except OSError as e:
+            print(f"Could not start the Lumitron Manager: {e}", file=sys.stderr)
+            return 1
+        return 0
     if subprocess.run(["systemctl", "--user", "is-active", "--quiet", LUMITRON_UI_UNIT]).returncode == 0:
         print("The Lumitron Manager is already open (the daemon is not running, so it cannot be raised).")
         return 0
@@ -275,6 +283,9 @@ def _run_lumitron_via_daemon(cfg: AppConfig, args: argparse.Namespace, cmd: str)
             res = _daemon_lumitron_call(cfg, "POST", "/lumitron/dim", {"level": level, "for_s": args.for_s})
             done = f"Manual dim {round(level * 100)}% ({_fmt_duration(args.for_s)}); `lumitron lumitron dim auto` releases it."
     elif cmd == "ui":
+        allow = getattr(oslayer.current(), "allow_foreground", None)
+        if allow is not None:
+            allow()
         res = _daemon_lumitron_call(cfg, "POST", "/lumitron/ui", {})
         done = ""
     else:
@@ -596,11 +607,27 @@ async def _run_test_corner(cfg: AppConfig) -> int:
         await inh.close()
 
 
+def _run_install_windows(cfg: AppConfig, layer: oslayer.OsLayer, start_now: bool) -> int:
+    """Source installs on Windows (the packaged app uses its installer): config + start at login."""
+    if not cfg.config_path.exists():
+        cfg.save()
+        print(f"Created config: {cfg.config_path}")
+    else:
+        print(f"Keeping existing config: {cfg.config_path}")
+    try:
+        print(layer.autostart().enable(start_now=start_now))
+    except OSError as e:
+        print(f"Could not set up start at login: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _run_install(cfg: AppConfig, start_now: bool = True) -> int:
     layer = oslayer.current()
+    if layer.name == "windows":
+        return _run_install_windows(cfg, layer, start_now)
     if layer.name != "linux":
-        print(f"`lumitron install` is not supported on {layer.name} yet (the Windows installer is planned).",
-              file=sys.stderr)
+        print(f"`lumitron install` is not supported on {layer.name}.", file=sys.stderr)
         return 1
     autostart = layer.autostart(PROJECT_ROOT / SERVICE_NAME)
 

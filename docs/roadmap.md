@@ -11,12 +11,13 @@ sections below where they conflict.
 | A | `protocol/PROTOCOL.md` + golden fixtures checked by both sides; `v` on every reply; `proto` skew rule (the host learns N+1 one release before firmware emits it; prefer additive changes) | done |
 | A | CI (ubuntu; windows informational), firmware bundle allowlist (`firmware/tools/bundle.py`), legacy demos in `firmware/archive/`, hardware scripts in `firmware/tests/` | done |
 | A | Per-board data in the board's own `device.json` (first piece of provisioning) | done |
-| B | `displays/` split | planned |
+| B | `displays/` split | done |
 | B | `oslayer/` split (Linux adapters + Windows stubs naming the Win32 APIs), incl. the full Windows mapping below | done |
-| B | UI host: isolate `org.kde.layershell` into Linux-only QML wrappers; a PySide6 `QQmlApplicationEngine` host so the same QML runs on Windows | planned |
-| B | Share codes (format below) | planned |
-| C | OTA design + manifest schema, release pipeline + Pages feed + Windows installer, updater code | planned |
-| D | Windows port; DDC/CI brightness-only, then monitor profiles after probing | planned |
+| B | UI host: isolate `org.kde.layershell` into Linux-only QML wrappers; a PySide6 `QQmlApplicationEngine` host so the same QML runs on Windows | done |
+| B | Share codes (format below) | done |
+| C | OTA design + manifest schema, release pipeline + Pages feed + Windows installer, updater code | done |
+| D | Windows port: Win32 adapters, tray app with the daemon in-process, CI on windows-latest (screen-mirror worker, mouse scene, hot corner still to do) | in progress |
+| D | DDC/CI brightness-only, then monitor profiles after probing | planned |
 | D | "Set up panel" over USB + dev `tools/provision.py` | planned |
 
 ## 0. Decisions that override later sections
@@ -227,10 +228,24 @@ monitors often limit DDC power control. Software dimming (overlay) stays as fall
 | lumitron.service (systemd) | Task Scheduler at logon (installer sets it up) |
 
 Do the `oslayer/` split on Linux first with no behaviour change, keep tests green, then add `windows/`.
-Done in wave B (`host/src/lumitron_host/oslayer/`): the Linux modules moved behind the interfaces and
-`windows/` holds stubs whose docstrings name the Win32 API each will use. Section 0 wins over this table:
-autostart is `HKCU\...\Run`, not Task Scheduler. Still to do in wave D: the hidden-window thread, every
-stub, Modern Standby wiring in the daemon, the tray, and capture (`ScreenCapture` is defined, not used).
+Done in wave B (`host/src/lumitron_host/oslayer/`): the Linux modules moved behind the interfaces. Section 0
+wins over this table: autostart is `HKCU\...\Run`, not Task Scheduler.
+
+Wave D (`oslayer/windows/`, ctypes, no pywin32):
+- One hidden top-level window on its own thread (`msgwindow.py`) serves `WM_POWERBROADCAST`
+  (`RegisterSuspendResumeNotification`, so Modern Standby entry/exit arrives as `PBT_APMSUSPEND` / resume),
+  `WM_QUERYENDSESSION` / `WM_ENDSESSION`, WTS lock/unlock and `GUID_CONSOLE_DISPLAY_STATE`. Suspend and
+  session-end handlers block the window procedure (bounded) while the daemon acts, pumping cross-thread calls.
+- No lifetime delay locks: `ShutdownBlockReasonCreate` is held only during `WM_QUERYENDSESSION`.
+  `ENDSESSION_CLOSEAPP` (the installer closing us) stops the daemon without "shutdown" side effects.
+- Display off/on blanks/restores the panel (reason `display`), apart from the idle monitor (`GetLastInputInfo`).
+- Keep-awake `SetThreadExecutionState` on the window thread; toasts with an "Update now" button
+  (`windows-toasts`, AUMID `Lumitron.App`) or the tray balloon; `HKCU\...\Run`; `GetIpNetTable`; window
+  raise by caption + owning PID; capture adapter (`mss`, per-monitor DPI v2).
+- The app (`desktop_app.py`, `Lumitron.exe`): tray + daemon thread; quits whenever the daemon stops (tray
+  Quit, "Update now", session end) and exits hard so the installer's mutex wait ends with the process.
+- Not yet: the screen-mirror worker on top of `ScreenCapture` (the Linux worker is GStreamer), the mouse scene
+  (Raw Input), the hot-corner flyout; audio and Bluetooth stay hidden.
 
 ## 9. Provisioning a gifted panel
 

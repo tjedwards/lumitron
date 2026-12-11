@@ -48,6 +48,7 @@ class Capabilities(NamedTuple):
     hot_corner: bool = False
     notifications: bool = False
     window_activate: bool = False  # raise an existing window by caption
+    screen_capture: bool = False   # OsLayer.screen_capture() returns an adapter (Linux: screen_worker.py instead)
 
 
 # --------------------------------------------------------------------------- power / session
@@ -287,9 +288,8 @@ class LanDiscovery(ABC):
 
 
 class ScreenCapture(ABC):
-    """Screen-region capture for the screen mirror. Interface only: the UI-host work owns the
-    implementations (Linux: xdg-desktop-portal ScreenCast + GStreamer in ``screen_worker.py``;
-    Windows: ``mss`` or ``windows-capture``, DPI-aware).
+    """Screen-region capture for the screen mirror (Linux keeps its own: xdg-desktop-portal ScreenCast +
+    GStreamer in ``screen_worker.py``; Windows: ``oslayer/windows/capture.py``, ``mss``, DPI-aware).
 
     Excluding our own overlay from the capture is not part of this interface: on Windows
     ``SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`` only works from the process that owns
@@ -380,5 +380,9 @@ class OsLayer(ABC):
     def hot_corner(self) -> HotCorner: ...
 
     @abstractmethod
-    async def activate_window(self, caption: str) -> bool:
-        """Raise a window by its caption; False if not found / unsupported."""
+    async def activate_window(self, caption: str, pid: int | None = None) -> bool:
+        """Raise a window by its caption (and owning process, where the OS can tell); False if not found."""
+
+    def screen_capture(self) -> ScreenCapture | None:
+        """A screen-region capturer, or None where the screen mirror captures some other way (Linux) or not at all."""
+        return None

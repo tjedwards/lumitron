@@ -431,7 +431,7 @@ def _launch_installer(path: Path, log: Path, launch=None) -> None:
         launch(argv)
         return
     flags = 0
-    for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+    for name in ("CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
         flags |= getattr(subprocess, name, 0)
     subprocess.Popen(argv, creationflags=flags, close_fds=True,  # noqa: S603 - fixed argv, verified file
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
