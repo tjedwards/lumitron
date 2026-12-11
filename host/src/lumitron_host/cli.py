@@ -283,6 +283,9 @@ def _run_lumitron_via_daemon(cfg: AppConfig, args: argparse.Namespace, cmd: str)
             res = _daemon_lumitron_call(cfg, "POST", "/lumitron/dim", {"level": level, "for_s": args.for_s})
             done = f"Manual dim {round(level * 100)}% ({_fmt_duration(args.for_s)}); `lumitron lumitron dim auto` releases it."
     elif cmd == "ui":
+        allow = getattr(oslayer.current(), "allow_foreground", None)
+        if allow is not None:
+            allow()
         res = _daemon_lumitron_call(cfg, "POST", "/lumitron/ui", {})
         done = ""
     else:

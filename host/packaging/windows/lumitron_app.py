@@ -73,7 +73,7 @@ def _raise_running_app():
     try:
         from lumitron_host.config import AppConfig
 
-        port = AppConfig.load(None).corner.http_port
+        port = AppConfig.load().corner.http_port
         req = urllib.request.Request(f"http://127.0.0.1:{port}/lumitron/ui", data=b"{}", method="POST",
                                      headers={"Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=3).close()
@@ -86,7 +86,7 @@ def main(argv=None):
     if len(argv) > 1 and argv[1] == "--ui-host":
         from lumitron_host.ui import pyside_host
         return pyside_host.main([argv[0], *argv[2:]])
-    if len(argv) > 1:
+    if len(argv) > 1 and argv[1:] != ["--debug"]:
         from lumitron_host.cli import main as cli_main
         return cli_main(argv[1:])
 

@@ -137,6 +137,13 @@ class WindowsLayer(NullLayer):
         if not a.kernel32.GetConsoleWindow():
             return
 
+        old, self._console_handler = self._console_handler, None
+        if old is not None:
+            try:
+                a.kernel32.SetConsoleCtrlHandler(old, False)
+            except OSError:
+                pass
+
         def handler(ctrl: int) -> int:
             if ctrl in (win32.CTRL_C_EVENT, win32.CTRL_BREAK_EVENT):
                 self._fire_stop()
@@ -146,8 +153,10 @@ class WindowsLayer(NullLayer):
                 return 1
             return 0
 
-        self._console_handler = a.HANDLER_ROUTINE(handler)
-        if not a.kernel32.SetConsoleCtrlHandler(self._console_handler, True):
+        cb = a.HANDLER_ROUTINE(handler)
+        if a.kernel32.SetConsoleCtrlHandler(cb, True):
+            self._console_handler = cb
+        else:
             logger.debug("SetConsoleCtrlHandler failed (%s)", a.get_last_error())
 
     def _fire_stop(self) -> None:
@@ -180,14 +189,9 @@ class WindowsLayer(NullLayer):
         """For the desktop app, before any window or toast: this process's AppUserModelID, registered under
         HKCU (what windows_toasts.register_hkey does) so toasts show "Lumitron" and their buttons reach us: an
         unpackaged app has no package identity."""
-        try:
-            import winreg
+        from .adapters import register_aumid_hkey
 
-            key = rf"Software\Classes\AppUserModelId\{AUMID}"
-            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as k:
-                winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, "Lumitron")  # IconUri would need an .ico
-        except OSError as e:
-            logger.debug("AppUserModelId registration failed: %s", e)
+        register_aumid_hkey()
         try:
             shell32 = win32.api().shell32
             if shell32 is not None:

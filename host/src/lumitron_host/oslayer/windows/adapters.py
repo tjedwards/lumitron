@@ -68,9 +68,12 @@ def _run_blocking(loop: asyncio.AbstractEventLoop | None, coro_fn: Callable[[], 
     """
     if loop is None or loop.is_closed():
         return
+    coro = coro_fn()
     try:
-        fut = asyncio.run_coroutine_threadsafe(coro_fn(), loop)
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
     except RuntimeError:
+        if inspect.iscoroutine(coro):
+            coro.close()
         return
     if window is None:
         _wait(fut, timeout, what)
@@ -89,14 +92,29 @@ def _run_blocking(loop: asyncio.AbstractEventLoop | None, coro_fn: Callable[[], 
     _wait(fut, 0, what)
 
 
+def _log_future_error(fut: Any) -> None:
+    if fut.cancelled():
+        return
+    try:
+        exc = fut.exception()
+    except Exception:  # noqa: BLE001
+        return
+    if exc is not None:
+        logger.error("Windows callback failed", exc_info=exc)
+
+
 def _schedule(loop: asyncio.AbstractEventLoop | None, coro_fn: Callable[[], Awaitable[None]]) -> None:
     """Fire-and-forget a coroutine on ``loop`` from another thread."""
     if loop is None or loop.is_closed():
         return
+    coro = coro_fn()
     try:
-        asyncio.run_coroutine_threadsafe(coro_fn(), loop)
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
     except RuntimeError:
-        pass
+        if inspect.iscoroutine(coro):
+            coro.close()
+        return
+    fut.add_done_callback(_log_future_error)
 
 
 # --------------------------------------------------------------------------- power
@@ -138,18 +156,21 @@ class Win32PowerEvents(PowerEvents):
         self.window.add_handler(win32.WM_ENDSESSION, self._on_end)
         self._started = True
 
-        def register() -> Any:
-            return win32.api().user32.RegisterSuspendResumeNotification(self.window.hwnd,
-                                                                        win32.DEVICE_NOTIFY_WINDOW_HANDLE)
+        def register() -> tuple[Any, int]:
+            a = win32.api()
+            h = a.user32.RegisterSuspendResumeNotification(self.window.hwnd,
+                                                           win32.DEVICE_NOTIFY_WINDOW_HANDLE)
+            return h, (0 if h else a.get_last_error())
 
         try:
-            self._srn_handle = await asyncio.wrap_future(self.window.call(register)) or None
+            handle, err = await asyncio.wrap_future(self.window.call(register))
+            self._srn_handle = handle or None
         except Exception as e:  # noqa: BLE001
             logger.error("RegisterSuspendResumeNotification failed: %s", e)
             return
         if not self._srn_handle:
             # Plain S3 sleep still reaches a top-level window; Modern Standby may not
-            logger.error("RegisterSuspendResumeNotification failed (%s)", win32.api().get_last_error())
+            logger.error("RegisterSuspendResumeNotification failed (%s)", err)
 
     async def stop(self) -> None:
         if not self._started:
@@ -240,25 +261,61 @@ class Win32SessionLockMonitor(ScreenLockMonitor):
         self.loop: asyncio.AbstractEventLoop | None = None
         self.on_change: BoolHandler | None = None
         self._registered = False
+        self._retry_task: asyncio.Task[None] | None = None
+
+    async def _try_register(self) -> tuple[bool, int]:
+        def register() -> tuple[int, int]:
+            a = win32.api()
+            ok = a.wtsapi32.WTSRegisterSessionNotification(self.window.hwnd,
+                                                           win32.NOTIFY_FOR_THIS_SESSION)
+            return ok, (0 if ok else a.get_last_error())
+
+        ok, err = await asyncio.wrap_future(self.window.call(register))
+        if ok:
+            self._registered = True
+            return True, 0
+        return False, err
 
     async def start(self, on_change: BoolHandler) -> None:
         self.loop = asyncio.get_running_loop()
         self.on_change = on_change
         self.window.ensure_started()
         self.window.add_handler(win32.WM_WTSSESSION_CHANGE, self._on_session)
-        err = 0
-        for attempt in range(self.REGISTER_ATTEMPTS):  # early at logon (Run key) the WTS service may not answer yet
-            ok = await asyncio.wrap_future(self.window.call(
-                lambda: win32.api().wtsapi32.WTSRegisterSessionNotification(self.window.hwnd,
-                                                                            win32.NOTIFY_FOR_THIS_SESSION)))
-            if ok:
-                self._registered = True
-                return
-            err = win32.api().get_last_error()
-            await asyncio.sleep(self.REGISTER_RETRY_S)
+        ok, err = await self._try_register()
+        if ok:
+            return
+        remaining = max(0, self.REGISTER_ATTEMPTS - 1)
+        if remaining == 0:
+            self.window.remove_handler(win32.WM_WTSSESSION_CHANGE, self._on_session)
+            logger.warning("WTSRegisterSessionNotification failed (%s); lock/unlock won't be seen", err)
+            return
+        self._retry_task = asyncio.create_task(self._retry_register(remaining, err))
+
+    async def _retry_register(self, attempts: int, last_err: int) -> None:
+        err: Any = last_err
+        try:
+            for _ in range(attempts):  # early at logon (Run key) the WTS service may not answer yet
+                await asyncio.sleep(self.REGISTER_RETRY_S)
+                if not self.window.running:
+                    break
+                ok, err = await self._try_register()
+                if ok:
+                    return
+        except asyncio.CancelledError:
+            return
+        except Exception as e:  # noqa: BLE001
+            err = e
+        self.window.remove_handler(win32.WM_WTSSESSION_CHANGE, self._on_session)
         logger.warning("WTSRegisterSessionNotification failed (%s); lock/unlock won't be seen", err)
 
     async def stop(self) -> None:
+        task, self._retry_task = self._retry_task, None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         self.window.remove_handler(win32.WM_WTSSESSION_CHANGE, self._on_session)
         if self._registered and self.window.running:
             self._registered = False
@@ -299,13 +356,16 @@ class Win32DisplayState(DisplayStateEvents):
         self.window.add_handler(win32.WM_POWERBROADCAST, self._on_power)
         self._guid = win32.GUID.from_string(win32.GUID_CONSOLE_DISPLAY_STATE)
 
-        def register() -> Any:
-            return win32.api().user32.RegisterPowerSettingNotification(
+        def register() -> tuple[Any, int]:
+            a = win32.api()
+            h = a.user32.RegisterPowerSettingNotification(
                 self.window.hwnd, ctypes.byref(self._guid), win32.DEVICE_NOTIFY_WINDOW_HANDLE)
+            return h, (0 if h else a.get_last_error())
 
-        self._handle = await asyncio.wrap_future(self.window.call(register)) or None
+        handle, err = await asyncio.wrap_future(self.window.call(register))
+        self._handle = handle or None
         if not self._handle:
-            logger.warning("RegisterPowerSettingNotification failed (%s)", win32.api().get_last_error())
+            logger.warning("RegisterPowerSettingNotification failed (%s)", err)
 
     async def stop(self) -> None:
         self.window.remove_handler(win32.WM_POWERBROADCAST, self._on_power)
@@ -431,6 +491,21 @@ class Win32KeepAwake(KeepAwake):
 # --------------------------------------------------------------------------- notifications
 
 
+def register_aumid_hkey(winreg_mod: Any = None) -> None:
+    """Register ``HKCU\\Software\\Classes\\AppUserModelId\\Lumitron.App`` so toasts show "Lumitron"."""
+    try:
+        wr = winreg_mod
+        if wr is None:
+            import winreg
+
+            wr = winreg
+        key = rf"Software\Classes\AppUserModelId\{AUMID}"
+        with wr.CreateKeyEx(wr.HKEY_CURRENT_USER, key, 0, wr.KEY_SET_VALUE) as k:
+            wr.SetValueEx(k, "DisplayName", 0, wr.REG_SZ, "Lumitron")  # IconUri would need an .ico
+    except (ImportError, OSError) as e:
+        logger.debug("AppUserModelId registration failed: %s", e)
+
+
 class Win32Notifier(Notifier):
     """Toasts via ``windows-toasts`` (WinRT ``ToastNotificationManager``) with one button per action; the click
     arrives on a WinRT thread and runs ``on_action(action_id)`` on the daemon loop. Clicks only reach us while this
@@ -460,6 +535,7 @@ class Win32Notifier(Notifier):
                     else:
                         from windows_toasts import InteractableWindowsToaster
 
+                        register_aumid_hkey()
                         self._toaster = InteractableWindowsToaster("Lumitron", notifierAUMID=AUMID)
                 except Exception as e:  # noqa: BLE001 - not installed, or WinRT unavailable
                     logger.info("Toast notifications unavailable: %s", e)
@@ -579,7 +655,24 @@ class RegistryRunAutostart(Autostart):
         return self._command if self._command is not None else app_command()
 
     def command_line(self) -> str:
-        return subprocess.list2cmdline(self.command)
+        cmd = list(self.command)
+        if not cmd:
+            return ""
+        exe = subprocess.list2cmdline([cmd[0]])
+        if not (exe.startswith('"') and exe.endswith('"')):
+            exe = f'"{exe}"'
+        rest = subprocess.list2cmdline(cmd[1:]) if len(cmd) > 1 else ""
+        return f"{exe} {rest}" if rest else exe
+
+    @staticmethod
+    def _norm_cmdline(value: str) -> str:
+        s = value.strip()
+        if s.startswith('"'):
+            end = s.find('"', 1)
+            if end != -1:
+                exe, rest = s[1:end], s[end + 1:].strip()
+                s = f"{exe} {rest}" if rest else exe
+        return os.path.normcase(s)
 
     def _read(self) -> str | None:
         wr = self.winreg
@@ -618,7 +711,7 @@ class RegistryRunAutostart(Autostart):
 
     def is_enabled(self) -> bool:
         cur = self._read()
-        return cur is not None and os.path.normcase(cur.strip()) == os.path.normcase(self.command_line())
+        return cur is not None and self._norm_cmdline(cur) == self._norm_cmdline(self.command_line())
 
 
 # --------------------------------------------------------------------------- LAN, windows, pointer

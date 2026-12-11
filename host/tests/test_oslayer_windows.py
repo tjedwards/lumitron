@@ -154,6 +154,24 @@ class MessageWindowLogic(Win32Case):
             mw.call(lambda: 1).result(0)
         self.assertEqual(len(mw._queue), 0)
 
+    async def test_call_after_stop_or_hwnd_none_rejects_with_oserror(self):
+        mw = msgwindow.MessageWindow()
+        mw.hwnd = 5
+        mw._thread = SimpleNamespace(is_alive=lambda: True, join=lambda t=None: None)
+        mw.stop()
+        self.api.user32.PostMessageW.reset_mock()
+        with self.assertRaises(OSError):
+            mw.call(lambda: 1).result(0)
+        self.api.user32.PostMessageW.assert_not_called()
+
+        # Race: ensure_started returns, but hwnd became None before PostMessageW
+        mw2 = msgwindow.MessageWindow()
+        mw2.hwnd = None
+        mw2.ensure_started = lambda timeout=5.0: None
+        with self.assertRaises(OSError):
+            mw2.call(lambda: 1).result(0)
+        self.api.user32.PostMessageW.assert_not_called()
+
 
 class PowerEventsTests(Win32Case):
     async def asyncSetUp(self):
@@ -279,8 +297,34 @@ class SessionAndDisplay(Win32Case):
         mon = adapters.Win32SessionLockMonitor(self.win)
         mon.REGISTER_RETRY_S = 0
         await mon.start(lambda v: asyncio.sleep(0))
+        self.assertFalse(mon._registered)  # start() returned after the first attempt, retries run in background
+        self.assertEqual(self.api.wtsapi32.WTSRegisterSessionNotification.call_count, 1)
+        self.assertIsNotNone(mon._retry_task)
+        await mon._retry_task
         self.assertTrue(mon._registered)
         self.assertEqual(self.api.wtsapi32.WTSRegisterSessionNotification.call_count, 3)
+
+    async def test_lock_registration_does_not_block_start_and_cleans_up_on_failure(self):
+        self.api.wtsapi32.WTSRegisterSessionNotification.return_value = 0
+        self.api.get_last_error = lambda: 1702
+        mon = adapters.Win32SessionLockMonitor(self.win)
+        mon.REGISTER_ATTEMPTS = 3
+        mon.REGISTER_RETRY_S = 10.0
+        await asyncio.wait_for(mon.start(lambda v: asyncio.sleep(0)), 0.5)  # does not sleep 10 s
+        self.assertEqual(self.api.wtsapi32.WTSRegisterSessionNotification.call_count, 1)
+        self.assertIsNotNone(mon._retry_task)
+        await mon.stop()  # cancels background retry promptly
+        self.assertIsNone(mon._retry_task)
+
+        # Exhausting all attempts removes the window handler and logs the window-thread error code
+        mon2 = adapters.Win32SessionLockMonitor(self.win)
+        mon2.REGISTER_ATTEMPTS = 2
+        mon2.REGISTER_RETRY_S = 0
+        with self.assertLogs("lumitron_host.oslayer.windows", "WARNING") as logs:
+            await mon2.start(lambda v: asyncio.sleep(0))
+            await mon2._retry_task
+        self.assertIn("1702", "\n".join(logs.output))
+        self.assertNotIn(mon2._on_session, self.win._handlers[win32.WM_WTSSESSION_CHANGE])
 
     async def test_display_state_skips_the_initial_state_and_repeats(self):
         seen = []
@@ -519,6 +563,18 @@ class AutostartTests(unittest.TestCase):
         self.reg.values[(adapters.RUN_KEY, adapters.RUN_VALUE)] = f'"{exe.upper()}"'  # Inno Setup, other case
         self.assertEqual(a.is_enabled(), WINDOWS)  # case-insensitive paths are a Windows rule (os.path.normcase)
 
+    def test_non_spaced_path_matches_inno_quoting_and_unquoted(self):
+        reg = FakeWinreg()
+        exe = r"C:\Users\Alice\AppData\Local\Programs\Lumitron\Lumitron.exe"
+        a = adapters.RegistryRunAutostart(reg, [exe], mock.Mock(), is_running=lambda: False)
+        self.assertEqual(a.command_line(), f'"{exe}"')
+        reg.values[(adapters.RUN_KEY, adapters.RUN_VALUE)] = f'"{exe}"'  # Inno Setup quotes unconditionally
+        self.assertTrue(a.is_enabled())
+        reg.values[(adapters.RUN_KEY, adapters.RUN_VALUE)] = exe  # unquoted value still recognized
+        self.assertTrue(a.is_enabled())
+        a.enable(start_now=False)
+        self.assertEqual(reg.values[(adapters.RUN_KEY, adapters.RUN_VALUE)], f'"{exe}"')
+
     def test_source_install_command(self):
         with mock.patch.object(sys, "frozen", False, create=True):
             cmd = adapters.app_command()
@@ -626,6 +682,61 @@ class LayerLifecycle(Win32Case):
         with self.assertLogs("lumitron_host.oslayer.windows", "WARNING"):
             self.assertFalse(await asyncio.to_thread(layer.request_stop_and_wait, 0.05))
 
+    async def test_double_install_stop_handler_unregisters_previous_and_clears_on_fail(self):
+        self.api.kernel32.GetConsoleWindow.return_value = 1
+        self.api.kernel32.SetConsoleCtrlHandler.return_value = 1
+        layer = WindowsLayer(self.win)
+        loop = asyncio.get_running_loop()
+        layer.install_stop_handler(loop, lambda: None)
+        first = layer._console_handler
+        self.assertIsNotNone(first)
+        layer.install_stop_handler(loop, lambda: None)
+        second = layer._console_handler
+        self.assertIsNotNone(second)
+        self.assertIsNot(first, second)
+        calls = self.api.kernel32.SetConsoleCtrlHandler.call_args_list
+        self.assertEqual(calls, [mock.call(first, True), mock.call(first, False), mock.call(second, True)])
+        # Failure to register clears _console_handler instead of holding an unregistered callback
+        self.api.kernel32.SetConsoleCtrlHandler.side_effect = [1, 0]  # unregister second succeeds, register third fails
+        layer.install_stop_handler(loop, lambda: None)
+        self.assertIsNone(layer._console_handler)
+
+    def test_register_aumid_hkey_writes_display_name(self):
+        reg = FakeWinreg()
+        adapters.register_aumid_hkey(reg)
+        self.assertEqual(reg.values[(rf"Software\Classes\AppUserModelId\{adapters.AUMID}", "DisplayName")], "Lumitron")
+
+    async def test_schedule_logs_exceptions_and_closes_coroutine_on_closed_loop(self):
+        loop = asyncio.get_running_loop()
+
+        async def boom():
+            raise RuntimeError("callback boom")
+
+        with self.assertLogs("lumitron_host.oslayer.windows", "ERROR") as logs:
+            adapters._schedule(loop, boom)
+            await asyncio.sleep(0.02)
+        self.assertIn("callback boom", "\n".join(logs.output))
+
+        # Loop-close race: run_coroutine_threadsafe raises RuntimeError -> coroutine must be closed
+        fake_loop = mock.Mock()
+        fake_loop.is_closed.return_value = False
+        created = []
+
+        async def work():
+            return None
+
+        def factory():
+            c = work()
+            created.append(c)
+            return c
+
+        with mock.patch("asyncio.run_coroutine_threadsafe", side_effect=RuntimeError("loop closed")):
+            adapters._schedule(fake_loop, factory)
+            adapters._run_blocking(fake_loop, factory, 1.0, "test")
+        self.assertEqual(len(created), 2)
+        for coro in created:
+            self.assertIsNone(coro.cr_frame)
+
 
 class CaptureTests(unittest.IsolatedAsyncioTestCase):
     def test_bgra_to_rgb(self):
@@ -660,6 +771,37 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("closed", threads)
         with self.assertRaises(ValueError):
             await cap.start((0, 0, 0, 5))
+
+    async def test_start_failure_recovers_on_retry(self):
+        attempts = 0
+
+        class Shot:
+            width, height, rgb = 1, 1, b"\xaa\xbb\xcc"
+
+        class Sct:
+            def grab(self, mon):
+                return Shot()
+
+            def close(self):
+                pass
+
+        def flaky_mss():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("mss init failed")
+            return Sct()
+
+        cap = capture.Win32ScreenCapture(mss_factory=flaky_mss, dpi_aware=lambda: True)
+        with self.assertRaises(RuntimeError):
+            await cap.start((0, 0, 1, 1))
+        self.assertIsNone(cap._pool)
+        self.assertIsNone(await cap.frame())
+
+        await cap.start((0, 0, 1, 1))
+        self.assertIsNotNone(cap._pool)
+        self.assertEqual(await cap.frame(), (1, 1, b"\xaa\xbb\xcc"))
+        await cap.stop()
 
 
 # --------------------------------------------------------------------------- real Win32 (windows-latest)

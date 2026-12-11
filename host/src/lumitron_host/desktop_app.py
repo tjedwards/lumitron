@@ -11,6 +11,7 @@ returns and the process exits, which releases the mutex the installer waits on.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import sys
 import threading
@@ -94,14 +95,24 @@ class DaemonThread:
             return False
         return (time.monotonic() if now is None else now) - self.stop_requested_at > STOP_GRACE_S
 
+    def remaining_grace(self, now: float | None = None) -> float:
+        """Seconds left in ``STOP_GRACE_S`` since ``request_stop()`` (0.0 if expired)."""
+        if self.stop_requested_at is None:
+            return STOP_GRACE_S
+        elapsed = (time.monotonic() if now is None else now) - self.stop_requested_at
+        return max(0.0, STOP_GRACE_S - elapsed)
+
     def submit(self, coro_fn: Callable[[], Any]) -> Any:
         """Run ``coro_fn()`` on the daemon loop; returns the concurrent future (None if the daemon is gone)."""
         loop = self.loop
         if loop is None or self.finished.is_set() or loop.is_closed():
             return None
+        coro = coro_fn()
         try:
-            return asyncio.run_coroutine_threadsafe(coro_fn(), loop)
+            return asyncio.run_coroutine_threadsafe(coro, loop)
         except RuntimeError:
+            if inspect.iscoroutine(coro):
+                coro.close()
             return None
 
     def join(self, timeout: float | None = None) -> None:
@@ -134,7 +145,7 @@ def default_daemon_factory() -> Any:
     from .config import AppConfig
     from .daemon import LGC6Daemon
 
-    return LGC6Daemon(AppConfig.load(None))
+    return LGC6Daemon(AppConfig.load())
 
 
 def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daemon_factory) -> int:
@@ -144,7 +155,7 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
     layer = oslayer.current()
     setup_logging(layer.paths.log_dir, debug="--debug" in (argv or []))
     try:
-        from PySide6.QtCore import QObject, QTimer, Signal
+        from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
         from PySide6.QtGui import QAction, QIcon
         from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
     except ImportError as e:
@@ -194,9 +205,13 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
                     autostart.disable()
             except Exception as e:  # noqa: BLE001
                 logger.warning("Start at login: %s", e)
-            act_login.setChecked(autostart.is_enabled())
+            was = act_login.blockSignals(True)
+            try:
+                act_login.setChecked(autostart.is_enabled())
+            finally:
+                act_login.blockSignals(was)
 
-        act_login.toggled.connect(toggle_login)
+        act_login.triggered.connect(toggle_login)
         menu.addAction(act_login)
 
     menu.addSeparator()
@@ -209,22 +224,31 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
                                                      QSystemTrayIcon.ActivationReason.DoubleClick) else None)
 
     # Balloon fallback for notifications (no toast channel): clicking the message runs the first action.
-    # balloon() is called on the daemon thread; the signal hands the message to the GUI thread (queued).
-    class _Bridge(QObject):
-        show_message = Signal(str, str)
-
-    bridge = _Bridge()
-    bridge.show_message.connect(lambda t, b: tray.showMessage(t, b, QSystemTrayIcon.MessageIcon.Information))
+    # balloon() is called on the daemon thread; the queued slot updates pending_click and shows on the GUI thread.
+    supports_messages = QSystemTrayIcon.supportsMessages()
     pending_click: dict[str, Any] = {}
     tray_shown = threading.Event()
 
+    class _Bridge(QObject):
+        show_message = Signal(str, str, object)
+
+        @Slot(str, str, object)
+        def _show(self, title: str, body: str, click_fn: Any) -> None:
+            if not tray_shown.is_set():
+                return
+            pending_click.clear()
+            if click_fn is not None:
+                pending_click["fn"] = click_fn
+            tray.showMessage(title, body, QSystemTrayIcon.MessageIcon.Information)
+
+    bridge = _Bridge(app)
+    bridge.show_message.connect(bridge._show, Qt.ConnectionType.QueuedConnection)
+
     def balloon(title: str, body: str, actions: Any = None, on_action: Any = None) -> bool:
-        if not tray_shown.is_set() or not QSystemTrayIcon.supportsMessages():
+        if not tray_shown.is_set() or not supports_messages:
             return False
-        pending_click.clear()
-        if actions and on_action is not None:
-            pending_click["fn"] = (on_action, list(actions)[0][0])
-        bridge.show_message.emit(title, body)
+        click_fn = (on_action, list(actions)[0][0]) if (actions and on_action is not None) else None
+        bridge.show_message.emit(title, body, click_fn)
         return True
 
     def on_message_clicked() -> None:
@@ -235,7 +259,7 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
 
         async def _run() -> None:
             res = cb(action_id)
-            if asyncio.iscoroutine(res):
+            if inspect.isawaitable(res):
                 await res
 
         dt.submit(_run)
@@ -264,6 +288,8 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
         # Qt may leave exec() on its own (session end): never return while the daemon still shuts down
         if hasattr(notifier, "set_fallback"):
             notifier.set_fallback(None)
+        tray_shown.clear()
+        tray.hide()
         dt.request_stop()
-        dt.join(STOP_GRACE_S)
+        dt.join(dt.remaining_grace())
     return 1 if (dt.error is not None and rc == 0) else rc

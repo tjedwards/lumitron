@@ -111,13 +111,47 @@ class DaemonThreadTests(unittest.TestCase):
         dt.stop_requested_at = time.monotonic()
         self.assertFalse(dt.should_quit())
         self.assertTrue(dt.should_quit(now=dt.stop_requested_at + desktop_app.STOP_GRACE_S + 1))
+        self.assertAlmostEqual(dt.remaining_grace(now=dt.stop_requested_at + 3.0), desktop_app.STOP_GRACE_S - 3.0)
+        self.assertEqual(dt.remaining_grace(now=dt.stop_requested_at + desktop_app.STOP_GRACE_S + 1), 0.0)
+
+    def test_submit_closes_coroutine_on_closed_loop_race(self):
+        dt = desktop_app.DaemonThread(FakeDaemon)
+        dt.loop = mock.Mock()
+        dt.loop.is_closed.return_value = False
+        created = []
+
+        async def work():
+            return 1
+
+        def factory():
+            c = work()
+            created.append(c)
+            return c
+
+        with mock.patch("asyncio.run_coroutine_threadsafe", side_effect=RuntimeError("loop closed")):
+            self.assertIsNone(dt.submit(factory))
+        self.assertEqual(len(created), 1)
+        self.assertIsNone(created[0].cr_frame)  # closed, not leaked
+
+    def test_default_daemon_factory_calls_app_config_load_without_args(self):
+        cfg = object()
+        fake_daemon = object()
+        with mock.patch("lumitron_host.config.AppConfig.load", return_value=cfg) as load, \
+                mock.patch("lumitron_host.daemon.LGC6Daemon", return_value=fake_daemon) as daemon_cls:
+            self.assertIs(desktop_app.default_daemon_factory(), fake_daemon)
+        load.assert_called_once_with()
+        daemon_cls.assert_called_once_with(cfg)
 
 
 @unittest.skipUnless(HAVE_PYSIDE, "PySide6 not installed (uv sync --extra ui)")
 class TrayAppRun(unittest.TestCase):
     def test_app_quits_when_the_daemon_stops(self):
+        from lumitron_host import oslayer
+
         env = {"QT_QPA_PLATFORM": "offscreen"}
-        with mock.patch.dict(os.environ, env), mock.patch.object(desktop_app, "setup_logging"):
+        layer = oslayer.current()
+        with mock.patch.dict(os.environ, env), mock.patch.object(desktop_app, "setup_logging"), \
+                mock.patch.object(layer, "prepare_app", create=True):
             t0 = time.monotonic()
             rc = desktop_app.run([], factory=lambda: FakeDaemon(stop_after=0.3))
         self.assertEqual(rc, 0)
@@ -162,6 +196,30 @@ class FrozenEntry(unittest.TestCase):
         run.assert_called_once_with([])
         release.assert_not_called()  # the kernel releases it when the process is gone
         self.assertTrue(self.app._HARD_EXIT[0])
+
+    def test_debug_flag_routes_to_tray_app(self):
+        with mock.patch.object(self.app, "_hold_app_mutex", return_value=(1234, True)), \
+                mock.patch("lumitron_host.host_update.prune"), \
+                mock.patch("lumitron_host.host_update.apply_pending_at_startup", return_value=None), \
+                mock.patch("lumitron_host.desktop_app.run", return_value=0) as run, \
+                mock.patch("lumitron_host.cli.main") as cli:
+            self.assertEqual(self.app.main(["Lumitron.exe", "--debug"]), 0)
+        run.assert_called_once_with(["--debug"])
+        cli.assert_not_called()
+
+    def test_raise_running_app_calls_app_config_load_without_args(self):
+        cfg = SimpleNamespace(corner=SimpleNamespace(http_port=18765))
+        resp = mock.Mock()
+        with mock.patch("lumitron_host.oslayer.windows.adapters.allow_foreground") as allow, \
+                mock.patch("lumitron_host.config.AppConfig.load", return_value=cfg) as load, \
+                mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+            self.app._raise_running_app()
+        allow.assert_called_once_with()
+        load.assert_called_once_with()
+        req = urlopen.call_args.args[0]
+        self.assertEqual(req.full_url, "http://127.0.0.1:18765/lumitron/ui")
+        self.assertEqual(req.get_method(), "POST")
+        resp.close.assert_called_once_with()
 
     def test_pending_update_restarts_before_the_app(self):
         with mock.patch.object(self.app, "_hold_app_mutex", return_value=(1234, True)), \
@@ -247,6 +305,34 @@ class DaemonWindowsWiring(unittest.IsolatedAsyncioTestCase):
         proc.terminate.assert_called_once()
         self.assertIsNone(d._ui_proc)
 
+    async def test_manager_not_spawned_after_stop_and_kill_waits(self):
+        d = self.make()
+        d.os = SimpleNamespace(name="windows", activate_window=mock.AsyncMock(return_value=True))
+        d._stop_event = asyncio.Event()
+        d._stop_event.set()
+        with mock.patch("asyncio.create_subprocess_exec", mock.AsyncMock()) as spawn:
+            code, _body = await d._open_lumitron_ui()
+        self.assertEqual(code, 503)
+        spawn.assert_not_awaited()
+
+        wait_calls = 0
+
+        async def slow_then_done():
+            nonlocal wait_calls
+            wait_calls += 1
+            if wait_calls == 1:
+                await asyncio.sleep(10)
+            return -9
+
+        proc = SimpleNamespace(pid=99, returncode=None, terminate=mock.Mock(), kill=mock.Mock(),
+                               wait=slow_then_done)
+        d._ui_proc = proc
+        await d._close_lumitron_ui_process(timeout_s=0.01)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        self.assertIsNone(d._ui_proc)
+        self.assertEqual(wait_calls, 2)
+
 
 class ScreenMirrorGuard(unittest.IsolatedAsyncioTestCase):
     async def test_not_supported_off_linux(self):
@@ -274,6 +360,19 @@ class CliInstallWindows(unittest.TestCase):
             self.assertEqual(cli._run_install(cfg, start_now=False), 0)
         cfg.save.assert_called_once()
         autostart.enable.assert_called_once_with(start_now=False)
+
+    def test_cli_ui_allows_foreground_before_daemon_call(self):
+        from lumitron_host import cli
+
+        order = []
+        layer = SimpleNamespace(allow_foreground=lambda: order.append("allow"))
+        with mock.patch.object(cli.oslayer, "current", return_value=layer), \
+                mock.patch.object(cli, "_daemon_lumitron_call",
+                                  side_effect=lambda *a: order.append("call") or (200, {"action": "activated"})), \
+                mock.patch("builtins.print"):
+            rc = cli._run_lumitron_via_daemon(mock.Mock(), SimpleNamespace(), "ui")
+        self.assertEqual(rc, 0)
+        self.assertEqual(order, ["allow", "call"])
 
 
 if __name__ == "__main__":

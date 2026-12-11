@@ -1526,6 +1526,9 @@ class LGC6Daemon:
         if getattr(self, "_ui_lock", None) is None:
             self._ui_lock = asyncio.Lock()
         async with self._ui_lock:
+            stop_ev = getattr(self, "_stop_event", None)
+            if stop_ev is not None and stop_ev.is_set():
+                return 503, {"error": "daemon is shutting down"}
             proc = getattr(self, "_ui_proc", None)
             if proc is not None and proc.returncode is None:
                 ok = await self.os.activate_window(LUMITRON_UI_CAPTION, pid=proc.pid)
@@ -1543,17 +1546,21 @@ class LGC6Daemon:
 
     async def _close_lumitron_ui_process(self, timeout_s: float = 2.0) -> None:
         """Windows: the Manager is our child; end it with the daemon (an update must not find its files in use)."""
-        proc, self._ui_proc = getattr(self, "_ui_proc", None), None
-        if proc is None or proc.returncode is not None:
-            return
-        try:
-            proc.terminate()
-            await asyncio.wait_for(proc.wait(), timeout_s)
-        except (ProcessLookupError, OSError):
-            pass
-        except asyncio.TimeoutError:
+        if getattr(self, "_ui_lock", None) is None:
+            self._ui_lock = asyncio.Lock()
+        async with self._ui_lock:
+            proc, self._ui_proc = getattr(self, "_ui_proc", None), None
+            if proc is None or proc.returncode is not None:
+                return
             try:
-                proc.kill()
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout_s)
+            except TimeoutError:  # before OSError: TimeoutError is one
+                try:
+                    proc.kill()
+                    await asyncio.wait_for(proc.wait(), 1.0)  # TerminateProcess is asynchronous
+                except (TimeoutError, ProcessLookupError, OSError):
+                    pass
             except (ProcessLookupError, OSError):
                 pass
 
@@ -1626,6 +1633,13 @@ class LGC6Daemon:
         await self.shutdown()
 
     async def shutdown(self) -> None:
+        try:
+            await self._shutdown_steps()
+        finally:
+            # Always: releases the OS layer (Windows: a WM_ENDSESSION handler waits for this)
+            await self.os.close()
+
+    async def _shutdown_steps(self) -> None:
         logger.info("Shutting down LG C6 daemon...")
         # SIGTERM can beat PrepareForShutdown (or its delay lock may be missing): make sure
         # the panel is on the USB budget before the client goes away.
@@ -1682,4 +1696,3 @@ class LGC6Daemon:
             await self.display_state.stop()
         if hasattr(self.notifier, "stop"):
             self.notifier.stop()
-        await self.os.close()

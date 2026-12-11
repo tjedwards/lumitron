@@ -115,6 +115,12 @@ jobs:
           from lumitron_host import oslayer; assert oslayer.current().name == 'windows'"
       - name: PyInstaller onedir app
         run: uv run --no-sync pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/windows/lumitron.spec
+      - name: Smoke test frozen exe
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $p = Start-Process -FilePath "dist\Lumitron\Lumitron.exe" -ArgumentList "--ui-host", "manager", "--check-ms", "2500" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "Frozen exe smoke test failed (exit $($p.ExitCode))"; exit 1 }
       - name: Inno Setup (pinned)
         run: |
           $want = "6.7.1"

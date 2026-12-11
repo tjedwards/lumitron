@@ -80,8 +80,13 @@ class Win32ScreenCapture(ScreenCapture):
             raise ValueError("capture region must have a positive size")
         self.region = (x, y, w, h)
         if self._pool is None:
-            self._pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="lumitron-capture")
-            await asyncio.wrap_future(self._pool.submit(self._open))
+            pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="lumitron-capture")
+            try:
+                await asyncio.wrap_future(pool.submit(self._open))
+            except BaseException:
+                pool.shutdown(wait=False)
+                raise
+            self._pool = pool
 
     async def frame(self) -> tuple[int, int, bytes] | None:
         if self._pool is None:

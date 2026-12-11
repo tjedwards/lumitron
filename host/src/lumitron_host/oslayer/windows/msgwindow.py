@@ -33,7 +33,9 @@ class MessageWindow:
         self.hwnd: int | None = None
         self._handlers: dict[int, list[Handler]] = collections.defaultdict(list)
         self._hlock = threading.Lock()
+        self._qlock = threading.Lock()
         self._queue: collections.deque[tuple[Callable[[], Any], concurrent.futures.Future]] = collections.deque()
+        self._closing = False
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._error: BaseException | None = None
@@ -43,13 +45,15 @@ class MessageWindow:
     # ------------------------------------------------------------------ lifecycle
     @property
     def running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive() and self.hwnd is not None
+        return not self._closing and self._thread is not None and self._thread.is_alive() and self.hwnd is not None
 
     def ensure_started(self, timeout: float = 5.0) -> None:
         """Start the window thread once; raise OSError if the window could not be created."""
         with self._start_lock:
             if self.running:
                 return
+            with self._qlock:
+                self._closing = False
             self._ready.clear()
             self._error = None
             self._thread = threading.Thread(target=self._run, name="lumitron-win32-window", daemon=True)
@@ -60,14 +64,25 @@ class MessageWindow:
                 raise OSError(f"the hidden Win32 window failed: {self._error}")
 
     def stop(self, timeout: float = 5.0) -> None:
-        thread, hwnd = self._thread, self.hwnd
+        with self._qlock:
+            self._closing = True
+            thread, hwnd = self._thread, self.hwnd
         if thread is None:
             return
         if hwnd and thread.is_alive():
             win32.api().user32.PostMessageW(hwnd, win32.WM_CLOSE, 0, 0)
         if thread is not threading.current_thread():
             thread.join(timeout)
-        self._thread = None
+        leftover: list[concurrent.futures.Future] = []
+        with self._qlock:
+            self._thread = None
+            self.hwnd = None
+            while self._queue:
+                _, fut = self._queue.popleft()
+                leftover.append(fut)
+        for fut in leftover:
+            if not fut.done():
+                fut.set_exception(OSError("the hidden Win32 window is closed"))
 
     def on_window_thread(self) -> bool:
         return self._thread is not None and threading.current_thread() is self._thread
@@ -106,14 +121,31 @@ class MessageWindow:
         if self.on_window_thread():
             self._run_call(fn, fut)
             return fut
-        self.ensure_started()
-        self._queue.append((fn, fut))
-        if not win32.api().user32.PostMessageW(self.hwnd, win32.WM_APP, 0, 0):
+        with self._qlock:
+            if self._closing:
+                fut.set_exception(OSError("the hidden Win32 window is closed"))
+                return fut
+        if not self.running:
             try:
-                self._queue.remove((fn, fut))
-            except ValueError:
-                return fut  # the pump got it after all
-            fut.set_exception(OSError(f"PostMessageW failed ({win32.api().get_last_error()})"))
+                self.ensure_started()
+            except OSError as e:
+                fut.set_exception(e)
+                return fut
+        with self._qlock:
+            hwnd = self.hwnd
+            if self._closing or not hwnd:
+                fut.set_exception(OSError("the hidden Win32 window is closed"))
+                return fut
+            self._queue.append((fn, fut))
+        if not win32.api().user32.PostMessageW(hwnd, win32.WM_APP, 0, 0):
+            with self._qlock:
+                try:
+                    self._queue.remove((fn, fut))
+                    removed = True
+                except ValueError:
+                    removed = False
+            if removed:
+                fut.set_exception(OSError(f"PostMessageW failed ({win32.api().get_last_error()})"))
         return fut
 
     def call_sync(self, fn: Callable[[], Any], timeout: float = 5.0) -> Any:
@@ -135,11 +167,11 @@ class MessageWindow:
         self._drain_queue()
 
     def _drain_queue(self) -> None:
-        while self._queue:
-            try:
+        while True:
+            with self._qlock:
+                if not self._queue:
+                    break
                 fn, fut = self._queue.popleft()
-            except IndexError:
-                break
             self._run_call(fn, fut)
 
     # ------------------------------------------------------------------ the thread
@@ -150,6 +182,7 @@ class MessageWindow:
                 self._drain_queue()
                 return 0
             if msg == win32.WM_CLOSE:
+                self._drain_queue()
                 a.user32.DestroyWindow(hwnd)
                 return 0
             if msg == win32.WM_DESTROY:
@@ -195,6 +228,9 @@ class MessageWindow:
                 a.user32.TranslateMessage(ctypes.byref(msg))
                 a.user32.DispatchMessageW(ctypes.byref(msg))
         finally:
-            self.hwnd = None
-            self._drain_queue()  # anything queued after WM_CLOSE runs here, still on this thread
+            with self._qlock:
+                self._closing = True
+            self._drain_queue()  # anything queued before closing runs here, still on this thread (with hwnd intact)
+            with self._qlock:
+                self.hwnd = None
             a.user32.UnregisterClassW(class_name, hinst)
