@@ -322,7 +322,7 @@ class LumitronController(LumitronApiMixin):
             return
         host = self.host
         inp_away = self.current_inputs().away
-        if isinstance(inp_away, bool) and inp_away != self._away_sent:
+        if self.panel and self._fails == 0 and isinstance(inp_away, bool) and inp_away != self._away_sent:
             self._next_poll = 0.0
         if now >= self._next_poll and not await self._poll(host, now):
             return
@@ -363,9 +363,9 @@ class LumitronController(LumitronApiMixin):
                 self._lost(str(e))
             return False
         self._fails = 0
-        if isinstance(inp.away, bool):
-            self._away_sent = inp.away
         self._on_state(st, now)
+        if st.get("ok") and isinstance(inp.away, bool):
+            self._away_sent = inp.away
         return True
 
     def _on_state(self, st: dict[str, Any], now: float) -> None:

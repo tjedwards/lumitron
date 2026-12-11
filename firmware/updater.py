@@ -5,7 +5,7 @@ boot-time logic.
 
 The coordinator owns one Updater:
   - run():        background task: trial health check + commit, the daily check in the 03:00-04:30 window
-  - request(a):   the UDP `update` command: "check" / "install" (manual "Check now") / "dismiss"
+  - request(a):   the UDP/TCP `update` command: "check" / "install" (manual "Check now") / "dismiss" / "settings"
   - status():     the state reply's `update` object
 Checks and installs run as coordinator *maintenance*: the scene fades out and is unloaded, the LEDs are blank,
 the status LED shows `updating`, UDP control keeps answering (downloads yield to asyncio between chunks).
@@ -453,6 +453,7 @@ class Updater:
 
     def tick(self):
         up = self._uptime_ms()
+        away = self.host_away()  # expire stale away_ms every tick so ticks_ms() wraparound can't resurrect it
         if self._wifi_up():
             self._wifi_seen = True
         if not self._healthy and self._app_health() is None:
@@ -485,7 +486,7 @@ class Updater:
         if (self.settings["auto"] == "auto" and not self._hold
                 and self.state == "available" and self.available is not None
                 and self._install_attempt != (day, self.available)
-                and self.host_away() is True):
+                and away is True):
             self.coord.power.poll()
             if self.coord.power.rail == "main":
                 st = self._slots()
@@ -494,6 +495,7 @@ class Updater:
                     return
                 if st and self.available in st["bad"]:
                     self.reason = "bad version"
+                    self._install_attempt = (day, self.available)
                     return
                 self._install_attempt = (day, self.available)
                 print("[ota] away on main power: installing %s" % self.available)

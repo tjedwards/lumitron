@@ -40,7 +40,7 @@ A change to the wire lands in one commit with PROTOCOL.md, the fixtures and both
 | Port | Transport | Purpose | Owner |
 |---|---|---|---|
 | 5007 | UDP, JSON datagrams < 1.4 KB | discovery, state, commands, events | coordinator (`lumitron_control.py`) |
-| 5008 | TCP, JSON lines | config push/check, scene catalogue | coordinator (`lumitron_control.py`) |
+| 5008 | TCP, JSON lines | config push/check, scene catalogue, show_picture, update | coordinator (`lumitron_control.py`) |
 | 5005 | UDP, text | mouse stream for the `mouse` scene | scene (`lumitron_mouse.py`) |
 | 5006 | UDP, binary | screen mirror for the `screen` scene | scene (`demo_screenshot.py`) |
 

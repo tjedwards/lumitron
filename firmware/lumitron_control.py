@@ -392,7 +392,7 @@ class Control:
         raise ValueError("action must be dismiss or replay")
 
     def cmd_update(self, req):
-        """OTA (protocol/OTA.md section 11): action check / install (manual "Check now") / dismiss."""
+        """OTA (protocol/OTA.md section 11): UDP/TCP action check / install (manual "Check now") / dismiss / settings."""
         if self.coord.ota is None:
             raise ValueError("updates unavailable")
         return {"update": self.coord.ota.request(req.get("action"), req)}

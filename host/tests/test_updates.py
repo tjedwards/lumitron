@@ -17,6 +17,7 @@ from lumitron_host import oslayer
 from lumitron_host.config import AppConfig, PowerConfig
 from lumitron_host.daemon import LGC6Daemon
 from lumitron_host.lumitron import Inputs, LumitronController
+from lumitron_host.lumitron_client import LumitronError
 from lumitron_host.oslayer.base import ActionCallback, Notifier
 from lumitron_host.oslayer.null import NullNotifier
 from lumitron_host.updates import (
@@ -56,6 +57,8 @@ class FakeUpdatePanel(FakePanel):
             "key": "release",
         }
         self.tcp_update_supported = True
+        self.udp_update_supported = True
+        self.include_update_in_state = True
         self.update_reply_override: dict | None = None
 
     def datagram_received(self, data: bytes, addr) -> None:
@@ -86,16 +89,20 @@ class FakeUpdatePanel(FakePanel):
                 "scene_seq": self.scene_seq,
                 "pending": self.pending,
                 "scene_error": self.scene_error,
-                "version": self.version,
-                "channel": self.channel,
-                "update": dict(self.update_status),
             }
+            if self.include_update_in_state:
+                res["version"] = self.version
+                res["channel"] = self.channel
+                res["update"] = dict(self.update_status)
             self.transport.sendto(json.dumps(res).encode(), addr)
             return
         if cmd == "update":
             self.received.append(req)
             self.log.append(req)
-            res = self._handle_update(req)
+            if not self.udp_update_supported:
+                res = {"ok": False, "error": "unknown cmd"}
+            else:
+                res = self._handle_update(req)
             res.update(id=req.get("id"), v=1)
             self.transport.sendto(json.dumps(res).encode(), addr)
             return
@@ -327,6 +334,176 @@ class UpdateNotifierTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await panel.close()
 
+    async def test_async_panel_apply_gate_and_failure_notifications(self) -> None:
+        panel = FakeUpdatePanel()
+        await panel.start()
+        try:
+            cfg_path = Path(self.tmp.name) / "lumitron.json"
+            cfg_path.write_text(json.dumps({"pc": {"host": "127.0.0.1"}}), encoding="utf-8")
+            ctl = LumitronController(
+                lambda: Inputs(away=False),
+                config_path=cfg_path,
+                state_path=Path(self.tmp.name) / "state.json",
+                udp_port=panel.udp_port,
+                tcp_port=panel.tcp_port,
+            )
+            await ctl.client.open()
+            ctl.started = True
+            ctl.host = "127.0.0.1"
+            await ctl._poll("127.0.0.1", time.monotonic())
+
+            rec = RecordingNotifier()
+            src = PanelUpdateSource(ctl)
+            notifier = UpdateNotifier(rec, state_path=self.state_path)
+            notifier.register_source(src)
+
+            await notifier.poll_once("beta")
+            self.assertEqual(len(rec.sent), 1)
+
+            # Real firmware returns state="checking" immediately; failure happens asynchronously later
+            await rec.sent[0]["on_action"](ACTION_UPDATE_NOW)
+            self.assertTrue(notifier.last_apply["panel"].ok)
+            self.assertEqual(notifier.last_apply["panel"].state, "checking")
+            self.assertEqual(len(rec.sent), 1)
+
+            # Still checking on next poll -> no error notification yet
+            await notifier.poll_once("beta")
+            self.assertEqual(len(rec.sent), 1)
+
+            # Panel finishes check and lands on available + rail usb
+            panel.update_status = {**panel.update_status, "state": "available", "reason": "rail usb"}
+            await ctl._poll("127.0.0.1", time.monotonic())
+            await notifier.poll_once("beta")
+            self.assertEqual(len(rec.sent), 2)
+            self.assertEqual(rec.sent[1]["title"], "Lumitron update could not start")
+            self.assertEqual(rec.sent[1]["body"], "Panel is on USB power")
+            self.assertFalse(notifier.last_apply["panel"].ok)
+            self.assertEqual(notifier.last_apply["panel"].reason, "rail usb")
+
+            # Subsequent poll does not repeat the failure notice
+            await notifier.poll_once("beta")
+            self.assertEqual(len(rec.sent), 2)
+
+            # Async transition to state="failed" (e.g. bad signature) also notifies once
+            await rec.sent[0]["on_action"](ACTION_UPDATE_NOW)
+            panel.update_status = {**panel.update_status, "state": "failed", "reason": "bad signature"}
+            await ctl._poll("127.0.0.1", time.monotonic())
+            await notifier.poll_once("beta")
+            self.assertEqual(len(rec.sent), 3)
+            self.assertEqual(rec.sent[2]["title"], "Lumitron update could not start")
+            self.assertEqual(rec.sent[2]["body"], "Update signature could not be verified")
+            await ctl.stop()
+        finally:
+            await panel.close()
+
+    async def test_pre_ota_panel_unknown_cmd_and_missing_update_field(self) -> None:
+        panel = FakeUpdatePanel()
+        panel.tcp_update_supported = False
+        panel.udp_update_supported = False
+        panel.include_update_in_state = False
+        await panel.start()
+        try:
+            cfg_path = Path(self.tmp.name) / "lumitron.json"
+            cfg_path.write_text(json.dumps({"pc": {"host": "127.0.0.1"}}), encoding="utf-8")
+            ctl = LumitronController(
+                lambda: Inputs(away=False),
+                config_path=cfg_path,
+                state_path=Path(self.tmp.name) / "state.json",
+                udp_port=panel.udp_port,
+                tcp_port=panel.tcp_port,
+            )
+            await ctl.client.open()
+            ctl.started = True
+            ctl.host = "127.0.0.1"
+            await ctl._poll("127.0.0.1", time.monotonic())
+            self.assertNotIn("update", ctl.panel)
+            self.assertEqual(panel_update_view(ctl.panel)["state"], "unknown")
+
+            src = PanelUpdateSource(ctl)
+            self.assertIsNone(src.check("beta"))
+            self.assertIsNone(src.status())
+            res = await src.apply()
+            self.assertFalse(res.ok)
+            self.assertEqual(res.state, "failed")
+            self.assertEqual(res.reason, "unknown cmd")
+            self.assertEqual(res.message, human_reason("unknown cmd"))
+            self.assertEqual(panel.tcp_log[-1]["cmd"], "update")
+            self.assertEqual(panel.cmds("update")[-1]["action"], "install")
+            await ctl.stop()
+        finally:
+            await panel.close()
+
+    async def test_panel_source_suspended_and_panel_cleared_in_flight(self) -> None:
+        panel = FakeUpdatePanel()
+        await panel.start()
+        try:
+            cfg_path = Path(self.tmp.name) / "lumitron.json"
+            cfg_path.write_text(json.dumps({"pc": {"host": "127.0.0.1"}}), encoding="utf-8")
+            ctl = LumitronController(
+                lambda: Inputs(away=False),
+                config_path=cfg_path,
+                state_path=Path(self.tmp.name) / "state.json",
+                udp_port=panel.udp_port,
+                tcp_port=panel.tcp_port,
+            )
+            await ctl.client.open()
+            ctl.started = True
+            ctl.host = "127.0.0.1"
+            await ctl._poll("127.0.0.1", time.monotonic())
+            src = PanelUpdateSource(ctl)
+
+            # Suspended before TCP call
+            ctl.suspended = True
+            res_tcp = await src.apply()
+            self.assertFalse(res_tcp.ok)
+            self.assertEqual(res_tcp.state, "suspended")
+            self.assertEqual(res_tcp.reason, "suspended")
+
+            # Suspended right after TCP returns unknown cmd -> UDP fallback must not run
+            ctl.suspended = False
+            panel.tcp_update_supported = False
+            orig_tcp_call = ctl._tcp_call
+
+            async def tcp_then_suspend(fn):
+                r = await orig_tcp_call(fn)
+                ctl.suspended = True
+                return r
+
+            ctl._tcp_call = tcp_then_suspend
+            udp_before = len(panel.cmds("update"))
+            res_udp = await src.apply()
+            self.assertFalse(res_udp.ok)
+            self.assertEqual(res_udp.reason, "suspended")
+            self.assertEqual(len(panel.cmds("update")), udp_before)
+
+            # Panel lost (ctl.panel cleared to {}) while request in flight -> must not resurrect ctl.panel
+            ctl.suspended = False
+            panel.tcp_update_supported = True
+
+            async def tcp_then_lost(fn):
+                r = await orig_tcp_call(fn)
+                ctl.panel = {}
+                return r
+
+            ctl._tcp_call = tcp_then_lost
+            res_lost = await src.apply()
+            self.assertTrue(res_lost.ok)
+            self.assertEqual(ctl.panel, {})
+            await ctl.stop()
+        finally:
+            await panel.close()
+
+    async def test_failed_or_unsupported_notification_not_persisted(self) -> None:
+        src = FakeHostSource(UpdateInfo(source="panel", current="0.4.0", version="0.4.1"))
+        src.name = "panel"
+        notifier = UpdateNotifier(NullNotifier(), state_path=self.state_path)
+        notifier.register_source(src)
+
+        found = await notifier.poll_once("beta")
+        self.assertEqual(len(found), 1)
+        self.assertFalse(notifier.has_notified("panel", "0.4.1"))
+        self.assertFalse(self.state_path.exists())
+
 
 class _FakeBus:
     def __init__(self, replies=None):
@@ -337,7 +514,10 @@ class _FakeBus:
     async def call(self, msg):
         self.calls.append(msg)
         r = self.replies.get(msg.member)
-        return r(msg) if callable(r) else r
+        val = r(msg) if callable(r) else r
+        if asyncio.iscoroutine(val):
+            return await val
+        return val
 
     def add_message_handler(self, h):
         self.handlers.append(h)
@@ -438,6 +618,93 @@ class NotifierActionTests(unittest.IsolatedAsyncioTestCase):
         notifier.stop()
         self.assertEqual(bus.handlers, [])
 
+    @linux_only
+    async def test_freedesktop_notifier_errors_guards_and_app_name(self) -> None:
+        from dbus_fast import Message, MessageType
+
+        from lumitron_host.oslayer.linux.desktop import FreedesktopNotifier
+        from lumitron_host.oslayer.linux.session import LinuxBuses
+
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "updates_notified.json"
+            src = FakeHostSource(UpdateInfo(source="panel", current="0.4.0", version="0.4.1"))
+            src.name = "panel"
+
+            # D-Bus ERROR reply -> notify() returns False and version is not persisted
+            err_bus = _FakeBus({
+                "Notify": lambda _m: SimpleNamespace(message_type=MessageType.ERROR, body=["ServiceUnknown"]),
+            })
+            buses = LinuxBuses()
+            buses.session_bus = err_bus
+            fn = FreedesktopNotifier(buses)
+            un = UpdateNotifier(fn, state_path=state_path)
+            un.register_source(src)
+            await un.poll_once("beta")
+            self.assertFalse(un.has_notified("panel", "0.4.1"))
+            self.assertFalse(state_path.exists())
+
+            # No session bus when actions passed -> returns False and does not persist
+            buses.session_bus = None
+            await un.poll_once("beta")
+            self.assertFalse(un.has_notified("panel", "0.4.1"))
+
+            # Working bus: concurrent notify() adds listener once, app_name distinguishes Lumitron vs LG C6
+            next_id = [100]
+
+            async def slow_add_match(_msg):
+                await asyncio.sleep(0)
+                return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[])
+
+            def ok_notify(_msg):
+                next_id[0] += 1
+                return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[next_id[0]])
+
+            ok_bus = _FakeBus({"AddMatch": slow_add_match, "Notify": ok_notify})
+            buses.session_bus = ok_bus
+            r1, r2 = await asyncio.gather(
+                fn.notify("Lumitron update 1", "b1", actions=[("a", "A")], on_action=lambda _: None),
+                fn.notify("Lumitron update 2", "b2", actions=[("a", "A")], on_action=lambda _: None),
+            )
+            self.assertTrue(r1 and r2)
+            self.assertEqual(len(ok_bus.handlers), 1)
+
+            # Action-less Lumitron notification uses app_name "Lumitron"; LG C6 alert keeps "LG C6"
+            await fn.notify("Lumitron update could not start", "Panel is on USB power")
+            await fn.notify("LG C6 Alert", "hello")
+            notify_calls = [m for m in ok_bus.calls if m.member == "Notify"]
+            self.assertEqual(notify_calls[-2].body[0], "Lumitron")
+            self.assertEqual(notify_calls[-1].body[0], "LG C6")
+
+            # Wrong path and bool/non-int nid are safely ignored
+            ok_bus.handlers[0](Message(
+                message_type=MessageType.SIGNAL,
+                interface="org.freedesktop.Notifications",
+                member="ActionInvoked",
+                path="/wrong/path",
+                signature="us",
+                body=[101, "a"],
+            ))
+            ok_bus.handlers[0](SimpleNamespace(
+                message_type=MessageType.SIGNAL,
+                interface="org.freedesktop.Notifications",
+                member="ActionInvoked",
+                path="/org/freedesktop/Notifications",
+                body=[["unhashable"], "a"],
+            ))
+            ok_bus.handlers[0](SimpleNamespace(
+                message_type=MessageType.SIGNAL,
+                interface="org.freedesktop.Notifications",
+                member="ActionInvoked",
+                path="/org/freedesktop/Notifications",
+                body=[True, "a"],
+            ))
+
+            # Retry now succeeds and persists
+            await un.poll_once("beta")
+            self.assertTrue(un.has_notified("panel", "0.4.1"))
+            self.assertTrue(state_path.exists())
+            fn.stop()
+
 
 class AwayAndHttpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -517,6 +784,85 @@ class AwayAndHttpTests(unittest.IsolatedAsyncioTestCase):
         d.away_since = time.monotonic() - 310  # 300 + 310 = 610s >= 600s
         self.assertTrue(d.is_user_away())
 
+        # Separate _idle_since avoids double-counting earlier corner_parked time
+        d._idle_since = time.monotonic() - 10
+        self.assertFalse(d.is_user_away())
+        d._idle_since = time.monotonic() - 310
+        self.assertTrue(d.is_user_away())
+
+    async def test_away_flip_respects_backoff_on_timeout_and_refused(self) -> None:
+        away_flag = [False]
+        (self.dir / "lumitron.json").write_text(json.dumps({"pc": {"host": "127.0.0.1"}}), encoding="utf-8")
+        ctl = LumitronController(
+            lambda: Inputs(away=away_flag[0]),
+            config_path=self.dir / "lumitron.json",
+            state_path=self.dir / "state.json",
+            udp_port=self.panel.udp_port,
+            tcp_port=self.panel.tcp_port,
+        )
+        try:
+            await ctl.client.open()
+            ctl.started = True
+            ctl.host = "127.0.0.1"
+            t = time.monotonic()
+            await ctl._poll("127.0.0.1", t)
+            self.assertIs(ctl._away_sent, False)
+
+            # Timeout while away flips: _fails > 0 keeps HEARTBEAT_S backoff instead of retrying every step
+            calls = []
+
+            async def fail_request(_host, cmd, *_a, **_kw):
+                if cmd == "state":  # other subsystems' requests in the same step don't count
+                    calls.append("timeout")
+                raise LumitronError("timeout")
+
+            ctl.client.request = fail_request  # type: ignore[method-assign]
+            away_flag[0] = True
+            await ctl._step(t + 0.1)
+            self.assertEqual(ctl._fails, 1)
+            self.assertEqual(len(calls), 1)
+            self.assertIs(ctl._away_sent, False)
+            next_due = ctl._next_poll
+            self.assertGreater(next_due, t + 1.0)
+            await ctl._step(t + 0.35)
+            self.assertEqual(ctl._fails, 1)  # did not reset _next_poll to 0.0
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(ctl._next_poll, next_due)
+
+            # Refused state (ok: False) does not update _away_sent or trigger a tight retry loop
+            async def refused_request(_host, cmd, *_a, **_kw):
+                if cmd == "state":
+                    calls.append("refused")
+                return {"ok": False, "error": "bad token"}
+
+            ctl.client.request = refused_request  # type: ignore[method-assign]
+            ctl._fails = 0
+            ctl._next_poll = 0.0
+            await ctl._step(t + 1.0)
+            self.assertEqual(ctl.panel, {})
+            self.assertIs(ctl._away_sent, False)
+            refused_due = ctl._next_poll
+            self.assertGreater(refused_due, t + 1.0)
+            await ctl._step(t + 1.25)
+            self.assertEqual(ctl._next_poll, refused_due)
+            self.assertEqual(calls, ["timeout", "refused"])
+        finally:
+            await ctl.stop()
+
+    def test_power_config_away_idle_minutes_toml_roundtrip(self) -> None:
+        cfg_path = self.dir / "config.toml"
+        cfg = AppConfig(config_path=cfg_path, power=PowerConfig(away_idle_minutes=25))
+        cfg.save()
+        loaded = AppConfig.load(cfg_path)
+        self.assertEqual(loaded.power.away_idle_minutes, 25)
+
+        cfg.power.away_idle_minutes = 0
+        cfg.save()
+        self.assertEqual(AppConfig.load(cfg_path).power.away_idle_minutes, 0)
+
+        cfg_path.write_text("[power]\naway_idle_minutes = -5\n", encoding="utf-8")
+        self.assertEqual(AppConfig.load(cfg_path).power.away_idle_minutes, 0)
+
     async def test_http_update_endpoint_and_state_view(self) -> None:
         self.panel.update_status["reason"] = "rail usb"
         (self.dir / "lumitron.json").write_text(json.dumps({"pc": {"host": "127.0.0.1"}}), encoding="utf-8")
@@ -534,6 +880,9 @@ class AwayAndHttpTests(unittest.IsolatedAsyncioTestCase):
 
         d = LGC6Daemon.__new__(LGC6Daemon)
         d.lumitron = ctl
+        d.panel_updates = PanelUpdateSource(ctl)
+        d.update_notifier = UpdateNotifier(RecordingNotifier(), state_path=self.dir / "notified.json")
+        d.update_notifier.register_source(d.panel_updates)
         server = await asyncio.start_server(d._handle_http_client, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
 
@@ -563,9 +912,17 @@ class AwayAndHttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(code, 200)
             self.assertTrue(res["ok"])
             self.assertEqual(res["state"], "checking")
+            self.assertIn("panel", d.update_notifier.last_apply)
+            self.assertEqual(d.update_notifier.last_apply["panel"].state, "checking")
 
             code, _ = await http("POST", "/lumitron/update", {"action": "bogus"})
             self.assertEqual(code, 400)
+
+            # Panel offline -> 503 Service Unavailable
+            ctl.host = None
+            code, off = await http("POST", "/lumitron/update", {"action": "install"})
+            self.assertEqual(code, 503)
+            self.assertEqual(off["reason"], "offline")
         finally:
             server.close()
             await server.wait_closed()

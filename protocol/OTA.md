@@ -187,7 +187,7 @@ reach a prompt, and every raw-REPL soft reset would consume a trial and arm the 
 - `main.py` (normal starts only): trial bookkeeping, the watchdog, the ABI check, run the app inside
   `try/except BaseException`.
 
-Both are 3-line shims over `slotboot.py` (~250 lines with comments). Together they are the "frozen boot.py" of the
+Both are 3-line shims over `slotboot.py` (~390 lines, ~260 non-blank, non-comment). Together they are the "frozen boot.py" of the
 roadmap (which guessed ~50 lines; the crash-loop guard, the BOOT window and the LED account for the rest).
 
 ### 5.2 `boot.py` (`slotboot.boot()`)
@@ -260,7 +260,7 @@ disarm the watchdog                                                # the app ret
 
 ### 5.5 Frozen layer size
 
-The roadmap estimated ~50 lines for the frozen layer; `slotboot.py` is ~370 lines (~260 non-blank, non-comment lines) plus the 3-line `boot.py` and `slot_main.py` shims. Because the frozen layer is never updated over the air, every line there trades flash-update agility for recovery reliability.
+The roadmap estimated ~50 lines for the frozen layer; `slotboot.py` is ~390 lines (~260 non-blank, non-comment lines) plus the 3-line `boot.py` and `slot_main.py` shims. Because the frozen layer is never updated over the air, every line there trades flash-update agility for recovery reliability.
 
 **Must stay frozen** (must execute before any slot imports, or when the active slot is broken, missing, or ABI-incompatible):
 
@@ -498,7 +498,7 @@ new layout has booted; until then a module dropped from a later release could st
 ## 13. Deviations from the roadmap and open questions
 
 - Roadmap section 5 (`/staging`, `/prev`, `/TRIAL`, file moves in `boot.py`) is replaced by the slots (section 0).
-- "Frozen boot.py" is three files (section 5.1), for the raw-REPL reason, ~250 lines rather than ~50.
+- "Frozen boot.py" is three files (section 5.1), for the raw-REPL reason, ~390 lines (~260 non-blank, non-comment) rather than ~50.
 - The status LED `updating` is solid, not a distinct "colour while downloading" pattern per step.
 - `auto_update` and `channel` live in `device.json` as section 0 says, and the manager sets them with
   `update settings` (roadmap section 5 item 7).

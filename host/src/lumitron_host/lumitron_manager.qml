@@ -128,7 +128,9 @@ ApplicationWindow {
                     verticalAlignment: Text.AlignVCenter
                 }
                 Pill {
-                    visible: !Store.updateBusy && !Store.updateRequested && (updateBanner.uState === "available" || updateBanner.uState === "failed")
+                    visible: !Store.updateBusy && !Store.updateRequested && !Boolean(Store.update.trial)
+                        && Store.update.reason !== "abi" && Store.update.reason !== "boot layer too old"
+                        && (updateBanner.uState === "available" || updateBanner.uState === "failed")
                     text: "Update now"
                     size: 11; implicitHeight: 24; selected: true
                     onClicked: Store.installUpdate()

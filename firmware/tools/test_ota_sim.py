@@ -1158,6 +1158,12 @@ class TestAwayWindowAndTcp(Base):
         up2.tick()
         self.assertEqual(up2.coord.jobs, [])
         self.assertEqual(up2.reason, "bad version")
+        # Subsequent ticks same day must not re-read /slot.json every second
+        def boom():
+            raise AssertionError("slot.json read")
+        self._patch(slotboot, "load_state", boom)
+        up2.tick()
+        self.assertEqual(up2.coord.jobs, [])
 
     def test_tcp_update_command_mirrors_udp(self):
         import lumitron_control
@@ -1205,6 +1211,126 @@ class TestAwayWindowAndTcp(Base):
         with self.assertRaises(SimReset):
             run_jobs(up)
         self.assertEqual(b.state()["active"], "b")
+
+    def test_control_handle_udp_state_and_hello_away_values(self):
+        import lumitron_control
+
+        b = self.migrated()
+        up = b.updater(clock=self.DAYTIME)
+        ctl = lumitron_control.Control(up.coord, udp_port=0, tcp_port=0)
+        up.coord.control = ctl
+        sent = []
+        ctl._send = lambda obj, addr: sent.append(obj)
+        ctl.state = lambda: {"scene": "fire"}
+        self._patch(lumitron_control, "TOKEN", "")
+
+        ctl._handle(json.dumps({"id": 1, "cmd": "state", "away": True}).encode(), ("127.0.0.1", 9999))
+        self.assertTrue(sent[-1]["ok"])
+        self.assertIs(ctl.away, True)
+        self.assertIsNotNone(ctl.away_ms)
+        self.assertIs(up.host_away(), True)
+
+        ctl._handle(json.dumps({"id": 2, "cmd": "hello", "away": False}).encode(), ("127.0.0.1", 9999))
+        self.assertTrue(sent[-1]["ok"])
+        self.assertIs(ctl.away, False)
+        self.assertIs(up.host_away(), False)
+
+        # Non-bool away payloads are ignored without mutating ctl.away / ctl.away_ms
+        prev_away, prev_ms = ctl.away, ctl.away_ms
+        for i, bad_val in enumerate(("yes", 1, 0, None, [True]), start=3):
+            cmd = "state" if i % 2 else "hello"
+            ctl._handle(json.dumps({"id": i, "cmd": cmd, "away": bad_val}).encode(), ("127.0.0.1", 9999))
+            self.assertTrue(sent[-1]["ok"])
+            self.assertIs(ctl.away, prev_away)
+            self.assertEqual(ctl.away_ms, prev_ms)
+
+    def test_host_away_expires_in_idle_tick_and_survives_ticks_wrap(self):
+        b = self.migrated()
+        up = b.updater(clock=self.DAYTIME)
+        self.assertEqual(up.state, "idle")
+        up.coord.control.away = True
+        up.coord.control.away_ms = 100
+
+        # While idle, tick() still expires stale away_ms so 30-bit wraparound cannot resurrect it
+        self._patch(updater, "ticks_diff", lambda a, c: updater.AWAY_STALE_MS + 1)
+        up.tick()
+        self.assertIsNone(up.coord.control.away_ms)
+
+        # After wraparound brings ticks_diff back into [0, AWAY_STALE_MS], away stays expired
+        self._patch(updater, "ticks_diff", lambda a, c: 50)
+        self.assertIsNone(up.host_away())
+
+        # Negative ticks_diff (past half-period wrap) also latches away_ms to None
+        up.coord.control.away = True
+        up.coord.control.away_ms = 200
+        self._patch(updater, "ticks_diff", lambda a, c: -5)
+        self.assertIsNone(up.host_away())
+        self.assertIsNone(up.coord.control.away_ms)
+
+    def test_away_main_skips_auto_install_when_time_invalid(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater(clock=self.DAYTIME)
+        up.request("check")
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("available", "0.4.1"))
+        up._uptime_ms = lambda: 10 ** 7
+        self._set_away(up, True)
+        self._patch(updater.lumitron_time, "time_valid", lambda: False)
+        up.tick()
+        self.assertEqual(up.coord.jobs, [])
+        self.assertEqual(b.state()["active"], "a")
+
+    def test_tcp_update_token_and_settings(self):
+        import lumitron_control
+
+        b = self.migrated()
+        b.publish("0.4.1")
+        with open(b.root + "device.json", "w") as f:
+            json.dump({"profile": "21x31"}, f)
+        up = b.updater(clock=self.DAYTIME)
+        ctl = lumitron_control.Control(up.coord, udp_port=0, tcp_port=0)
+        up.coord.control = ctl
+        self._patch(lumitron_control, "TOKEN", "secret-tok")
+
+        async def tcp_exchange(hdr):
+            srv = await asyncio.start_server(ctl._tcp_client, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.write((json.dumps(hdr) + "\n").encode())
+                await writer.drain()
+                line = await reader.readline()
+                writer.close()
+                await writer.wait_closed()
+                return json.loads(line)
+            finally:
+                srv.close()
+                await srv.wait_closed()
+
+        r_missing = asyncio.run(tcp_exchange({"cmd": "update", "action": "check"}))
+        self.assertFalse(r_missing["ok"])
+        self.assertEqual(r_missing["error"], "bad token")
+        self.assertEqual(r_missing["v"], lumitron_control.PROTO)
+
+        r_wrong = asyncio.run(tcp_exchange({"cmd": "update", "action": "check", "token": "nope"}))
+        self.assertFalse(r_wrong["ok"])
+        self.assertEqual(r_wrong["error"], "bad token")
+
+        r_set = asyncio.run(tcp_exchange({
+            "cmd": "update",
+            "action": "settings",
+            "auto": "notify",
+            "channel": "stable",
+            "token": "secret-tok",
+        }))
+        self.assertTrue(r_set["ok"])
+        self.assertEqual(r_set["v"], lumitron_control.PROTO)
+        self.assertEqual(r_set["update"]["auto"], "notify")
+        self.assertEqual(up.settings["auto"], "notify")
+        self.assertEqual(up.settings["channel"], "stable")
+        with open(b.root + "device.json") as f:
+            self.assertEqual(json.load(f), {"profile": "21x31", "auto_update": "notify", "channel": "stable"})
 
 
 if __name__ == "__main__":

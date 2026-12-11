@@ -147,6 +147,7 @@ class LGC6Daemon:
         self.suspending = False
         self.parked_since: float | None = None
         self.away_since: float | None = None
+        self._idle_since: float | None = None
         self.panel_off_by_daemon = False
         self.panel_off_reason: str | None = None  # "lock" | "idle" | "corner"
         self.standby_by_corner = False
@@ -454,8 +455,11 @@ class LGC6Daemon:
         if self.screen_locked or getattr(self, "away_idle", False):
             return True
         limit_s = max(0, self.cfg.power.away_idle_minutes) * 60
-        if self.idle_active and self.away_since is not None and limit_s > 0:
-            elapsed = (time.monotonic() - self.away_since) + max(0, self.cfg.power.idle_screen_off_s)
+        since = getattr(self, "_idle_since", None)
+        if since is None:
+            since = self.away_since
+        if self.idle_active and since is not None and limit_s > 0:
+            elapsed = (time.monotonic() - since) + max(0, self.cfg.power.idle_screen_off_s)
             if elapsed >= limit_s:
                 return True
         return False
@@ -604,12 +608,15 @@ class LGC6Daemon:
 
     async def _on_wayland_idle(self) -> None:
         self.idle_active = True
+        if getattr(self, "_idle_since", None) is None:
+            self._idle_since = time.monotonic()
         self._update_away_timestamp()
         if not self.screen_locked and not self.corner_parked and not self.suspending and not self.panel_off_by_daemon:
             await self._turn_panel_off("idle")
 
     async def _on_wayland_resume(self) -> None:
         self.idle_active = False
+        self._idle_since = None
         self._update_away_timestamp()
         if self.panel_off_by_daemon and self.panel_off_reason == "idle":
             await self._turn_panel_on("activity")
@@ -1383,8 +1390,12 @@ class LGC6Daemon:
                 if action not in ("check", "install", "dismiss"):
                     return 400, {"error": 'POST {"action": "check" | "install" | "dismiss"}'}
                 src = getattr(self, "panel_updates", None) or PanelUpdateSource(b)
+                notifier = getattr(self, "update_notifier", None)
                 if action == "install":
-                    res = await src.apply()
+                    if notifier is not None and notifier.get_source("panel") is not None:
+                        res = await notifier.apply("panel")
+                    else:
+                        res = await src.apply()
                 elif action == "check":
                     res = await src.check_now()
                 else:
