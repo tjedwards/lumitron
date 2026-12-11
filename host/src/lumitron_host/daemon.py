@@ -21,7 +21,7 @@ from .oslayer.base import DelayLock, IdleMonitor, KeepAwake, PowerEvents, Screen
 from .screen import ScreenMirror
 from .displays import Capability, create_display
 from .displays.lg_webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down
-from .updates import PanelUpdateSource, UpdateNotifier, panel_update_view
+from .updates import HostUpdateSource, PanelUpdateSource, UpdateNotifier, panel_update_view
 
 logger = logging.getLogger("lumitron_host.daemon")
 
@@ -108,6 +108,14 @@ class LGC6Daemon:
         self.panel_updates = PanelUpdateSource(self.lumitron)
         self.update_notifier = UpdateNotifier(self.notifier)
         self.update_notifier.register_source(self.panel_updates)
+        self.host_updates: HostUpdateSource | None = None
+        if cfg.updates.check_host:
+            # Windows: "Update now" launches the installer, which waits for this process to exit
+            self.host_updates = HostUpdateSource(
+                get_channel=lambda: self.cfg.updates.channel,
+                on_restart=lambda: self._stop_event.set(),
+            )
+            self.update_notifier.register_source(self.host_updates)
         self.inhibitor: KeepAwake | None = None
 
         self._sleep_delay: DelayLock | None = None
@@ -1385,8 +1393,18 @@ class LGC6Daemon:
                 return await http_share(b, data)
             if path == "/lumitron/update":
                 if method == "GET":
-                    return 200, panel_update_view(b.panel)
+                    view = panel_update_view(b.panel)
+                    hs = getattr(self, "host_updates", None)
+                    return 200, {**view, "host": hs.status() if hs is not None else {"enabled": False}}
                 action = data.get("action", "install")
+                if data.get("source") == "host":
+                    hs = getattr(self, "host_updates", None)
+                    if hs is None or hs.disabled:
+                        return 404, {"error": "PC app updates are off"}
+                    if action != "install":
+                        return 400, {"error": 'POST {"source": "host", "action": "install"}'}
+                    res = await self.update_notifier.apply("host")
+                    return (200 if res.ok else 502), res.to_dict()
                 if action not in ("check", "install", "dismiss"):
                     return 400, {"error": 'POST {"action": "check" | "install" | "dismiss"}'}
                 src = getattr(self, "panel_updates", None) or PanelUpdateSource(b)

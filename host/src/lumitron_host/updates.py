@@ -4,10 +4,8 @@ Polls registered ``UpdateSource`` objects (starting with ``PanelUpdateSource`` f
 maps machine-readable gate/failure reasons to human text, and sends a desktop notification once per
 ``(source, version)`` with an "Update now" action.
 
-Plugging in a future host self-updater (``host_update.py``) requires no changes to this module::
-
-    from .host_update import HostUpdateSource  # name="host", check(channel) -> UpdateInfo | None, apply()
-    notifier.register_source(HostUpdateSource(...))
+``HostUpdateSource`` adapts ``host_update.py`` (the PC app's own signed feed) to the same interface; it checks
+the network at most once per ``host_update.CHECK_INTERVAL_S`` and hides itself when no release key is pinned.
 """
 
 from __future__ import annotations
@@ -16,6 +14,7 @@ import asyncio
 import inspect
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -275,6 +274,101 @@ async def _maybe_await(val: Any) -> Any:
     return await val if inspect.isawaitable(val) else val
 
 
+class HostUpdateSource:
+    """The PC app itself (``host_update.py``): daily, off the event loop, with its own channel.
+
+    The ``channel`` passed to ``check`` by ``UpdateNotifier`` is the panel's; the host uses ``get_channel``.
+    ``UpdateDisabled`` (no pinned release key, or a source checkout with no version) turns the source off
+    for the rest of the run. Network failures retry after ``retry_s``.
+    """
+
+    name = "host"
+
+    def __init__(
+        self,
+        get_channel: Callable[[], str] = lambda: "stable",
+        on_restart: Callable[[], None] | None = None,
+        *,
+        interval_s: float | None = None,
+        retry_s: float = 3600.0,
+        check_fn: Callable[..., Any] | None = None,
+        apply_fn: Callable[..., Any] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        from . import host_update
+
+        self._hu = host_update
+        self.get_channel = get_channel
+        self.on_restart = on_restart
+        self.interval_s = host_update.CHECK_INTERVAL_S if interval_s is None else interval_s
+        self.retry_s = retry_s
+        self._check_fn = check_fn or host_update.check
+        self._apply_fn = apply_fn or host_update.apply
+        self._clock = clock
+        self.disabled: str | None = None
+        self._next_at = 0.0
+        self._checked_channel: str | None = None
+        self._info: Any = None  # host_update.UpdateInfo
+
+    async def check(self, channel: str = "stable") -> UpdateInfo | None:
+        if self.disabled:
+            return None
+        ch = self.get_channel() or "stable"
+        now = self._clock()
+        if ch == self._checked_channel and now < self._next_at:
+            return self._view()
+        try:
+            info = await asyncio.to_thread(self._check_fn, ch)
+        except self._hu.UpdateDisabled as e:
+            self.disabled = str(e) or "disabled"
+            logger.info("PC app update checks off: %s", self.disabled)
+            self._info = None
+            return None
+        except Exception as e:
+            logger.debug("PC app update check failed: %s", e)
+            self._next_at = now + self.retry_s
+            self._checked_channel = ch
+            return self._view()
+        self._info = info
+        self._checked_channel = ch
+        self._next_at = now + self.interval_s
+        return self._view()
+
+    def _view(self) -> UpdateInfo | None:
+        i = self._info
+        if i is None:
+            return None
+        return UpdateInfo(source="host", current=i.current, version=i.version, notes=i.notes or None,
+                          url=i.url or None, can_apply=True)
+
+    def status(self) -> dict[str, Any]:
+        v = self._view()
+        out: dict[str, Any] = {"enabled": self.disabled is None, "channel": self.get_channel() or "stable"}
+        if self.disabled:
+            out["disabled"] = self.disabled
+        if v is not None:
+            out.update(available=v.version, current=v.current, notes=v.notes or "",
+                       kind=self._info.kind, command=self._info.command_text if self._info.kind != "installer" else "")
+        return out
+
+    async def apply(self) -> ApplyResult:
+        info = self._info
+        if info is None:
+            return ApplyResult(ok=False, state="failed", reason="none", message="No PC app update available")
+        try:
+            res = await asyncio.to_thread(self._apply_fn, info, user_confirmed=True)
+        except Exception as e:
+            return ApplyResult(ok=False, state="failed", reason="error", message=f"PC app update failed: {e}")
+        if res.kind == "restarting":
+            if self.on_restart is not None:
+                self.on_restart()
+            return ApplyResult(ok=True, state="restarting", message=f"Installing Lumitron v{info.version}; it restarts by itself")
+        if res.kind == "manual":
+            cmd = " ".join(res.command) if res.command else info.command_text
+            return ApplyResult(ok=True, state="manual", message=f"To update the PC app, run: {cmd}")
+        return ApplyResult(ok=True, state=res.kind, message=res.message)
+
+
 class UpdateNotifier:
     """Polls registered ``UpdateSource``s and notifies once per ``(source, version)``."""
 
@@ -352,6 +446,11 @@ class UpdateNotifier:
             await self._notify_apply_failed(res.message)
         elif res.ok and res.state in _BUSY_STATES:
             self._pending_apply.add(source_name)
+        elif res.ok and res.state == "manual" and res.message:
+            try:
+                await self.notifier.notify("Lumitron update", res.message)
+            except Exception as e:
+                logger.debug("Update instructions notification failed: %s", e)
 
     async def poll_once(self, channel: str = "stable") -> list[UpdateInfo]:
         found: list[UpdateInfo] = []
@@ -368,7 +467,8 @@ class UpdateNotifier:
             self.available[name] = info
             found.append(info)
             if not self.has_notified(info.source, info.version):
-                title = f"Lumitron {info.source} update v{info.version} available"
+                label = {"host": "PC app"}.get(info.source, info.source)
+                title = f"Lumitron {label} update v{info.version} available"
                 if info.notes:
                     body = info.notes
                 elif info.current and info.current != "dev":

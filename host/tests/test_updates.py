@@ -265,7 +265,7 @@ class UpdateNotifierTests(unittest.IsolatedAsyncioTestCase):
         await notifier.poll_once("stable")
         self.assertEqual(host_src.channels_checked, ["stable"])
         self.assertEqual(len(rec.sent), 1)
-        self.assertEqual(rec.sent[0]["title"], "Lumitron host update v1.1.0 available")
+        self.assertEqual(rec.sent[0]["title"], "Lumitron PC app update v1.1.0 available")
         self.assertEqual(rec.sent[0]["body"], "Bug fixes")
 
         cb = rec.sent[0]["on_action"]

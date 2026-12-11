@@ -401,7 +401,7 @@ def cmd_assemble(args):
 
 # --- dry run --------------------------------------------------------------------------------------------------
 def previous_version(version):
-    m = om.VERSION_RE.match(version)
+    m = om.VERSION_RE.fullmatch(version)
     x, y, z, beta = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(5)
     if beta and int(beta) > 1:
         return "%d.%d.%d-beta.%d" % (x, y, z, int(beta) - 1)

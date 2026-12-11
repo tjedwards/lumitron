@@ -122,6 +122,14 @@ class ScreenConfig:
 
 
 @dataclass
+class UpdatesConfig:
+    # Check the GitHub feed daily for a newer PC app (Windows installs it, Linux shows the command)
+    check_host: bool = True
+    # PC app update channel: "stable" or "beta" (the panel's channel lives in its device.json)
+    channel: str = "stable"
+
+
+@dataclass
 class AppConfig:
     tv: TVConfig = field(default_factory=TVConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
@@ -130,6 +138,7 @@ class AppConfig:
     audio: AudioConfig = field(default_factory=AudioConfig)
     mouse: MouseConfig = field(default_factory=MouseConfig)
     screen: ScreenConfig = field(default_factory=ScreenConfig)
+    updates: UpdatesConfig = field(default_factory=UpdatesConfig)
     config_path: Path = DEFAULT_CONFIG_PATH
     client_key_path: Path = DEFAULT_CLIENT_KEY_PATH
 
@@ -233,6 +242,14 @@ class AppConfig:
                 udp_port=int(m.get("udp_port", cfg.mouse.udp_port)),
                 hz=max(5, min(120, int(m.get("hz", cfg.mouse.hz)))),
                 send_localhost=bool(m.get("send_localhost", cfg.mouse.send_localhost)),
+            )
+
+        if isinstance(raw.get("updates"), dict):
+            u = raw["updates"]
+            ch = str(u.get("channel", cfg.updates.channel)).strip().lower()
+            cfg.updates = UpdatesConfig(
+                check_host=bool(u.get("check_host", cfg.updates.check_host)),
+                channel=ch if ch in ("stable", "beta") else "stable",
             )
 
         if isinstance(raw.get("screen"), dict):
@@ -359,6 +376,12 @@ sampler = "{self.screen.sampler}"
 contrast = {self.screen.contrast}
 # Interpreter with PyGObject (Gst/GstVideo) + numpy for the capture worker
 python = "{self.screen.python}"
+
+[updates]
+# Check daily for a newer PC app (Windows installs it on "Update now"; Linux shows the command to run)
+check_host = {b(self.updates.check_host)}
+# PC app update channel: "stable" or "beta" (the panel's own channel is set in its device.json)
+channel = {json.dumps(self.updates.channel)}
 """
 
     def save(self) -> None:
