@@ -25,7 +25,6 @@ from lumitron_host.displays import (
     resolve_backend_name,
 )
 from lumitron_host.displays.base import DisplayBase, missing_methods
-from lumitron_host.displays.ddcci import DDCCIDisplay, DDCWorker, enumerate_monitors
 from lumitron_host.displays.lg_webos import LG_WEBOS_CAPABILITIES, LGWebOSDisplay
 from lumitron_host.displays.none import NoneDisplay
 from lumitron_host.displays.profile import (
@@ -191,7 +190,7 @@ class ShimTests(unittest.TestCase):
 
 class RegistryTests(unittest.TestCase):
     def test_builtins(self):
-        self.assertEqual(available_backends(), ("lg_webos", "none"))
+        self.assertEqual(available_backends(), ("ddcci", "lg_webos", "none"))
 
     def test_auto_follows_tv_ip(self):
         self.assertEqual(resolve_backend_name(cfg_with("auto", "192.0.2.1")), "lg_webos")
@@ -204,7 +203,8 @@ class RegistryTests(unittest.TestCase):
 
     def test_unknown_backend_warns_and_falls_back_to_auto(self):
         with self.assertLogs("lumitron_host.displays", "WARNING"):
-            self.assertEqual(resolve_backend_name(cfg_with("ddcci", "192.0.2.1")), "lg_webos")
+            self.assertEqual(resolve_backend_name(cfg_with("bogus", "192.0.2.1")), "lg_webos")
+        self.assertEqual(resolve_backend_name(cfg_with("ddcci", "192.0.2.1")), "ddcci")  # never auto-selected
 
     def test_create_display(self):
         transport = RecordingTransport()
@@ -388,7 +388,9 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(p.match.matches(EDIDInfo(manufacturer="HPN", product_code=0x1234, model="omen 27qs  ")))
         self.assertFalse(p.match.matches(EDIDInfo(manufacturer="HPN", product_code=0x9999, model="OMEN 27qs")))
         self.assertFalse(p.match.matches(EDIDInfo(manufacturer="DEL", product_code=0x1234, model="OMEN 27qs")))
-        generic = shipped_profiles()
+        shipped = shipped_profiles()
+        self.assertEqual([g.name for g in shipped], ["Generic DDC/CI", "HP HyperX OMEN OLED 27q"])
+        generic = [g for g in shipped if g.match.specificity == 0]
         self.assertEqual([g.name for g in generic], ["Generic DDC/CI"])
         self.assertEqual(generic[0].capabilities, frozenset({Capability.BRIGHTNESS}))
         edid = EDIDInfo(manufacturer="HPN", product_code=0x1234, model="OMEN 27qs")
@@ -424,18 +426,6 @@ class ProfileTests(unittest.TestCase):
             path.write_text("name = \n", encoding="utf-8")
             with self.assertRaisesRegex(ProfileError, "bad.toml"):
                 load_profile(path)
-
-
-class DDCSkeletonTests(unittest.TestCase):
-    def test_stubs_raise_not_implemented(self):
-        prof = shipped_profiles()[0]
-        with self.assertRaises(NotImplementedError):
-            DDCCIDisplay(EDIDInfo(), prof)
-        with self.assertRaises(NotImplementedError):
-            DDCWorker(object(), prof)
-        with self.assertRaises(NotImplementedError):
-            enumerate_monitors()
-        self.assertNotIn("ddcci", available_backends())
 
 
 class CliGateTests(unittest.TestCase):

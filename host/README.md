@@ -76,6 +76,49 @@ otherwise nothing), `"lg_webos"`, or `"none"` for panel-only installs. Backends 
 The daemon only uses what the backend declares (`/status` reports `display_backend` and `display_caps`; `/tv/*`
 answers 409 for anything unsupported); without a connected TV the HUD's volume and standby controls stay disabled.
 
+### DDC/CI monitors (`[display] backend = "ddcci"`)
+
+The PC monitor's own brightness (MCCS VCP 0x10) over DDC/CI, on Linux and Windows. When the mouse parks in the hot
+corner, lumitron lowers the monitor's real backlight / OLED light instead of overlaying software dimming. Software
+dimming stays the fallback when DDC is missing or a transaction fails. Brightness only for now: input switching and
+power (VCP 0xD6) are not wired up.
+
+```toml
+[display]
+backend = "ddcci"
+monitor = ""              # "" = the only DDC monitor (or the only one with a model profile); else e.g.
+                          # "mfg=HPN, model=OMEN 27q" or "model=U2720Q, connector=DP-2" (also serial=, bus=)
+profile = ""              # "" = match by EDID; or a profile name ("hp_omen_oled_27q") or a path to a .toml
+ddc_brightness = "auto"   # "auto" | "on" | "off" (see KDE below)
+```
+
+- `lumitron displays` lists every connection with an i2c/DDC path. For each it shows:
+  - EDID manufacturer, model and connector;
+  - the matched profile;
+  - a ready-to-paste `monitor = "..."` line.
+
+  It is read-only: EDID only, no VCP traffic. Serials are masked unless `--show-serial`.
+- **Profiles** are TOML files: VCP ranges, timing for slow monitors, OLED-care codes. Shipped ones are in
+  `lumitron_host/displays/profiles/`; your own go in `~/.config/lumitron/displays/*.toml`, which wins over shipped
+  ones. The format is documented in `displays/profile.py`. The HP OMEN OLED 27q profile is an **unprobed draft**;
+  `docs/roadmap.md` section 7 has the read-only probing procedure.
+- **Linux setup:**
+  - load the `i2c-dev` module (`echo i2c-dev | sudo tee /etc/modules-load.d/i2c-dev.conf`);
+  - give your user access to `/dev/i2c-*`: the `i2c` group, or ddcutil's udev rule.
+
+  NVIDIA's proprietary driver often exposes no DDC bus for its connectors (`/sys/class/drm/*/ddc` missing). Then
+  `lumitron displays` lists nothing for them.
+- **KDE Plasma:** PowerDevil already drives external-monitor brightness over DDC, through libddcutil, so with
+  `ddc_brightness = "auto"` lumitron leaves brightness to it. The HUD brightness slider goes through PowerDevil (which
+  writes DDC), and parking uses KWin's dimming: one DDC writer, no tug-of-war. Set `"on"` to have lumitron drive DDC
+  itself.
+
+  Either way, every lumitron i2c transaction takes the same `flock()` on `/dev/i2c-N` as libddcutil and the ddcutil
+  CLI, so packets never interleave. If you change brightness yourself while parked (monitor OSD buttons, another
+  tool), lumitron keeps your value on restore instead of overwriting it.
+- **Windows:** EDID comes from `QueryDisplayConfig` and the registry; VCP goes through Dxva2. Not yet tested on
+  hardware.
+
 ```bash
 systemctl --user restart lumitron.service
 journalctl --user -u lumitron.service -f
@@ -91,6 +134,7 @@ uv run python -m unittest discover -s tests -v
 
 ```bash
 lumitron status             # TV + daemon live state
+lumitron displays           # Display backends + DDC/CI monitors (EDID, profile, selector); read-only
 lumitron presence [--json]  # User presence for agents/scripts (exit 0=present, 1=away)
 lumitron alert "Done!"      # KDE notification if present; + LG C6 toast if away
 lumitron toast "Hello!"     # Send a webOS toast notification to the TV
