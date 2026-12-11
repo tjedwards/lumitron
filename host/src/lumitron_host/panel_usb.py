@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import hashlib
 import json
 import logging
@@ -90,14 +91,45 @@ def pick_port(ports: list[PortInfo]) -> PortInfo | None:
     return esp[0] if len(esp) == 1 else None
 
 
+_RETRY_ERRNOS = frozenset((errno.ENOENT, errno.EBUSY, errno.EAGAIN))
+_RETRY_WINERRORS = frozenset((2, 5))  # ERROR_FILE_NOT_FOUND, ERROR_ACCESS_DENIED
+
+
+def _iter_exc_chain(e: BaseException):
+    cur: BaseException | None = e
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        yield cur
+        cur = cur.__cause__ or cur.__context__
+
+
+def _retryable_open_error(e: BaseException) -> bool:
+    for cur in _iter_exc_chain(e):
+        if getattr(cur, "errno", None) in _RETRY_ERRNOS:
+            return True
+        if getattr(cur, "winerror", None) in _RETRY_WINERRORS:
+            return True
+    text = str(e)
+    return "No such file" in text or "cannot find" in text
+
+
 def open_error_hint(port: str, e: BaseException) -> str:
     text = str(e)
+    busy = (any(getattr(c, "errno", None) == errno.EBUSY or getattr(c, "winerror", None) == 5
+                for c in _iter_exc_chain(e))
+            or "busy" in text.lower() or "Access is denied" in text)
+    if busy:
+        return f"{port} is in use by another program (Thonny, mpremote, a serial monitor?): close it and retry"
     if isinstance(e, PermissionError) or "Permission denied" in text or "errno 13" in text.lower():
         return (f"no permission to open {port}: add yourself to the serial group "
                 "(`sudo usermod -aG dialout $USER`, or `uucp` on Arch), log out and back in")
-    if "busy" in text.lower() or "Access is denied" in text:
-        return f"{port} is in use by another program (Thonny, mpremote, a serial monitor?): close it and retry"
     return f"cannot open {port}: {text}"
+
+
+def _last_line(out: str) -> str:
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
 
 
 def b64(data: bytes) -> str:
@@ -118,8 +150,7 @@ class RawRepl:
                     transport = serial.Serial(port, BAUD, timeout=0.05, write_timeout=5)
                     break
                 except (OSError, serial.SerialException) as e:
-                    gone = "No such file" in str(e) or "FileNotFound" in type(e).__name__ or "cannot find" in str(e)
-                    if not gone or time.monotonic() > end:
+                    if not _retryable_open_error(e) or time.monotonic() > end:
                         raise PanelUsbError(open_error_hint(port, e)) from e
                     time.sleep(0.5)
         self.ser = transport
@@ -135,6 +166,12 @@ class RawRepl:
     def _read(self, n: int = 1) -> bytes:
         try:
             return self.ser.read(n) or b""
+        except Exception as e:
+            raise PanelUsbError(f"read from {self.port} failed: {e}") from e
+
+    def _in_waiting(self) -> int:
+        try:
+            return int(self.ser.in_waiting)
         except Exception as e:
             raise PanelUsbError(f"read from {self.port} failed: {e}") from e
 
@@ -191,7 +228,7 @@ class RawRepl:
             remaining = window
             i = 0
             while i < len(code):
-                while remaining == 0 or self.ser.in_waiting:
+                while remaining == 0 or self._in_waiting():
                     c = self._read_exact(1, self.timeout)
                     if c == b"\x01":
                         remaining += window
@@ -457,30 +494,43 @@ class Panel:
         return r
 
     def read_file(self, path: str) -> bytes | None:
-        out = self.repl.exec(READ_CODE % path, f"read {path}").strip()
-        if out == "-":
+        line = _last_line(self.repl.exec(READ_CODE % path, f"read {path}"))
+        if line == "-":
             return None
         try:
-            return binascii.a2b_base64(out)
+            return binascii.a2b_base64(line)
         except (binascii.Error, ValueError) as e:
             raise PanelUsbError(f"read {path}: garbled reply") from e
 
     def file_sha256(self, path: str) -> str:
-        return self.repl.exec(HASH_CODE % path, f"hash {path}").strip()
+        return _last_line(self.repl.exec(HASH_CODE % path, f"hash {path}"))
 
     def write_file_atomic(self, path: str, data: bytes) -> None:
         """<path>.tmp in chunks, check its sha256 on the board, os.rename over path, check again."""
         tmp = path + ".tmp"
         want = hashlib.sha256(data).hexdigest()
-        lines = ["import binascii", f"f = open({tmp!r}, 'wb')"]
-        lines += [f"f.write(binascii.a2b_base64({b64(data[i:i + B64_LINE])!r}))"
+        lines = ["import binascii", f"f = open({tmp!r}, 'wb')", "try:"]
+        chunks = [f"    f.write(binascii.a2b_base64({b64(data[i:i + B64_LINE])!r}))"
                   for i in range(0, len(data), B64_LINE)]
-        lines.append("f.close()")
-        self.repl.exec("\n".join(lines) + "\n", f"write {tmp}")
-        if self.file_sha256(tmp) != want:
-            raise PanelUsbError(f"{tmp} did not verify on the panel (nothing replaced)")
-        self.repl.exec(f"import os\nos.rename({tmp!r}, {path!r})\n", f"rename {path}")
+        lines += chunks or ["    pass"]
+        lines += ["finally:", "    f.close()"]
+
+        def _remove_tmp() -> None:
+            try:
+                self.repl.exec(f"import os\ntry:\n    os.remove({tmp!r})\nexcept OSError:\n    pass\n", f"cleanup {tmp}")
+            except PanelUsbError:
+                pass
+
+        try:
+            self.repl.exec("\n".join(lines) + "\n", f"write {tmp}")
+            if self.file_sha256(tmp) != want:
+                raise PanelUsbError(f"{tmp} did not verify on the panel (nothing replaced)")
+            self.repl.exec(f"import os\nos.rename({tmp!r}, {path!r})\n", f"rename {path}")
+        except BaseException:
+            _remove_tmp()
+            raise
         if self.file_sha256(path) != want:
+            _remove_tmp()
             raise PanelUsbError(f"{path} did not verify after the rename")
 
     def read_device_json(self) -> dict[str, Any] | None:

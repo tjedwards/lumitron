@@ -3,6 +3,7 @@ CLI parser, against a fake board that speaks MicroPython's raw REPL (fake_board.
 
 import asyncio
 import calendar
+import errno
 import io
 import json
 import logging
@@ -147,6 +148,70 @@ class RawReplTests(FastSleep):
         self.assertTrue(b.reset_scheduled)
         self.assertTrue(b.closed)
 
+    def test_in_waiting_error_becomes_panel_usb_error(self):
+        class FlakyBoard(FakeBoard):
+            fail_waiting = False
+
+            @property
+            def in_waiting(self) -> int:
+                if self.fail_waiting:
+                    raise OSError("device disconnected")
+                return super().in_waiting
+
+        b = FlakyBoard(files=slot_files(device=dict(DEVICE)), window=8)
+        p = pu.Panel.open("x", b)
+        b.fail_waiting = True
+        with self.assertRaises(pu.PanelUsbError):
+            p.repl.exec("print('x' * 50)\n", "upload")
+
+    def test_open_retry_by_errno_and_winerror(self):
+        class FakeSerialExc(OSError):
+            pass
+
+        class WinErr(OSError):
+            def __init__(self, winerror, msg="localized error"):
+                super().__init__(msg)
+                self.winerror = winerror
+
+        # Retries on EBUSY, ENOENT, EAGAIN, winerror 2/5, then succeeds
+        ok_transport = board()
+        seq = [
+            OSError(errno.EBUSY, "busy"),
+            OSError(errno.ENOENT, "gone"),
+            OSError(errno.EAGAIN, "again"),
+            WinErr(2, "Das System kann die angegebene Datei nicht finden"),
+            WinErr(5, "Zugriff verweigert"),
+            ok_transport,
+        ]
+        calls = [0]
+
+        def fake_serial(*a, **kw):
+            item = seq[calls[0]]
+            calls[0] += 1
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        fake_mod = SimpleNamespace(Serial=fake_serial, SerialException=FakeSerialExc)
+        with mock.patch.object(pu, "_serial", return_value=fake_mod):
+            r = pu.RawRepl("/dev/ttyACM0")
+        self.assertIs(r.ser, ok_transport)
+        self.assertEqual(calls[0], len(seq))
+
+        # Linux EACCES (PermissionError without winerror) does NOT retry
+        perm_calls = [0]
+
+        def fail_perm(*a, **kw):
+            perm_calls[0] += 1
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        fake_mod_perm = SimpleNamespace(Serial=fail_perm, SerialException=FakeSerialExc)
+        with mock.patch.object(pu, "_serial", return_value=fake_mod_perm):
+            with self.assertRaises(pu.PanelUsbError) as cm:
+                pu.RawRepl("/dev/ttyACM0")
+        self.assertEqual(perm_calls[0], 1)
+        self.assertIn("dialout", str(cm.exception))
+
 
 class PanelTests(FastSleep):
     def test_info_on_a_slot_board(self):
@@ -201,6 +266,31 @@ class PanelTests(FastSleep):
         with self.assertRaises(pu.PanelUsbError):
             p.write_device_json({"x": 1})
         self.assertEqual(b.fs["/device.json"], old)
+        self.assertNotIn("/device.json.tmp", b.fs)
+        self.assertEqual(b.open_files, 0)
+
+    def test_mid_write_error_closes_handle_and_removes_tmp(self):
+        b = board(fail_writes=True)
+        old = b.fs["/device.json"]
+        p = pu.Panel.open("x", b)
+        with self.assertRaises(pu.PanelUsbError):
+            p.write_device_json({"wifi": {"ssid": "Home", "password": PASSWORD}})
+        self.assertEqual(b.fs["/device.json"], old)
+        self.assertNotIn("/device.json.tmp", b.fs)
+        self.assertEqual(b.open_files, 0)
+
+    def test_read_file_and_sha256_ignore_stray_stdout_lines(self):
+        b = board()
+        p = pu.Panel.open("x", b)
+        real_exec = p.repl.exec
+
+        def noisy_exec(code, label="command", timeout=None):
+            return "I (1234) wifi:sta_disconnected\r\n" + real_exec(code, label, timeout)
+
+        with mock.patch.object(p.repl, "exec", side_effect=noisy_exec):
+            self.assertEqual(json.loads(p.read_file("/device.json")), DEVICE)
+            self.assertIsNone(p.read_file("/missing.json"))
+            self.assertEqual(len(p.file_sha256("/device.json")), 64)
 
     def test_corrupt_device_json_is_refused(self):
         b = board(files={**slot_files(), "/device.json": b"{oops"})
@@ -408,6 +498,10 @@ class ServiceTests(FastSleep):
         return s
 
     def test_refuses_cross_site_requests(self):
+        from lumitron_host.daemon import HTTP_STATUS
+
+        self.assertIn(202, HTTP_STATUS)
+        self.assertIn(403, HTTP_STATUS)
         s = self.svc(board())
         body = json.dumps({"port": "x"}).encode()
 
@@ -417,10 +511,99 @@ class ServiceTests(FastSleep):
                 (await s.http("POST", "/lumitron/setup/probe", body, {**self.H, "content-type": "text/plain"}))[0],
                 (await s.http("POST", "/lumitron/setup/probe", body, {**self.H, "host": "evil.example:49152"}))[0],
                 (await s.http("GET", "/lumitron/setup/status", b"", {"host": "localhost:49152"}))[0],
+                (await s.http("GET", "/lumitron/setup/status", b"", {"host": "LOCALHOST:49152"}))[0],
+                (await s.http("GET", "/lumitron/setup/status", b"",
+                              {"host": "127.0.0.1:49152", "sec-fetch-site": "cross-site"}))[0],
+                (await s.http("GET", "/lumitron/setup/status", b"",
+                              {"host": "127.0.0.1:49152", "sec-fetch-site": "same-site"}))[0],
+                (await s.http("GET", "/lumitron/setup/status", b"",
+                              {"host": "127.0.0.1:49152", "sec-fetch-site": "none"}))[0],
+                (await s.http("GET", "/lumitron/setup/status", b"",
+                              {"host": "127.0.0.1:49152", "sec-fetch-site": "same-origin"}))[0],
                 (await s.http("GET", "/lumitron/setup/nope", b"", self.H))[0],
                 (await s.http("GET", "/lumitron/setup/apply", b"", self.H))[0],
             ]
-        self.assertEqual(asyncio.run(go()), [403, 403, 403, 200, 404, 405])
+        self.assertEqual(asyncio.run(go()), [403, 403, 403, 200, 200, 403, 403, 200, 200, 404, 405])
+
+    def test_save_pairing_resets_discovery_backoff(self):
+        from lumitron_host.lumitron import SWEEP_FIRST_S, LumitronController
+        from lumitron_host.lumitron_rules import Inputs
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = Path(d) / "lumitron.json"
+            state_path = Path(d) / "lumitron_state.json"
+            ctl = LumitronController(lambda: Inputs(), config_path=cfg_path, state_path=state_path)
+
+            async def go():
+                ctl._next_poll = 9999.0
+                ctl._next_probe = 9999.0
+                ctl._next_sweep = 9999.0
+                ctl._sweep_every = 300.0
+                ctl._kick.clear()
+                await ctl.save_pairing(DID, "T" * 22)
+                first = (ctl._next_poll, ctl._next_probe, ctl._next_sweep, ctl._sweep_every, ctl._kick.is_set())
+                # Second identical call (no file diff) still resets backoff and kicks
+                ctl._next_poll = 9999.0
+                ctl._next_probe = 9999.0
+                ctl._next_sweep = 9999.0
+                ctl._sweep_every = 300.0
+                ctl._kick.clear()
+                await ctl.save_pairing(DID, "T" * 22)
+                second = (ctl._next_poll, ctl._next_probe, ctl._next_sweep, ctl._sweep_every, ctl._kick.is_set())
+                return first, second
+
+            first, second = asyncio.run(go())
+            self.assertEqual(first, (0.0, 0.0, 0.0, SWEEP_FIRST_S, True))
+            self.assertEqual(second, (0.0, 0.0, 0.0, SWEEP_FIRST_S, True))
+            self.assertEqual((ctl.pc.device_id, ctl.pc.token), (DID, "T" * 22))
+
+    def test_daemon_shutdown_cancels_setup_task(self):
+        from lumitron_host.daemon import LGC6Daemon
+
+        async def go():
+            cancelled = []
+
+            async def long_job():
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    cancelled.append(True)
+                    raise
+
+            task = asyncio.create_task(long_job())
+            await asyncio.sleep(0)
+
+            d = object.__new__(LGC6Daemon)
+            d.lumitron = SimpleNamespace(started=False, suspended=False, stop=mock.AsyncMock())
+            d.mouse_tracker = SimpleNamespace(stop=mock.AsyncMock())
+            d.screen_mirror = SimpleNamespace(shutdown=mock.AsyncMock())
+            d._idle_monitor = None
+            d._idle_task = None
+            d._lock_timer_task = None
+            d._cancel_standby_wake_watch = lambda: None
+            d._cancel_manual_off_wake_watch = lambda: None
+            d._http_server = None
+            d._setup_svc = SimpleNamespace(_task=task)
+            d._hide_corner_popup = mock.AsyncMock()
+            d.display_mgr = SimpleNamespace(restore=mock.AsyncMock())
+            d.inhibitor = None
+            d.cfg = SimpleNamespace(power=SimpleNamespace(power_off_on_shutdown=False))
+            d._tv_conn_task = None
+            d._tv = None
+            d.display = SimpleNamespace(close=mock.AsyncMock())
+            d._release_sleep_delay_lock = lambda: None
+            d._release_shutdown_delay_lock = lambda: None
+            d.power = None
+            d.lock_monitor = None
+            d.notifier = SimpleNamespace()
+            d.os = SimpleNamespace(close=mock.AsyncMock())
+
+            await d.shutdown()
+            return task.cancelled(), cancelled
+
+        was_cancelled, flags = asyncio.run(go())
+        self.assertTrue(was_cancelled)
+        self.assertEqual(flags, [True])
 
     def test_apply_job_and_status_without_secrets(self):
         b = board()
@@ -493,6 +676,27 @@ class CliTests(unittest.TestCase):
                 redirect_stdout(out):
             self.assertEqual(setup_cmd.run(None, args), 0)
         self.assertIn("COM3", out.getvalue())
+
+    def test_corrupt_board_tz_falls_back_to_default(self):
+        from lumitron_host import setup_cmd
+
+        args = build_parser().parse_args(["setup", "--port", "COM5", "--keep-wifi"])
+        seen_tz = []
+
+        async def fake_run_setup(req, progress, save, find_timeout=None):
+            seen_tz.append(req.tz)
+            return ps.SetupResult(DID, "0.6.0", "192.168.1.77", True, "ok")
+
+        bad_info = {"device_id": DID, "version": "0.6.0", "micropython": "1.29.0", "supports_setup": True,
+                    "wifi_ssid": "Home", "tz": {"offset_hours": "bad", "us_dst": True}}
+        with mock.patch.object(ps, "probe", return_value={"board": bad_info, "networks": []}), \
+                mock.patch.object(ps, "default_tz", return_value=(-6.0, True)), \
+                mock.patch.object(ps, "run_setup", side_effect=fake_run_setup), \
+                mock.patch.object(sys.stdin, "isatty", return_value=False), \
+                redirect_stdout(io.StringIO()):
+            rc = setup_cmd.run(None, args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_tz, [(-6.0, True)])
 
 
 if __name__ == "__main__":

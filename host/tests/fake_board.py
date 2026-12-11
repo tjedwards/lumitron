@@ -80,7 +80,8 @@ class FakeBoard:
 
     def __init__(self, files: dict[str, bytes] | None = None, supports_setup: bool = True, raw_paste: bool = True,
                  window: int = 32, networks: dict[str, str] | None = None, device_id: bytes = b"\xa1\xb2\xc3\xd4\xe5\xf6",
-                 legacy_secrets: dict[str, object] | None = None, corrupt_writes: bool = False):
+                 legacy_secrets: dict[str, object] | None = None, corrupt_writes: bool = False,
+                 fail_writes: bool = False):
         self.fs: dict[str, bytes] = dict(files or {})
         self.dirs = {"/", "/slot_a", "/slot_b"}
         self.supports_setup = supports_setup
@@ -90,6 +91,8 @@ class FakeBoard:
         self.device_id = device_id
         self.legacy_secrets = legacy_secrets
         self.corrupt_writes = corrupt_writes
+        self.fail_writes = fail_writes
+        self.open_files = 0
         self.sys_path = ["", ".frozen", "/lib"]
         self.mode = "app"          # app -> friendly -> raw
         self.out = bytearray()
@@ -195,13 +198,14 @@ class FakeBoard:
 
         class FFile:
             def __init__(self, path, mode):
-                self.path, self.mode = path, mode
+                self.path, self.mode, self.closed = path, mode, False
                 if "w" in mode:
                     self.buf = io.BytesIO()
                 else:
                     if path not in board.fs:
                         raise OSError(2, "ENOENT")
                     self.buf = io.BytesIO(board.fs[path])
+                board.open_files += 1
 
             def read(self, n=-1):
                 b = self.buf.read(n)
@@ -209,13 +213,19 @@ class FakeBoard:
 
             def write(self, data):
                 data = data.encode() if isinstance(data, str) else bytes(data)
+                if board.fail_writes:
+                    self.buf.write(data[:4])
+                    raise OSError(28, "ENOSPC")
                 if board.corrupt_writes:
                     data = data[:-1] + b"#"
                 return self.buf.write(data)
 
             def close(self):
-                if "w" in self.mode:
-                    board.fs[self.path] = self.buf.getvalue()
+                if not self.closed:
+                    self.closed = True
+                    board.open_files -= 1
+                    if "w" in self.mode:
+                        board.fs[self.path] = self.buf.getvalue()
 
             def __enter__(self):
                 return self
@@ -234,6 +244,8 @@ class FakeBoard:
             board.fs[b] = board.fs.pop(a)
 
         def remove(p):
+            if p not in board.fs:
+                raise OSError(2, "ENOENT")
             del board.fs[p]
 
         os_mod.rename, os_mod.remove = rename, remove

@@ -47,6 +47,10 @@ import ota_manifest as om  # noqa: E402
 
 BACKUP_DIR = os.path.expanduser("~/.config/lumitron/backup")
 BACKUP_FILES = ("/device.json", "/local_secrets.py", "/slot.json", "/ota_key.json")
+SECRET_BOARD_PATHS = ("/device.json", "/local_secrets.py")
+ESPRESSIF_VID = 0x303A
+MICROPYTHON_PID = 0x4001
+FLASH_SETTLE_S = 2.0
 HTTP_TIMEOUT_S = 15
 FLASH_WAIT_S = 60.0
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -84,7 +88,8 @@ def _import_panel_setup():
 # --- Board I/O abstraction -----------------------------------------------------------------------
 def _write_private(path, data):
     """Write bytes to path with mode 0600."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
     try:
         fh = os.fdopen(fd, "wb")
     except BaseException:
@@ -115,20 +120,31 @@ class Board:
     def __init__(self, port):
         self.port = port
 
+    def _ota(self, fn, *args, secret_path=None, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except SystemExit as e:
+            if secret_path is not None:
+                raise ProvisionError("mpremote failed accessing %s on board" % secret_path) from None
+            raise ProvisionError(str(e)) from e
+
     def listing(self):
-        return ota_dev.board_listing(self.port)
+        return self._ota(ota_dev.board_listing, self.port)
 
     def read_json(self, path):
-        return ota_dev.read_board_json(self.port, path)
+        secret = path if path in SECRET_BOARD_PATHS else None
+        return self._ota(ota_dev.read_board_json, self.port, path, secret_path=secret)
 
     def exec(self, code):
-        return ota_dev.board_exec(self.port, code)
+        secret = next((p for p in SECRET_BOARD_PATHS if p in code), None)
+        return self._ota(ota_dev.board_exec, self.port, code, secret_path=secret)
 
     def install_slot(self, target, feed_bytes, files, trials, version=None):
-        ota_dev.install_slot(self.port, target, feed_bytes, files, trials, version=version)
+        self._ota(ota_dev.install_slot, self.port, target, feed_bytes, files, trials, version=version)
 
     def put_bytes(self, path, data):
-        ota_dev.put_board_bytes(self.port, path, data)
+        secret = path if path in SECRET_BOARD_PATHS else None
+        self._ota(ota_dev.put_board_bytes, self.port, path, data, secret_path=secret)
 
     def read_device_json(self):
         panel_usb = _import_panel_usb()
@@ -167,7 +183,7 @@ class Board:
         return saved
 
     def reset(self):
-        ota_dev.mpremote(self.port, "reset")
+        self._ota(ota_dev.mpremote, self.port, "reset")
 
 
 # --- helpers -------------------------------------------------------------------------------------
@@ -321,13 +337,18 @@ def _check_flash_bin(bin_path, allow_unpinned):
 
 
 def _wait_for_espressif_port(timeout_s=FLASH_WAIT_S, find_ports_fn=None, sleep_fn=time.sleep,
-                             monotonic_fn=time.monotonic):
+                             monotonic_fn=time.monotonic, settle_s=FLASH_SETTLE_S):
     if find_ports_fn is None:
         panel_usb = _import_panel_usb()
         find_ports_fn = panel_usb.find_ports
     deadline = monotonic_fn() + timeout_s
+    if settle_s > 0:
+        sleep_fn(settle_s)
     while True:
-        ports = [p for p in find_ports_fn() if getattr(p, "espressif", False)]
+        ports = [
+            p for p in find_ports_fn()
+            if getattr(p, "vid", None) == ESPRESSIF_VID and getattr(p, "pid", None) == MICROPYTHON_PID
+        ]
         if ports:
             return ports[0].device
         if monotonic_fn() >= deadline:
@@ -338,21 +359,22 @@ def _wait_for_espressif_port(timeout_s=FLASH_WAIT_S, find_ports_fn=None, sleep_f
 def _run_flash(port, bin_path, esptool_cmd=None, run_cmd=subprocess.run,
                find_ports_fn=None, sleep_fn=time.sleep, monotonic_fn=time.monotonic):
     tool = esptool_cmd if esptool_cmd is not None else _find_esptool()
-    for step_args in (
-        ["--chip", "esp32s3", "--port", port, "erase_flash"],
-        ["--chip", "esp32s3", "--port", port, "write_flash", "0x0", bin_path],
+    for step_name, step_args in (
+        ("erase_flash", ["--chip", "esp32s3", "--port", port, "--after", "no_reset", "erase_flash"]),
+        ("write_flash", ["--chip", "esp32s3", "--port", port, "write_flash", "0x0", bin_path]),
     ):
         r = run_cmd(tool + step_args, check=False)
         if getattr(r, "returncode", 1) != 0:
             raise ProvisionError(
-                "esptool %s failed (hold BOOT and tap RESET to enter ROM download mode)" % step_args[4]
+                "esptool %s failed (hold BOOT and tap RESET to enter ROM download mode)" % step_name
             )
     new_port = _wait_for_espressif_port(
         timeout_s=FLASH_WAIT_S, find_ports_fn=find_ports_fn, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
     )
     if new_port is None:
         raise ProvisionError(
-            "no Espressif USB port appeared within %d s after flash; tap RESET on the board and re-run without --flash"
+            "no MicroPython USB port (303a:4001) appeared within %d s after flash; "
+            "tap RESET on the board and re-run without --flash"
             % int(FLASH_WAIT_S)
         )
     return new_port
@@ -487,6 +509,7 @@ def provision(
     backup_dev = None
     backup_ls = None
     flashed = False
+    entered_repl = False
 
     if args.dry_run:
         print("[dry-run] no backup, flash, or writes will be performed")
@@ -494,8 +517,16 @@ def provision(
     if args.flash:
         if args.dry_run:
             # Verify REPL answers (for pre-flash backup check) unless --blank-board.
+            pre_listing = None
             try:
                 pre_listing = board.listing()
+                entered_repl = True
+            except (Exception, SystemExit) as e:
+                if not args.blank_board:
+                    raise ProvisionError(
+                        "REPL backup check failed before --flash (%s); pass --blank-board for an unformatted board" % e
+                    ) from e
+            if pre_listing is not None:
                 try:
                     backup_dev = board.read_device_json()
                 except Exception as e:
@@ -505,36 +536,31 @@ def provision(
                 if "/local_secrets.py" in pre_listing and pre_listing["/local_secrets.py"] is not None:
                     raw_ls = _read_board_file(board, "/local_secrets.py")
                     backup_ls = raw_ls.decode("utf-8", "replace") if raw_ls is not None else None
-            except ProvisionError:
-                raise
-            except Exception as e:
-                if not args.blank_board:
-                    raise ProvisionError(
-                        "REPL backup check failed before --flash (%s); pass --blank-board for an unformatted board" % e
-                    ) from e
             print("  skip   backup (--dry-run)")
             print("  flash  %s <- %s (sha256 %s...)" % (board.port, args.bin, bin_sha[:12]))
         else:
             backup_ok = False
+            dest = None
             try:
                 dev_id = board.device_id() or "unknown"
                 dest = _make_backup_dir(backup_root, dev_id)
                 saved = board.backup_to(dest)
+                entered_repl = True
                 backup_ok = True
                 print("backup -> %s (%d file(s))" % (dest, len(saved)))
-                backup_dev = _parse_device_json_bytes(
-                    _load_backup_file(dest, "device.json"), "backed-up device.json", args.reset
-                )
-                raw_ls = _load_backup_file(dest, "local_secrets.py")
-                backup_ls = raw_ls.decode("utf-8", "replace") if raw_ls is not None else None
-            except ProvisionError:
-                raise
-            except Exception as e:
+            except (Exception, SystemExit) as e:
                 if not args.blank_board:
                     raise ProvisionError(
                         "REPL backup failed before --flash (%s); pass --blank-board for an unformatted board" % e
                     ) from e
                 print("  skip   backup (--blank-board)")
+
+            if backup_ok:
+                backup_dev = _parse_device_json_bytes(
+                    _load_backup_file(dest, "device.json"), "backed-up device.json", args.reset
+                )
+                raw_ls = _load_backup_file(dest, "local_secrets.py")
+                backup_ls = raw_ls.decode("utf-8", "replace") if raw_ls is not None else None
 
             if not backup_ok and not args.blank_board:
                 raise ProvisionError("REPL backup failed before --flash; pass --blank-board for an unformatted board")
@@ -569,9 +595,10 @@ def provision(
                 dev_id = board.device_id() or "unknown"
                 dest = _make_backup_dir(backup_root, dev_id)
                 saved = board.backup_to(dest)
+                entered_repl = True
             except ProvisionError:
                 raise
-            except Exception as e:
+            except (Exception, SystemExit) as e:
                 raise ProvisionError("backup failed: %s" % e) from e
             print("backup -> %s (%d file(s))" % (dest, len(saved)))
 
@@ -584,11 +611,12 @@ def provision(
     else:
         try:
             listing = board.listing()
+            entered_repl = True
             slot_state = board.read_json("/slot.json")
             old_key = board.read_json("/ota_key.json")
         except ProvisionError:
             raise
-        except Exception as e:
+        except (Exception, SystemExit) as e:
             raise ProvisionError("failed reading board state: %s" % e) from e
         if flashed:
             existing_on_board = None
@@ -637,6 +665,7 @@ def provision(
     written_files = {}
 
     # 5. Slots.
+    new_key = json.loads(ota_key_bytes.decode("utf-8"))
     old_key_name = old_key.get("name") if isinstance(old_key, dict) else None
     if (cur_version and om.version_key(cur_version) is not None and not getattr(args, "allow_downgrade", False)
             and om.version_key(m["version"]) < om.version_key(cur_version)):
@@ -648,7 +677,7 @@ def provision(
         trials = None
         slot_reason = "%s (%d files, committed)" % (m["version"], len(files))
     else:
-        key_changed = old_key_name is not None and old_key_name != key_name
+        key_changed = old_key != new_key
         if _manifest_comparable(cur_m) == _manifest_comparable(m) and not key_changed:
             slot_action = "skip"
             target = active
@@ -660,7 +689,7 @@ def provision(
             trials = None if (args.commit or key_changed) else 3
             mode = "committed" if trials is None else "trials=%d" % trials
             if key_changed:
-                mode += ", key %s->%s" % (old_key_name, key_name)
+                mode += ", key %s->%s" % (old_key_name or "none", key_name)
             slot_reason = "%s (%d files, %s)" % (m["version"], len(files), mode)
 
     if slot_action == "write":
@@ -790,8 +819,12 @@ def provision(
         board.reset()
         print("done (panel reset)")
     elif args.dry_run:
+        if entered_repl:
+            board.reset()
         print("dry-run complete (no changes made)")
     else:
+        if entered_repl:
+            board.reset()
         print("done (all steps skipped)")
     return 0
 

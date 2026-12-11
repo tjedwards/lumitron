@@ -380,6 +380,17 @@ class LumitronApiMixin:
             if new != cfg:
                 self._commit(new, debounce=False)
         self._next_poll = 0.0
+        if getattr(self, "_next_probe", None) is not None:
+            self._next_probe = 0.0
+        if getattr(self, "_next_sweep", None) is not None:
+            self._next_sweep = 0.0
+        if getattr(self, "_sweep_every", None) is not None:
+            from .lumitron import SWEEP_FIRST_S
+
+            self._sweep_every = SWEEP_FIRST_S
+        kick = getattr(self, "kick", None)
+        if callable(kick):
+            kick()
 
     async def settings_put(self, patch: Any) -> tuple[int, dict[str, Any]]:
         async with self._config_lock:

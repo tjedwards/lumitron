@@ -67,7 +67,12 @@ Popup {
     }
     function apply() {
         error = "";
-        var req = { "port": port, "tz_offset": Number(tzField.text), "us_dst": dstSwitch.checked };
+        var tzOffset = Number(tzField.text);
+        if (tzField.text.trim() === "" || isNaN(tzOffset) || !isFinite(tzOffset)) {
+            error = "Timezone offset must be a number of hours (e.g. -6 or 5.5).";
+            return;
+        }
+        var req = { "port": port, "tz_offset": tzOffset, "us_dst": dstSwitch.checked };
         if (!keepWifi) { req.ssid = ssid; req.password = pw.text; }
         pw.text = "";
         stage = "running"; job = ({});
@@ -173,7 +178,7 @@ Popup {
             Caption { text: "Timezone (standard time, hours from UTC)" }
             RowLayout {
                 spacing: 12
-                TextField { id: tzField; implicitWidth: 80; validator: DoubleValidator { bottom: -12; top: 14 } }
+                TextField { id: tzField; implicitWidth: 80; validator: DoubleValidator { bottom: -12; top: 14; locale: "C" } }
                 ToggleSwitch { id: dstSwitch; text: "US daylight saving"; onToggled: (next) => checked = next }
             }
             Pill {

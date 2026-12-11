@@ -156,7 +156,10 @@ def run(cfg: Any, args: argparse.Namespace) -> int:
             return 1
     tz_def = ps.default_tz()
     if isinstance(info.get("tz"), dict) and args.tz_offset is None and args.us_dst is None:
-        tz_def = (info["tz"].get("offset_hours", tz_def[0]), bool(info["tz"].get("us_dst", tz_def[1])))
+        off = info["tz"].get("offset_hours", tz_def[0])
+        dst = info["tz"].get("us_dst", tz_def[1])
+        if ps.check_tz(off, dst) is None:
+            tz_def = (float(off), dst)
     tz = (args.tz_offset if args.tz_offset is not None else tz_def[0],
           args.us_dst if args.us_dst is not None else tz_def[1])
     if args.tz_offset is None and args.us_dst is None and sys.stdin.isatty():

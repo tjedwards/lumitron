@@ -30,7 +30,8 @@ LUMITRON_UI_QML = Path(__file__).resolve().parent / "lumitron_manager.qml"
 LUMITRON_UI_UNIT = "lumitron-ui"
 LUMITRON_UI_CAPTION = "Lumitron"
 HTTP_STATUS = {
-    200: "200 OK", 400: "400 Bad Request", 404: "404 Not Found", 405: "405 Method Not Allowed",
+    200: "200 OK", 202: "202 Accepted", 400: "400 Bad Request", 403: "403 Forbidden",
+    404: "404 Not Found", 405: "405 Method Not Allowed",
     409: "409 Conflict", 413: "413 Payload Too Large", 422: "422 Unprocessable Entity",
     500: "500 Internal Server Error", 502: "502 Bad Gateway", 503: "503 Service Unavailable",
 }
@@ -1606,6 +1607,14 @@ class LGC6Daemon:
         if self._http_server:
             self._http_server.close()
             await self._http_server.wait_closed()
+        setup_svc = getattr(self, "_setup_svc", None)
+        setup_task = getattr(setup_svc, "_task", None)
+        if setup_task is not None and not setup_task.done():
+            setup_task.cancel()
+            try:
+                await setup_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
         await self._hide_corner_popup()
         await self.display_mgr.restore()

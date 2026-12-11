@@ -53,7 +53,7 @@ class FakeBoard:
 
     def _require_repl(self):
         if not self.repl_alive:
-            raise RuntimeError("no REPL response (ROM download mode or blank board)")
+            raise SystemExit("mpremote exec failed: no REPL response (ROM download mode or blank board)")
 
     def listing(self):
         self._require_repl()
@@ -229,7 +229,7 @@ class ProvisionTests(unittest.TestCase):
                 board.files.clear()
             return types.SimpleNamespace(returncode=0)
 
-        ports = [types.SimpleNamespace(device="/dev/ttyFAKE9", espressif=True)]
+        ports = [types.SimpleNamespace(device="/dev/ttyFAKE9", espressif=True, vid=0x303A, pid=0x4001)]
         with mock.patch.dict(bundle.MICROPYTHON, {"sha256": "unpinned"}):
             # 1. Refused without --allow-unpinned
             rc, out, err = self._run(
@@ -259,7 +259,8 @@ class ProvisionTests(unittest.TestCase):
             self.assertEqual(rc, 0, msg=err)
             self.assertIn(self.bin_sha, out)
             self.assertEqual(len(esptool_calls), 2)
-            self.assertEqual(esptool_calls[0], ["esptool", "--chip", "esp32s3", "--port", "/dev/ttyFAKE0", "erase_flash"])
+            self.assertEqual(esptool_calls[0], ["esptool", "--chip", "esp32s3", "--port", "/dev/ttyFAKE0",
+                                                "--after", "no_reset", "erase_flash"])
             self.assertEqual(esptool_calls[1], ["esptool", "--chip", "esp32s3", "--port", "/dev/ttyFAKE0",
                                                 "write_flash", "0x0", self.bin_path])
             self.assertEqual(board.port, "/dev/ttyFAKE9")
@@ -292,7 +293,7 @@ class ProvisionTests(unittest.TestCase):
                 board.repl_alive = True
             return types.SimpleNamespace(returncode=0)
 
-        ports = [types.SimpleNamespace(device="/dev/ttyFAKE0", espressif=True)]
+        ports = [types.SimpleNamespace(device="/dev/ttyFAKE0", espressif=True, vid=0x303A, pid=0x4001)]
         with mock.patch.dict(bundle.MICROPYTHON, {"sha256": self.bin_sha}):
             # Refused without --blank-board
             rc, out, err = self._run(
@@ -359,17 +360,87 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("RESET", err)
 
+    def test_wait_for_espressif_port_requires_micropython_pid(self):
+        rom_port = types.SimpleNamespace(device="/dev/ttyACM0", espressif=True, vid=0x303A, pid=0x1001)
+        mpy_port = types.SimpleNamespace(device="/dev/ttyACM1", espressif=True, vid=0x303A, pid=0x4001)
+        snapshots = [[rom_port], [rom_port], [rom_port, mpy_port]]
+        idx = [0]
+        sleeps = []
+        t = [0.0]
+
+        def find_ports():
+            cur = snapshots[min(idx[0], len(snapshots) - 1)]
+            idx[0] += 1
+            return cur
+
+        def fake_sleep(s):
+            sleeps.append(s)
+            t[0] += s
+
+        got = provision._wait_for_espressif_port(
+            timeout_s=10.0, find_ports_fn=find_ports, sleep_fn=fake_sleep, monotonic_fn=lambda: t[0]
+        )
+        self.assertEqual(got, "/dev/ttyACM1")
+        self.assertGreaterEqual(sleeps[0], 1.5)  # ~2 s settle delay before polling
+
+        # Only ROM loader 303a:1001 present -> times out and returns None
+        t[0] = 0.0
+        got_none = provision._wait_for_espressif_port(
+            timeout_s=5.0, find_ports_fn=lambda: [rom_port], sleep_fn=fake_sleep, monotonic_fn=lambda: t[0]
+        )
+        self.assertIsNone(got_none)
+
+    def test_default_board_wraps_system_exit_and_suppresses_secret_stdout(self):
+        b = provision.Board("/dev/ttyFAKE0")
+        with mock.patch.object(ota_dev, "board_listing", side_effect=SystemExit("mpremote failed: no device")):
+            with self.assertRaises(provision.ProvisionError) as cm:
+                b.listing()
+            self.assertIn("no device", str(cm.exception))
+
+        with mock.patch.object(ota_dev, "mpremote", side_effect=SystemExit("mpremote reset failed")):
+            with self.assertRaises(provision.ProvisionError):
+                b.reset()
+
+        secret_b64 = base64.b64encode(b'{"wifi":{"password":"TopSecretPassword123"}}').decode()
+        with mock.patch.object(ota_dev, "board_exec", side_effect=SystemExit("mpremote exec failed:\n" + secret_b64)):
+            with self.assertRaises(provision.ProvisionError) as cm:
+                b.exec(provision._READ_B64_CODE % "/device.json")
+            self.assertNotIn(secret_b64, str(cm.exception))
+            self.assertIn("/device.json", str(cm.exception))
+
+        with mock.patch.object(ota_dev, "board_exec", side_effect=SystemExit("mpremote exec failed:\n" + secret_b64)):
+            with self.assertRaises(provision.ProvisionError) as cm:
+                b.exec(provision._READ_B64_CODE % "/local_secrets.py")
+            self.assertNotIn(secret_b64, str(cm.exception))
+            self.assertIn("/local_secrets.py", str(cm.exception))
+
+        with mock.patch.object(ota_dev, "read_board_json", side_effect=SystemExit("mpremote failed:\n" + secret_b64)):
+            with self.assertRaises(provision.ProvisionError) as cm:
+                b.read_json("/device.json")
+            self.assertNotIn(secret_b64, str(cm.exception))
+
     # --- Dry-run, fresh board, idempotency ---
     def test_dry_run_makes_no_writes(self):
         board = FakeBoard(files={"/device.json": json.dumps({"profile": "21x31"}).encode()})
         rc, out, err = self._run(["--port", board.port, "--dry-run", "--version", "0.5.0"], board)
         self.assertEqual(rc, 0, msg=err)
-        self.assertEqual(board.ops, [])
+        self.assertEqual(board.ops, [("reset",)])
         self.assertFalse(os.path.exists(self.backup_root))
         self.assertIn("write  slot_a", out)
         self.assertIn("write  /ota_key.json", out)
         self.assertIn("write  /main.py", out)
         self.assertIn("write  /device.json", out)
+
+        # --flash --dry-run --blank-board when REPL is absent does not write or try to reset
+        blank = FakeBoard(repl_alive=False)
+        with mock.patch.dict(bundle.MICROPYTHON, {"sha256": self.bin_sha}):
+            rc2, out2, err2 = self._run(
+                ["--port", blank.port, "--flash", "--bin", self.bin_path, "--blank-board", "--dry-run",
+                 "--version", "0.5.0"],
+                blank,
+            )
+        self.assertEqual(rc2, 0, msg=err2)
+        self.assertEqual(blank.ops, [])
 
     def test_fresh_board_slot_a_committed_main_last_and_backup_perms(self):
         board = FakeBoard(files={"/device.json": json.dumps({"profile": "21x31"}).encode()})
@@ -405,11 +476,12 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(rc1, 0, msg=err1)
         board.ops.clear()
 
-        # Second identical run (note _build_fn bumps 'created' each time -> must still skip!)
+        # Second identical run (note _build_fn bumps 'created' each time -> must still skip, and reset!)
         rc2, out2, err2 = self._run(argv, board)
         self.assertEqual(rc2, 0, msg=err2)
-        write_ops = [op for op in board.ops if op[0] != "backup_to"]
+        write_ops = [op for op in board.ops if op[0] not in ("backup_to", "reset")]
         self.assertEqual(write_ops, [])
+        self.assertIn(("reset",), board.ops)
         self.assertNotIn("  write ", out2)
         self.assertIn("  skip   slot_a", out2)
         self.assertIn("  skip   /ota_key.json", out2)
@@ -509,6 +581,38 @@ class ProvisionTests(unittest.TestCase):
             dev = board.read_device_json()
             self.assertNotIn("feed_url", dev)
             self.assertIs(dev["dev_feed"], False)
+
+    def test_key_rotation_same_name_different_ed25519_and_missing_key(self):
+        board = FakeBoard()
+        rc, _, err = self._run(["--port", board.port, "--version", "0.5.0", "--channel", "stable"], board)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertEqual(board.read_json("/ota_key.json")["ed25519"], om.public_key(TEST_DEV_SEED).hex())
+        board.ops.clear()
+
+        # Rotate dev key (same name "dev", different ed25519) with identical manifest -> must rewrite slot committed
+        rotated_seed = bytes.fromhex("33" * 32)
+        rc, out, err = self._run(
+            ["--port", board.port, "--version", "0.5.0", "--channel", "stable"],
+            board,
+            seed_fn=lambda: rotated_seed,
+        )
+        self.assertEqual(rc, 0, msg=err)
+        slot_ops = [op for op in board.ops if op[0] == "install_slot"]
+        self.assertEqual(slot_ops, [("install_slot", "b", None, "0.5.0")])
+        self.assertEqual(board.read_json("/ota_key.json")["ed25519"], om.public_key(rotated_seed).hex())
+
+        # Missing /ota_key.json with active slot -> also treated as key change (committed install)
+        del board.files["/ota_key.json"]
+        board.ops.clear()
+        rc, out, err = self._run(
+            ["--port", board.port, "--version", "0.5.0", "--channel", "stable"],
+            board,
+            seed_fn=lambda: rotated_seed,
+        )
+        self.assertEqual(rc, 0, msg=err)
+        slot_ops = [op for op in board.ops if op[0] == "install_slot"]
+        self.assertEqual(slot_ops, [("install_slot", "a", None, "0.5.0")])
+        self.assertEqual(board.read_json("/ota_key.json")["ed25519"], om.public_key(rotated_seed).hex())
 
     def test_release_feed_bad_signature_and_bad_hash_refused(self):
         board = FakeBoard()

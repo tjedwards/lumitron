@@ -324,11 +324,14 @@ LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 
 
 def local_request_problem(method: str, headers: dict[str, str]) -> str | None:
-    """Refuse what a web page could send to the loopback API (CSRF / DNS rebinding): any Origin, a non-local
-    Host, and (on POST) a body that isn't declared JSON (a "simple" cross-site request can't set that)."""
+    """Refuse what a web page could send to the loopback API (CSRF / DNS rebinding): any Origin, a cross-site
+    Sec-Fetch-Site, a non-local Host, and (on POST) a body that isn't declared JSON."""
     if headers.get("origin"):
         return "cross-origin requests are not allowed"
-    host = headers.get("host", "")
+    sfs = headers.get("sec-fetch-site", "").strip().lower()
+    if sfs and sfs not in ("none", "same-origin"):
+        return "cross-site requests are not allowed"
+    host = headers.get("host", "").strip().lower()
     name = host.rsplit(":", 1)[0] if host and not host.endswith("]") else host
     if host and name not in LOCAL_HOSTS:
         return "bad Host header"
