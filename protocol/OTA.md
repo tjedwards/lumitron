@@ -258,6 +258,28 @@ disarm the watchdog                                                # the app ret
   commit or roll back).
 - No update checks run while on trial.
 
+### 5.5 Frozen layer size
+
+The roadmap estimated ~50 lines for the frozen layer; `slotboot.py` is ~370 lines (~260 non-blank, non-comment lines) plus the 3-line `boot.py` and `slot_main.py` shims. Because the frozen layer is never updated over the air, every line there trades flash-update agility for recovery reliability.
+
+**Must stay frozen** (must execute before any slot imports, or when the active slot is broken, missing, or ABI-incompatible):
+
+- **Slot selection and `sys.path` setup** (`boot()`, `slot_dir()`, `slot_manifest()`, `manifest_of()`, `_clean()`, `write_state()`): runs before the app imports; must detect an incomplete active slot (missing/torn `manifest.json`) and switch before importing.
+- **Rollback on failed trial** (`rollback()`, trial exhaustion in `boot()`, trial decrement in `run()`): the slot under test may crash or hang before reaching any slot code, so trial counting and rollback cannot live inside the slot.
+- **Watchdog arming** (`machine.WDT` arm in `run()`, `feed()`, `disarm()`, `commit()`): a hanging update never runs slot commit code, so the frozen layer must arm the 60 s WDT before importing `<entry>` and stretch it on commit or Ctrl-C.
+- **Crash-loop stop** (`_crashes()`, `healthy()`, early-crash probation and REPL halt in `run()`): catches `BaseException` around `__import__(entry).main()` so a broken slot with no rollback target stops at the REPL instead of reboot-looping and blocking USB recovery.
+- **ABI check** (`m.get("mpy") != MPY` in `run()`): an incompatible `.mpy` fails at import time; checking before import lets the frozen layer roll back to a matching `prev` or halt cleanly at the REPL.
+- **BOOT-button recovery** (`_boot_window()`, `button` branch in `boot()`): hardware escape hatch for a slot that boots without crashing yet misbehaves; must run before the app starts so a broken app cannot block recovery.
+
+**Could theoretically move or be trimmed** (with risks):
+
+- **Status LED helper (`_led()`, ~15 lines + 4 calls):** drives the WS2812 pixel via `machine.bitstream` using pin/order from `device.json`. *Risk:* all four callers run when no slot is active (the 1.5 s BOOT window, recovery confirmation, fatal ABI mismatch, and fatal crash-loop stop). Moving it into the slot means losing those visual cues completely—users would not see when to press BOOT, or why a halted board is dark. Only dropping the `device.json` lookup (hardcoding pin 21/`rgb`) would save ~6 lines, at the cost of breaking non-standard boards.
+- **Version sorting (`_vkey()`, ~9 lines) and state reconstruction (`load_state()` fallback, ~12 lines):** rebuilds `slot.json` from the slots' `manifest.json` files when `slot.json` is missing or corrupt, picking the higher version. *Risk:* reconstruction itself cannot move into a slot because `slot.json` is read before `sys.path` is set. Dropping `_vkey()` (picking `"a"` then `"b"` when `slot.json` is lost) saves ~9 lines, with the minor risk of booting the older slot after `slot.json` corruption until the next OTA check.
+- **Committed-slot probation (`PROBATION` branch, ~4 lines) and `_fallback()` other-slot scan (~7 lines):** recovers a committed slot that starts crash-looping later or loses its manifest. *Risk:* cannot live in the slot; dropping them saves ~11 lines at the cost of losing late-corruption rollback.
+- **Desktop testability shims (`ticks_ms`/`ticks_diff` fallback, `machine is None` guards, `button=None`, ~25 lines):** do not move into the slot; removing them would forfeit desktop simulation in `test_ota_sim.py`, which is the main safety net for frozen code.
+
+**Recommendation:** keep `slotboot.py` as-is and move nothing into the slot. The ~50-line roadmap guess predated the raw-REPL `boot.py`/`main.py` split, the post-boot GPIO0 window, the ABI check, and the crash-loop guard. The only low-risk trim (`_vkey()`, ~9 lines) is not worth a frozen-layer bump (`BOOT_VERSION = 2`) and USB re-provision on its own; revisit only if a future USB re-provision already changes `slotboot.py`.
+
 ## 6. The updater (`updater.py`, in the slot)
 
 `updater.py` and `ota_ed25519.py` are ordinary bundle modules: a broken updater rolls back with the app that
@@ -265,27 +287,38 @@ shipped it.
 
 ### 6.1 When it runs
 
-- **Automatic** (`auto_update` = `auto` or `notify`): once a day at a random minute between 03:00 and 04:30 local
-  (`lumitron_time.local_time`), first possible ~2 min after boot. With `notify` it checks and reports `available`
-  but doesn't install. With `off` nothing runs automatically.
-- **Manual "Check now"**: the `update` command (section 11): `check` (fetch + verify + report) or `install`
-  (check, then install if newer). Manual skips the time window and the `notify`/`off`/`hold` settings, not the
-  other gates.
+- **Daily check** (`auto_update` = `auto` or `notify`): once a day at a random minute between 03:00 and 04:30 local
+  (`lumitron_time.local_time`), first possible ~2 min after boot. With `notify` (the default provisioned for gifts)
+  it checks and reports `available` so the PC companion can notify the user, and never installs automatically. With
+  `off` nothing runs automatically.
+- **Away auto-install** (`auto_update` = `auto`): installs when on `main` power **and** the PC companion reports
+  `away: true` (screen locked or user idle >= N minutes, default 10, sent on the periodic `state` poll; treated as
+  stale by the panel after 5 minutes without a report). When the host reports nothing (or the report is stale), the
+  03:00-05:00 local window acts as the fallback. Whenever an update is already `available` and `away` + `main` hold
+  (respecting `hold` and `bad`), the updater starts an install—at most **one** automatic install attempt per version
+  per day.
+- **Manual "Check now" / "Update now"**: the UDP or TCP `update` command (section 11): `check` (fetch + verify +
+  report) or `install` (check, then install if newer). Manual skips the away/time window and the
+  `notify`/`off`/`hold` settings, not the safety gates (`time_valid`, `rail == "main"`, signature, ABI, `min_boot`,
+  space).
 
 ### 6.2 Gates
 
-Checked before every install (a check alone needs only Wi-Fi + a valid clock):
+Checked before every install (a check alone needs only Wi-Fi):
 
-1. `time_valid()` (NTP set), as the roadmap requires; a manual `update check` doesn't need it;
-2. power rail == `main`, never `usb` (brownout risk on USB standby power while writing flash with Wi-Fi on).
-   Re-checked (`power.poll()`) before every file and before the flip: the PC may sleep mid-download;
-3. inside 03:00-05:00 local, or a manual `update install`;
+1. `time_valid()` (NTP set), reason `no time`; a manual `update check` doesn't need it;
+2. power rail == `main`, never `usb` (reason `rail usb`; brownout risk on USB standby power while writing flash with
+   Wi-Fi on). Re-checked (`power.poll()`) before every file and before the flip: the PC may sleep mid-download;
+3. for automatic installs only: host reports `away: true` within the last 5 min, **or** (when no fresh away report
+   exists) local time is inside 03:00-05:00. Blocked with `user present` when the host freshly reports `away: false`,
+   or `outside window` when no fresh report exists outside 03:00-05:00;
 4. not on trial, a key present, Wi-Fi up; after emptying the target slot, free flash >= the files and the
    manifest rounded up to 4 KB blocks + 64 KB for LittleFS metadata and the `.tmp` files;
 5. manifest checks (section 4.3): newer, not bad (unless manual), channel, ABI, `min_boot`.
 
-Consequence of gate 2: a panel whose PC is asleep at night (rail `usb`) installs only when the PC is awake in the
-window or on "Check now". The window may need widening later (open question, section 13).
+When a gate blocks an install after a newer verified version is found, `update.state` stays `available`, `available`
+holds the version, and `reason` holds the machine-readable gate name (`rail usb`, `no time`, `user present`,
+`outside window`, `bad version`) so the host can display human-readable text.
 
 ### 6.3 Install
 
@@ -418,7 +451,7 @@ State object (PROTOCOL.md section 4.1) gains:
 |---|---|---|
 | `idle` | nothing to do (up to date, or never checked) | null |
 | `checking` | fetching / verifying the feed | null |
-| `available` | a newer verified version wasn't installed: `notify`, a `check`, or a gate failed | null, or the gate: `no time`, `rail usb`, `outside window`, `bad version` |
+| `available` | a newer verified version wasn't installed: `notify`, a `check`, or a gate failed | null, or the gate: `no time`, `rail usb`, `user present`, `outside window`, `bad version` |
 | `downloading` | installing into the spare slot (`progress` set) | null |
 | `installing` | files done, writing the manifest and flipping the pointer (a reset follows) | null |
 | `failed` | the last check/install failed; the panel keeps running the current version | `no wifi`, `net: ...`, `http 404`, `bad feed`, `bad signature`, `schema`, `channel`, `abi`, `boot layer too old`, `hash <file>`, `short read <file>`, `no space`, `rail usb`, ... |
@@ -430,11 +463,17 @@ State object (PROTOCOL.md section 4.1) gains:
 - `auto`: the `auto_update` setting. `slot`: active slot or null. `trial`: on trial. `event`/`hold`: from
   `slot.json`. `key`: the `ota_key.json` name, or null.
 
-New UDP command:
+New UDP 5007 and TCP 5008 command (identical validation, idempotence and reply shape):
 
-| cmd | args | reply extras | effect |
+| transport / cmd | args | reply extras | effect |
 |---|---|---|---|
-| `update` | `action`: `check` / `install` / `dismiss` / `settings`; for `settings`: `auto?`, `channel?` | `update` | `check`: fetch + verify + report (runs in the background; poll `state`). `install`: the same, then install if newer and the gates pass (manual "Check now"; clears `hold`). `dismiss`: clear `event` (stops the `rolled_back` LED) and a `failed` state. `settings`: save `auto_update` / `channel` into `device.json` (the manager's per-panel setting). While a check runs, `check`/`install` just return the status (idempotent for a resent `id`). On trial: `"on trial"`; disabled: `"updates disabled: <reason>"` |
+| UDP `update` / TCP `update` | `action`: `check` / `install` / `dismiss` / `settings`; for `settings`: `auto?`, `channel?` | `update` | `check`: fetch + verify + report (runs in the background; poll `state`). `install`: the same, then install if newer and the gates pass (manual "Update now"; clears `hold`). `dismiss`: clear `event` (stops the `rolled_back` LED) and a `failed` state. `settings`: save `auto_update` / `channel` into `device.json` (the manager's per-panel setting). While a check runs, `check`/`install` just return the status (idempotent for a resent `id` or repeated click). On trial: `"on trial"`; disabled: `"updates disabled: <reason>"`. TCP `update` was added under proto 1: older firmware answers `"unknown cmd"` (the host falls back to UDP `update`). |
+
+Optional away report on UDP `state` (and `hello`):
+
+| cmd | arg | effect |
+|---|---|---|
+| `state` | `away?` (bool) | `true` when the host screen is locked or user is idle >= N minutes (default 10), `false` when active. Stale on the panel after 5 min without a report. Additive under proto 1: older firmware ignores unknown keys on `state`. |
 
 ## 12. Dev workflow (`firmware/tools/ota_dev.py`)
 
@@ -472,7 +511,7 @@ new layout has booted; until then a module dropped from a later release could st
   120 s per-file deadline) during maintenance, so UDP replies can stall briefly.
 - The 1.5 s BOOT-button recovery window runs on every soft reset (including `mpremote`) by design:
   `machine.reset_cause()` cannot tell raw-REPL soft reboots apart from ordinary soft resets.
-- Open: the 03:00-05:00 window combined with rail == main may rarely line up on panels whose PC sleeps at night.
-  Options: also install when the PC reports `resume` (PC awake) and the panel has been idle, or widen the window.
+- Auto-install now triggers on `away: true` + `rail == "main"` (section 6.1), with the 03:00-05:00 local window kept
+  as a fallback when no host reports away-ness.
 - Open: section 5 of the roadmap says "every 6 h"; this design checks once a day in the window (a check blanks the
   LEDs for a few seconds), plus on demand.

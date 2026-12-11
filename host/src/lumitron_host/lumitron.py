@@ -93,6 +93,7 @@ class LumitronController(LumitronApiMixin):
         self.keeper.reset()
         self._preview.reset()
         self._presence_sent: str | None = None
+        self._away_sent: bool | None = None
         self._hold.clear()
         self._need_resume, self._blank_unsupported = True, False
         self.caps: dict[str, bool | None] = {"scenes": None, "check_config": None}
@@ -189,6 +190,7 @@ class LumitronController(LumitronApiMixin):
         self.suspended, self._need_resume = False, True
         self.keeper.stale()
         self._presence_sent = None
+        self._away_sent = None
         self._hold.clear()
         self._next_poll = 0.0
         self.kick()
@@ -319,6 +321,9 @@ class LumitronController(LumitronApiMixin):
             self._search(now)
             return
         host = self.host
+        inp_away = self.current_inputs().away
+        if isinstance(inp_away, bool) and inp_away != self._away_sent:
+            self._next_poll = 0.0
         if now >= self._next_poll and not await self._poll(host, now):
             return
         if not self.panel:
@@ -343,8 +348,10 @@ class LumitronController(LumitronApiMixin):
     # ------------------------------------------------------------------ panel I/O
     async def _poll(self, host: str, now: float) -> bool:
         self._next_poll = now + (sw.SWITCH_POLL_S if self.switch.busy else HEARTBEAT_S)
+        inp = self.current_inputs() if self.started else Inputs()
+        args = {"away": inp.away} if isinstance(inp.away, bool) else {}
         try:
-            st = await self.client.request(host, "state")
+            st = await self.client.request(host, "state", **args)
         except LumitronError as e:
             self.last_error = str(e)
             if self.switch.busy and now - self._state_at < sw.SWITCH_TIMEOUT_S:
@@ -356,6 +363,8 @@ class LumitronController(LumitronApiMixin):
                 self._lost(str(e))
             return False
         self._fails = 0
+        if isinstance(inp.away, bool):
+            self._away_sent = inp.away
         self._on_state(st, now)
         return True
 
@@ -531,7 +540,7 @@ class LumitronController(LumitronApiMixin):
         if inp.screen_state in SCREEN_ACTIVE_STATES:
             self.still_until = 0.0
             still = False
-        return Inputs(inp.presence, inp.screen_state, inp.screen_paused, still)
+        return Inputs(inp.presence, inp.screen_state, inp.screen_paused, still, inp.away)
 
     def resolve_now(self, inp: Inputs | None = None) -> Intent:
         if inp is None:

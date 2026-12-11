@@ -217,3 +217,6 @@ class LumitronClient:
 
     async def check_config(self, host: str, body: bytes, timeout: float = 5.0) -> dict[str, Any]:
         return await self.tcp_command(host, "check_config", body, timeout)
+
+    async def update(self, host: str, action: str, timeout: float = 5.0, **extra: Any) -> dict[str, Any]:
+        return await self.tcp_command(host, "update", None, timeout, extra={"action": action, **extra})

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 from dbus_fast import Message, MessageType
 
-from ..base import BoolHandler, HotCorner, Notifier, ScreenLockMonitor
+from ..base import ActionCallback, BoolHandler, HotCorner, Notifier, ScreenLockMonitor
 from .session import LinuxBuses
 
 if TYPE_CHECKING:
@@ -66,21 +68,106 @@ class FreedesktopNotifier(Notifier):
 
     def __init__(self, buses: LinuxBuses):
         self.buses = buses
+        self._callbacks: dict[int, ActionCallback] = {}
+        self._listening_bus: Any = None
 
-    async def notify(self, title: str, body: str) -> bool:
+    def _on_session_msg(self, msg: Message) -> None:
+        if (
+            msg.message_type != MessageType.SIGNAL
+            or msg.interface != "org.freedesktop.Notifications"
+            or not msg.body
+        ):
+            return
+        nid = msg.body[0]
+        if msg.member == "ActionInvoked" and len(msg.body) >= 2:
+            cb = self._callbacks.pop(nid, None)
+            if cb is not None:
+                action_id = str(msg.body[1])
+                try:
+                    res = cb(action_id)
+                    if inspect.isawaitable(res):
+                        asyncio.create_task(res)
+                except Exception as e:
+                    logger.debug("Notification action callback failed: %s", e)
+        elif msg.member == "NotificationClosed":
+            self._callbacks.pop(nid, None)
+
+    async def _ensure_listener(self, bus: Any) -> None:
+        if self._listening_bus is bus:
+            return
+        if self._listening_bus is not None:
+            try:
+                self._listening_bus.remove_message_handler(self._on_session_msg)
+            except Exception:
+                pass
+        for member in ("ActionInvoked", "NotificationClosed"):
+            await bus.call(
+                Message(
+                    destination="org.freedesktop.DBus",
+                    path="/org/freedesktop/DBus",
+                    interface="org.freedesktop.DBus",
+                    member="AddMatch",
+                    signature="s",
+                    body=[f"type='signal',interface='org.freedesktop.Notifications',member='{member}'"],
+                )
+            )
+        bus.add_message_handler(self._on_session_msg)
+        self._listening_bus = bus
+
+    def stop(self) -> None:
+        if self._listening_bus is not None:
+            try:
+                self._listening_bus.remove_message_handler(self._on_session_msg)
+            except Exception:
+                pass
+            self._listening_bus = None
+        self._callbacks.clear()
+
+    async def notify(
+        self,
+        title: str,
+        body: str,
+        actions: Sequence[tuple[str, str]] | None = None,
+        on_action: ActionCallback | None = None,
+    ) -> bool:
         bus = self.buses.session_bus
         if bus is not None:
+            flat_actions: list[str] = []
+            for aid, label in actions or ():
+                flat_actions.extend((str(aid), str(label)))
             try:
-                await bus.call(
+                if flat_actions and on_action is not None:
+                    await self._ensure_listener(bus)
+                reply = await bus.call(
                     Message(
                         destination="org.freedesktop.Notifications",
                         path="/org/freedesktop/Notifications",
                         interface="org.freedesktop.Notifications",
                         member="Notify",
                         signature="susssasa{sv}i",
-                        body=["LG C6", 0, "video-display", title, body, [], {}, 5000],
+                        body=[
+                            "Lumitron" if flat_actions else "LG C6",
+                            0,
+                            "video-display",
+                            title,
+                            body,
+                            flat_actions,
+                            {},
+                            15000 if flat_actions else 5000,
+                        ],
                     )
                 )
+                if (
+                    flat_actions
+                    and on_action is not None
+                    and reply is not None
+                    and getattr(reply, "message_type", None) == MessageType.METHOD_RETURN
+                    and getattr(reply, "body", None)
+                ):
+                    nid = int(reply.body[0])
+                    if len(self._callbacks) >= 64:
+                        self._callbacks.pop(next(iter(self._callbacks)))
+                    self._callbacks[nid] = on_action
             except Exception as e:
                 logger.debug("Desktop notification failed: %s", e)
         return True  # the desktop channel exists on Linux (unchanged /alert "channels")

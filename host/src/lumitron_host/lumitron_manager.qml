@@ -85,6 +85,64 @@ ApplicationWindow {
             }
         }
 
+        Rectangle {      // panel firmware update available / in progress / blocked
+            id: updateBanner
+            readonly property string uState: Store.updateState
+            readonly property string reason: Store.updateError || Store.updateReason
+            readonly property bool blocked: (uState === "available" && Store.updateReason !== "") || uState === "failed" || Store.updateError !== ""
+            readonly property var prog: Array.isArray(Store.update.progress) ? Store.update.progress : null
+            readonly property string bannerText: {
+                if (uState === "checking" || Store.updateRequested)
+                    return Store.updateVersion ? "Checking update v" + Store.updateVersion + "…" : "Checking for panel update…";
+                if (uState === "downloading") {
+                    var p = prog && prog.length >= 2 ? " (" + prog[0] + "/" + prog[1] + ")" : "";
+                    return "Downloading update" + (Store.updateVersion ? " v" + Store.updateVersion : "") + p + "…";
+                }
+                if (uState === "installing")
+                    return "Installing update" + (Store.updateVersion ? " v" + Store.updateVersion : "") + " — panel restarting…";
+                if (uState === "failed")
+                    return "Update failed" + (reason ? ": " + reason : "");
+                if (uState === "available" && Store.updateVersion)
+                    return "Update available: v" + Store.updateVersion + (reason ? " — " + reason : "");
+                return reason;
+            }
+            visible: Store.panelOnline && (
+                (uState === "available" && Store.updateVersion !== "")
+                || Store.updateBusy
+                || Store.updateRequested
+                || (uState === "failed" && reason !== "")
+                || Store.updateError !== ""
+            )
+            Layout.fillWidth: true
+            implicitHeight: 36
+            color: blocked ? "#28F59E0B" : "#2438BDF8"
+            RowLayout {
+                anchors { fill: parent; leftMargin: 16; rightMargin: 16 }
+                spacing: 10
+                Text {
+                    Layout.fillWidth: true
+                    text: updateBanner.bannerText
+                    color: updateBanner.blocked ? Theme.warn : Theme.accentText
+                    font { pixelSize: 12; weight: Font.Medium }
+                    elide: Text.ElideRight
+                    verticalAlignment: Text.AlignVCenter
+                }
+                Pill {
+                    visible: !Store.updateBusy && !Store.updateRequested && (updateBanner.uState === "available" || updateBanner.uState === "failed")
+                    text: "Update now"
+                    size: 11; implicitHeight: 24; selected: true
+                    onClicked: Store.installUpdate()
+                }
+                Pill {
+                    visible: updateBanner.uState === "failed" && !Store.updateBusy
+                    text: "Dismiss"
+                    size: 11; implicitHeight: 24; flat: true
+                    onClicked: Store.dismissUpdate()
+                }
+            }
+            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#16FFFFFF" }
+        }
+
         StackLayout {
             Layout.fillWidth: true; Layout.fillHeight: true
             currentIndex: win.tab === "settings" ? 1 : 0

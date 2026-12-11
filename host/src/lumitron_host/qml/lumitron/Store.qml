@@ -17,6 +17,8 @@ QtObject {
     property var pollXhr: null            // the state request in flight, its sequence number and start
     property int pollSeq: 0
     property double pollStarted: 0
+    property bool updateRequested: false
+    property string updateError: ""
     signal failed(string text)
 
     function obj(v) { return v !== null && typeof v === "object" && !Array.isArray(v) ? v : {}; }
@@ -25,6 +27,11 @@ QtObject {
     readonly property var overlays: obj(obj(obj(st.desired).selection).overlays)
     readonly property var switching: obj(st.switching)
     readonly property var push: obj(st.push)
+    readonly property var update: obj(st.update)
+    readonly property string updateState: String(update.state || "")
+    readonly property string updateVersion: typeof update.available === "string" ? update.available : ""
+    readonly property string updateReason: String(update.reason_text || "")
+    readonly property bool updateBusy: updateState === "checking" || updateState === "downloading" || updateState === "installing"
     readonly property bool panelOnline: Boolean(reported.online)
     readonly property bool editable: apiUp && !st.config_error
     readonly property bool clockOn: overlays.clock !== undefined ? Boolean(overlays.clock) : Boolean(obj(reported.overlays).clock)
@@ -118,6 +125,9 @@ QtObject {
         if (fail || sw.status !== "failed") lastFail = fail;  // a new switch re-arms it
         var cur = obj(body.reported).scene || body.selection || "";
         if (inspectedKey === "" && cur && cur !== "clock") inspectedKey = cur;
+        var u = obj(body.update);
+        if (u.state === "idle" || u.state === "checking" || u.state === "downloading" || u.state === "installing")
+            updateError = "";
     }
 
     // One state request at a time; one older than 4 s is dropped and its late answer ignored.
@@ -190,9 +200,24 @@ QtObject {
     function preview(show, ix, iy) {
         request("POST", "/lumitron/orientation-preview", show ? { "show": true, "invert_x": ix, "invert_y": iy } : { "show": false }, null);
     }
+    function installUpdate() {
+        if (updateRequested || updateBusy) return;
+        updateRequested = true;
+        updateError = "";
+        request("POST", "/lumitron/update", { "action": "install" }, function(code, body) {
+            updateRequested = false;
+            if (code !== 200 || (body && body.ok === false))
+                updateError = (body && (body.message || body.error)) || errText(code, body);
+            poll();
+        });
+    }
+    function dismissUpdate() {
+        updateError = "";
+        send("POST", "/lumitron/update", { "action": "dismiss" }, false);
+    }
 
     readonly property Timer statePoll: Timer {
-        interval: store.switching.status === "switching" ? 250 : 1000
+        interval: (store.switching.status === "switching" || store.updateBusy) ? 250 : 1000
         repeat: true; triggeredOnStart: true; running: store.active; onTriggered: store.poll()
     }
     readonly property Timer screenPoll: Timer {

@@ -22,6 +22,7 @@ from .lumitron_config import (
     validate_config,
 )
 from .lumitron_rules import Inputs
+from .updates import panel_update_view
 
 logger = logging.getLogger("lumitron_host.lumitron")
 
@@ -33,6 +34,7 @@ OVERLAY_DEFAULTS: dict[str, dict[str, Any]] = {"clock": {"layout": "row"}}
 REPORTED_KEYS = (
     "scene", "scene_seq", "pending", "scene_error", "selection", "config_hash",
     "boot_id", "dim", "rail", "led", "overlays", "clock", "time_valid", "orientation",
+    "version", "channel", "update",
 )
 
 _META_CACHE: tuple[Any, dict[str, dict[str, Any]]] = (None, {})
@@ -215,6 +217,7 @@ class LumitronApiMixin:
             "switching": self.switch.view(),
             "push": {"pending": bool(p) and self._push_due(), "error": self.push_error or None},
             "orientation_preview": self.preview_view(),
+            "update": panel_update_view(p),
         }
 
     # ------------------------------------------------------------------ config & selection API

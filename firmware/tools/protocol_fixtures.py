@@ -42,6 +42,7 @@ NESTED = ("selection", "orientation", "update")
 UDP_CASES = [
     ("hello", {"id": 1, "cmd": "hello"}),
     ("state", {"id": 2, "cmd": "state"}),
+    ("state_away", {"id": 26, "cmd": "state", "away": True}),
     ("play_selection", {"id": 3, "cmd": "play", "scene": "matrix"}),
     ("play_lease", {"id": 4, "cmd": "play", "scene": "fire", "for_s": 30}),
     ("play_unknown_scene", {"id": 5, "cmd": "play", "scene": "does_not_exist"}),
@@ -91,6 +92,10 @@ TCP_CASES = [
     ("show_picture_ok", {"cmd": "show_picture", "fmt": 1}, _picture(21, 31, 2)),
     ("show_picture_wrong_size", {"cmd": "show_picture", "fmt": 1}, _picture(11, 16)),
     ("show_picture_bad_fmt", {"cmd": "show_picture", "fmt": 2}, _picture(21, 31)),
+    ("update_dismiss", {"cmd": "update", "action": "dismiss"}, None),
+    ("update_check_disabled", {"cmd": "update", "action": "check"}, None),
+    ("update_install_disabled", {"cmd": "update", "action": "install"}, None),
+    ("update_bad_action", {"cmd": "update", "action": "explode"}, None),
 ]
 
 

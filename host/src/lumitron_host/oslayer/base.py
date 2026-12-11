@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 BoolHandler = Callable[[bool], Awaitable[None]]
 NoArgHandler = Callable[[], Awaitable[None]]
+ActionCallback = Callable[[str], Awaitable[None] | None]
 DelayKind = Literal["sleep", "shutdown"]
 DisplayState = Literal["on", "off", "dimmed"]
 
@@ -219,8 +220,19 @@ class BluetoothBackend(ABC):
 
 class Notifier(ABC):
     @abstractmethod
-    async def notify(self, title: str, body: str) -> bool:
-        """Show a desktop notification. True if this OS has a notification channel."""
+    async def notify(
+        self,
+        title: str,
+        body: str,
+        actions: Sequence[tuple[str, str]] | None = None,
+        on_action: ActionCallback | None = None,
+    ) -> bool:
+        """Show a desktop notification. True if this OS has a notification channel.
+
+        ``actions`` is an optional sequence of ``(action_id, label)`` pairs; when the user clicks
+        an action, ``on_action(action_id)`` is called (sync or async). Platforms without action
+        support ignore ``actions`` and ``on_action``.
+        """
 
 
 class HotCorner(ABC):

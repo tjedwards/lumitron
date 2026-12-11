@@ -9,11 +9,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .base import (
+    ActionCallback,
     AudioBackend,
     Autostart,
     BluetoothBackend,
@@ -168,7 +169,13 @@ class NullBluetooth(BluetoothBackend):
 
 
 class NullNotifier(Notifier):
-    async def notify(self, title: str, body: str) -> bool:
+    async def notify(
+        self,
+        title: str,
+        body: str,
+        actions: Sequence[tuple[str, str]] | None = None,
+        on_action: ActionCallback | None = None,
+    ) -> bool:
         return False
 
 

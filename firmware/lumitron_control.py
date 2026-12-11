@@ -12,7 +12,9 @@ UDP 5007 -- discovery, state, commands, events (JSON datagrams < 1.4 KB)
   The full contract (and the proto skew rule) is protocol/PROTOCOL.md in the repo.
 
   cmd           args                                       effect
-  hello/state   -                                          returns the panel state
+  hello/state   away? (bool, optional on state)            returns the panel state; `away` records
+                                                           whether the host user is locked/idle
+                                                           (for OTA auto-install; stale after 5 min)
   play          scene, for_s?, params?                     play a scene next (fade); without for_s
                                                            updates the in-RAM selection and plays
                                                            forever; with for_s it is a lease, after
@@ -85,6 +87,8 @@ TCP 5008 -- config push and catalogue (the PC config JSON is the source of truth
   {"cmd": "show_picture", "fmt": 1, "len": N}\\n + N bytes: a share-code picture already
       decoded and fitted by the PC (lumitron_picture.py); plays N loops, then a badge until
       UDP `picture` {"action": "dismiss"}. Reply {"ok": true, "play_s": <lease s>}.
+  {"cmd": "update", "action": "check"|"install"|"dismiss"|"settings", ...}\\n: OTA command
+      mirroring UDP `update` (protocol/OTA.md section 11). Reply {"ok": true, "update": {...}}.
   Anything else: {"ok": false, "error": "unknown cmd"}.
 
 Leases are tracked with monotonic ticks, so if the PC daemon dies every override
@@ -145,6 +149,8 @@ class Control:
         self.sock = None
         self.server = None
         self.presence = None
+        self.away = None
+        self.away_ms = None
         self.last_pc_ms = None
         self.requests = 0
         self.bad = 0
@@ -290,10 +296,17 @@ class Control:
             st["heap"] = gc.mem_free()
         return st
 
+    def set_away(self, away):
+        if isinstance(away, bool):
+            self.away = away
+            self.away_ms = ticks_ms()
+
     def cmd_hello(self, req):
+        self.set_away(req.get("away"))
         return self.state()
 
     def cmd_state(self, req):
+        self.set_away(req.get("away"))
         return self.state()
 
     def cmd_play(self, req):
@@ -535,6 +548,9 @@ class Control:
                         or n > lumitron_picture.MAX_BODY):
                     raise ValueError("bad length")
                 reply = await self._show_picture(reader, extra, n)
+            elif cmd == "update":
+                res = self.cmd_update(hdr)
+                reply = {"ok": True, "update": res["update"]}
             else:
                 reply = {"ok": False, "error": "unknown cmd"}
         except Exception as e:

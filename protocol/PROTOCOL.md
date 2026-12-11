@@ -83,7 +83,7 @@ Reply: one JSON object, `{"id": 7, "v": 1, "ok": true, ...}` or `{"id": 7, "v": 
 
 | cmd | args | reply extras | effect |
 |---|---|---|---|
-| `hello`, `state` | - | the state object (section 4.1) | read-only |
+| `hello`, `state` | `away?` (bool, optional) | the state object (section 4.1) | read-only; if `away` is a bool, records whether the host user is away (screen locked or idle >= N min, default 10) for OTA auto-install (stale on the panel after 5 min; ignored by older proto-1 firmware) |
 | `play` | `scene`, `for_s?`, `params?` | `scene` | without `for_s`: set the in-RAM selection and play it (the PC persists it with a config push). With `for_s`: a lease; the selection resumes afterwards. Unknown scene -> `"unknown scene"` |
 | `release` | - | `released`, `selection` | end any play lease now |
 | `dim` | `level` 0..1 or `null`, `fade_ms?`, `for_s?` | `dim` | with `for_s`: dim lease; without: manual dim; `null` clears both. Only replace mode (`mode: "cap"` is refused) |
@@ -145,6 +145,7 @@ after 5 s.
 | `{"cmd": "check_config", "len": N}` | N bytes of JSON | `{"ok": true}` or `{"ok": false, "error": "invalid config: ..."}`; validation only, nothing written |
 | `{"cmd": "put_config", "len": N}` | N bytes of JSON | `{"ok": true, "hash": "<8 hex>"}`; written atomically (`.tmp` + rename), applied live |
 | `{"cmd": "show_picture", "fmt": 1, "len": N}` | N bytes: a picture (section 5.2) | `{"ok": true, "play_s": <lease s>}`, or `"picture is WxH, this panel is CxR"`, `"unknown fmt"`, `"bad length"`, ... |
+| `{"cmd": "update", "action": "check"\|"install"\|"dismiss"\|"settings", ...}` | - | `{"ok": true, "update": {...}}` (mirrors UDP `update`, [`OTA.md`](OTA.md) section 11). Added under proto 1: older firmware answers `"unknown cmd"` |
 | anything else | - | `{"ok": false, "error": "unknown cmd"}` |
 
 `len` must be an int, 1..16384 (`MAX_CONFIG_BYTES`, and `lumitron_picture.MAX_BODY` for `show_picture`); the header

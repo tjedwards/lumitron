@@ -130,6 +130,70 @@
       }
     },
     {
+      "name": "state_away",
+      "request": {
+        "id": 26,
+        "cmd": "state",
+        "away": true
+      },
+      "reply": {
+        "scene": null,
+        "scene_seq": 0,
+        "pending": null,
+        "scene_error": null,
+        "selection": {
+          "scene": "fire"
+        },
+        "scenes": [
+          "fire",
+          "matrix",
+          "forest",
+          "desert",
+          "screen",
+          "clock",
+          "mouse",
+          "blank"
+        ],
+        "rail": "main",
+        "budget_ma": 2096,
+        "est_ma": 500,
+        "dim": 1.0,
+        "overlays": {},
+        "clock": null,
+        "orientation": {
+          "invert_x": false,
+          "invert_y": false
+        },
+        "time_valid": true,
+        "config_hash": "0a1b2c3d",
+        "boot_id": 123456789,
+        "device_id": "a1b2c3d4e5f6",
+        "uptime_s": 42,
+        "presence": null,
+        "led": "ok",
+        "manual_dim": null,
+        "picture": null,
+        "version": "dev",
+        "channel": "stable",
+        "update": {
+          "state": "disabled",
+          "available": null,
+          "reason": "no slot",
+          "last_check": null,
+          "progress": null,
+          "auto": "auto",
+          "slot": null,
+          "trial": false,
+          "event": null,
+          "hold": false,
+          "key": null
+        },
+        "ok": true,
+        "id": 26,
+        "v": 1
+      }
+    },
+    {
       "name": "play_selection",
       "request": {
         "id": 3,

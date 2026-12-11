@@ -48,9 +48,10 @@ FILE_DEADLINE_MS = 120000     # one file (or the feed) must arrive within this
 TRIALS = 3
 HEALTH_UPTIME_MS = 60000
 FIRST_CHECK_MS = 120000
-WINDOW_START_MIN = 3 * 60     # install window 03:00-05:00 local
+WINDOW_START_MIN = 3 * 60     # fallback install window 03:00-05:00 local (when host away is absent/stale)
 WINDOW_END_MIN = 5 * 60
 CHECK_SPREAD_MIN = 90         # the daily check starts at a random minute in 03:00-04:30
+AWAY_STALE_MS = 5 * 60000     # host away report expires after 5 min without a refresh
 PATH_OK = "abcdefghijklmnopqrstuvwxyz0123456789_"
 RESERVED = ("boot.py", "boot.mpy", "main.py", "main.mpy", "slotboot.py", "slotboot.mpy", "manifest.json",
             "slot.json", "ota_key.json", "device.json", "local_secrets.py", "local_secrets.mpy", "lumitron.json")
@@ -221,6 +222,7 @@ class Updater:
         self._healthy = False
         self._auto_day = None
         self._auto_min = WINDOW_START_MIN + random.getrandbits(8) % CHECK_SPREAD_MIN
+        self._install_attempt = None     # (day, version) of last auto-install attempt (at most 1/version/day)
         self.key, self.key_name = self._load_key()
         st = self._slots()
         self.slot = st["active"] if st else None
@@ -285,6 +287,21 @@ class Updater:
                 return d
             self._long_up = True  # tick() looks every second, so this latches long before the wrap
         return 1 << 28
+
+    def host_away(self):
+        """True/False if the host reported away-ness within AWAY_STALE_MS, else None (stale/unknown)."""
+        c = getattr(self.coord, "control", None)
+        if c is None:
+            return None
+        away = getattr(c, "away", None)
+        ts = getattr(c, "away_ms", None)
+        if not isinstance(away, bool) or ts is None:
+            return None
+        age = ticks_diff(ticks_ms(), ts)
+        if age < 0 or age > AWAY_STALE_MS:
+            c.away_ms = None  # latch stale so ticks wraparound ~6 days later can't resurrect it
+            return None
+        return away
 
     def event(self):
         return self._event
@@ -464,6 +481,23 @@ class Updater:
             install = self.settings["auto"] == "auto" and not (st and st["hold"])
             print("[ota] daily check (%s)" % ("install" if install else "check only"))
             self._start("install" if install else "check", False)
+            return
+        if (self.settings["auto"] == "auto" and not self._hold
+                and self.state == "available" and self.available is not None
+                and self._install_attempt != (day, self.available)
+                and self.host_away() is True):
+            self.coord.power.poll()
+            if self.coord.power.rail == "main":
+                st = self._slots()
+                if st and st["hold"]:
+                    self._hold = True
+                    return
+                if st and self.available in st["bad"]:
+                    self.reason = "bad version"
+                    return
+                self._install_attempt = (day, self.available)
+                print("[ota] away on main power: installing %s" % self.available)
+                self._start("install", False)
 
     # --- check + install -----------------------------------------------------------------------
     async def check_and_install(self, install, manual):
@@ -480,6 +514,9 @@ class Updater:
             if m["version"] in self._slots()["bad"] and not manual:
                 self.reason = "bad version"
                 return
+            if not manual:
+                lt, _ = self._now()
+                self._install_attempt = (lt[7] + lt[0] * 400, m["version"])
             await self.install(raw, m, manual)
         except Fail as e:
             self.state, self.reason = "failed", str(e)[:REASON_MAX]
@@ -543,6 +580,11 @@ class Updater:
         if self.coord.power.rail != "main":
             return "rail usb"
         if not manual:
+            away = self.host_away()
+            if away is True:
+                return None
+            if away is False:
+                return "user present"
             lt, _ = self._now()
             minute = lt[3] * 60 + lt[4]
             if not WINDOW_START_MIN <= minute < WINDOW_END_MIN:

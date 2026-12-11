@@ -17,6 +17,7 @@ class Inputs:
     screen_state: str = "off"
     screen_paused: bool = False
     still_active: bool = False
+    away: bool | None = None
 
 
 @dataclass(frozen=True)

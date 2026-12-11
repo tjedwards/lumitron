@@ -185,6 +185,66 @@
       "body_hex": "151f0100000002000000ff80000010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010001000100010"
     },
     {
+      "name": "update_dismiss",
+      "header": {
+        "cmd": "update",
+        "action": "dismiss"
+      },
+      "reply": {
+        "ok": true,
+        "update": {
+          "state": "disabled",
+          "available": null,
+          "reason": "no slot",
+          "last_check": null,
+          "progress": null,
+          "auto": "auto",
+          "slot": null,
+          "trial": false,
+          "event": null,
+          "hold": false,
+          "key": null
+        },
+        "v": 1
+      }
+    },
+    {
+      "name": "update_check_disabled",
+      "header": {
+        "cmd": "update",
+        "action": "check"
+      },
+      "reply": {
+        "ok": false,
+        "error": "updates disabled: no slot",
+        "v": 1
+      }
+    },
+    {
+      "name": "update_install_disabled",
+      "header": {
+        "cmd": "update",
+        "action": "install"
+      },
+      "reply": {
+        "ok": false,
+        "error": "updates disabled: no slot",
+        "v": 1
+      }
+    },
+    {
+      "name": "update_bad_action",
+      "header": {
+        "cmd": "update",
+        "action": "explode"
+      },
+      "reply": {
+        "ok": false,
+        "error": "action must be check, install, dismiss or settings",
+        "v": 1
+      }
+    },
+    {
       "name": "bad_token",
       "header": {
         "cmd": "scenes",

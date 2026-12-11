@@ -244,6 +244,8 @@ class FakeCoord:
         self.scene_error = None
         self._idle = False
         self.config = {"wifi": False}
+        self.cfg = {"cols": 21, "rows": 31, "device_id": "desktop"}
+        self.control = types.SimpleNamespace(away=None, away_ms=None)
         self.jobs = []
 
     def request_maintenance(self, job):
@@ -996,6 +998,213 @@ class TestPowerLoss(Base):
                 slotboot.commit()  # cut while committing: still on trial, next boot decrements again
         self.assertEqual(b.state()["trials_left"], 2)
         self.assertTrue(os.path.exists(b.root + "slot.json"))
+
+
+class TestAwayWindowAndTcp(Base):
+    """Away+main auto-install window, fallback window, manual gates, and TCP 5008 update command."""
+
+    DAYTIME = staticmethod(lambda: ((2026, 12, 10, 14, 0, 0, 3, 344), 1765375200))
+    NEXT_DAY = staticmethod(lambda: ((2026, 12, 11, 14, 0, 0, 4, 345), 1765461600))
+    NIGHT = staticmethod(lambda: ((2026, 12, 10, 3, 30, 0, 3, 344), 1765337400))
+
+    def _set_away(self, up, away, age_ms=0):
+        up.coord.control.away = away
+        up.coord.control.away_ms = updater.ticks_ms() - age_ms
+
+    def _patch(self, mod, name, value):
+        old = getattr(mod, name)
+        setattr(mod, name, value)
+        self.addCleanup(setattr, mod, name, old)
+
+    def test_away_and_main_installs_in_auto(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater(clock=self.DAYTIME)
+        up.request("check")
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("available", "0.4.1"))
+        up._uptime_ms = lambda: 10 ** 7
+        self._set_away(up, True)
+        up.tick()
+        self.assertTrue(up.busy)
+        self.assertEqual(len(up.coord.jobs), 1)
+        with self.assertRaises(SimReset):
+            run_jobs(up)
+        self.assertEqual(b.state()["active"], "b")
+
+    def test_away_auto_install_at_most_once_per_version_per_day(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater(clock=self.DAYTIME)
+        up.request("check")
+        run_jobs(up)
+        up._uptime_ms = lambda: 10 ** 7
+        self._set_away(up, True)
+        # First attempt blocked mid-flight (rail drops during check) -> stays available, counts as today's attempt
+        orig_check = up.check
+
+        async def check_then_usb():
+            r = await orig_check()
+            b.rail = "usb"
+            return r
+
+        up.check = check_then_usb
+        up.tick()
+        run_jobs(up)
+        self.assertEqual((up.state, up.reason), ("available", "rail usb"))
+        b.rail = "main"
+        up.check = orig_check
+        up.tick()  # same day + same version: no second install attempt
+        self.assertEqual(up.coord.jobs, [])
+        # Next day: allowed again
+        up._clock = self.NEXT_DAY
+        up.tick()
+        self.assertEqual(len(up.coord.jobs), 1)
+        with self.assertRaises(SimReset):
+            run_jobs(up)
+        self.assertEqual(b.state()["active"], "b")
+
+    def test_away_on_usb_rail_does_not_install(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        b.rail = "usb"
+        up = b.updater(clock=self.DAYTIME)
+        up.request("check")
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("available", "0.4.1"))
+        up._uptime_ms = lambda: 10 ** 7
+        self._set_away(up, True)
+        up.tick()
+        self.assertEqual(up.coord.jobs, [])
+        self.assertEqual(up.gates(manual=False), "rail usb")
+        self.assertEqual(b.state()["active"], "a")
+
+    def test_notify_never_installs(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater(settings={"auto": "notify"}, clock=self.NIGHT)
+        up._uptime_ms = lambda: 10 ** 7
+        up._auto_min = 3 * 60
+        self._set_away(up, True)
+        up.tick()  # daily check in notify mode: check only
+        run_jobs(up)
+        self.assertEqual((up.state, up.available, b.state()["active"]), ("available", "0.4.1", "a"))
+        up.tick()  # away + main, still notify: never installs
+        self.assertEqual(up.coord.jobs, [])
+        self.assertEqual(b.state()["active"], "a")
+
+    def test_stale_away_falls_back_to_window(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater(clock=self.DAYTIME)
+        up.request("check")
+        run_jobs(up)
+        up._uptime_ms = lambda: 10 ** 7
+        self._set_away(up, True, age_ms=updater.AWAY_STALE_MS + 1000)
+        self.assertIsNone(up.host_away())
+        self.assertEqual(up.gates(manual=False), "outside window")
+        up.tick()
+        self.assertEqual(up.coord.jobs, [])
+        # Same stale away report inside the 03:00-05:00 fallback window -> allowed
+        up._clock = self.NIGHT
+        self.assertIsNone(up.gates(manual=False))
+        with self.assertRaises(SimReset):
+            asyncio.run(up.check_and_install(True, manual=False))
+        self.assertEqual(b.state()["active"], "b")
+
+    def test_user_present_blocks_auto_install(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater(clock=self.NIGHT)
+        self._set_away(up, False)
+        self.assertEqual(up.gates(manual=False), "user present")
+
+    def test_manual_install_blocked_by_rail_and_time(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        b.rail = "usb"
+        up = b.updater(clock=self.DAYTIME)
+        up.request("install")
+        run_jobs(up)
+        self.assertEqual((up.state, up.available, up.reason), ("available", "0.4.1", "rail usb"))
+        self.assertEqual(b.state()["active"], "a")
+        b.rail = "main"
+        self._patch(updater.lumitron_time, "time_valid", lambda: False)
+        up.request("install")
+        run_jobs(up)
+        self.assertEqual((up.state, up.available, up.reason), ("available", "0.4.1", "no time"))
+        self.assertEqual(b.state()["active"], "a")
+
+    def test_away_respects_hold_and_bad_list(self):
+        b = self.migrated()
+        b.write_state(active="a", hold=True)
+        b.publish("0.4.1")
+        up = b.updater(clock=self.DAYTIME)
+        up.request("check")
+        run_jobs(up)
+        up._uptime_ms = lambda: 10 ** 7
+        self._set_away(up, True)
+        up.tick()
+        self.assertEqual(up.coord.jobs, [])
+
+        b2 = self.migrated()
+        b2.write_state(active="a", bad=["0.4.1"])
+        b2.publish("0.4.1")
+        up2 = b2.updater(clock=self.DAYTIME)
+        up2.request("check")
+        run_jobs(up2)
+        up2._uptime_ms = lambda: 10 ** 7
+        self._set_away(up2, True)
+        up2.tick()
+        self.assertEqual(up2.coord.jobs, [])
+        self.assertEqual(up2.reason, "bad version")
+
+    def test_tcp_update_command_mirrors_udp(self):
+        import lumitron_control
+
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater(clock=self.DAYTIME)
+        ctl = lumitron_control.Control(up.coord, udp_port=0, tcp_port=0)
+        up.coord.control = ctl
+
+        async def tcp_exchange(hdr):
+            srv = await asyncio.start_server(ctl._tcp_client, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.write((json.dumps(hdr) + "\n").encode())
+                await writer.drain()
+                line = await reader.readline()
+                writer.close()
+                await writer.wait_closed()
+                return json.loads(line)
+            finally:
+                srv.close()
+                await srv.wait_closed()
+
+        r1 = asyncio.run(tcp_exchange({"cmd": "update", "action": "check"}))
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["v"], lumitron_control.PROTO)
+        self.assertEqual(r1["update"]["state"], "checking")
+        self.assertEqual(len(up.coord.jobs), 1)
+        # Idempotent while busy
+        r2 = asyncio.run(tcp_exchange({"cmd": "update", "action": "install"}))
+        self.assertTrue(r2["ok"])
+        self.assertEqual(len(up.coord.jobs), 1)
+        # Invalid action rejected identically to UDP
+        r3 = asyncio.run(tcp_exchange({"cmd": "update", "action": "explode"}))
+        self.assertFalse(r3["ok"])
+        self.assertIn("action must be", r3["error"])
+        # Running queued check reports available
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("available", "0.4.1"))
+        # TCP install starts install and resets
+        r4 = asyncio.run(tcp_exchange({"cmd": "update", "action": "install"}))
+        self.assertTrue(r4["ok"])
+        with self.assertRaises(SimReset):
+            run_jobs(up)
+        self.assertEqual(b.state()["active"], "b")
 
 
 if __name__ == "__main__":

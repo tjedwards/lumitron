@@ -53,6 +53,8 @@ class PowerConfig:
     lock_screen_off_delay_s: float = 5.0
     idle_screen_off_s: int = 300  # 5 minutes; set 0 to disable idle blanking
     idle_poll_interval_s: float = 2.0
+    # Mark user as away for automatic panel updates after N minutes of inactivity (0 = lock only)
+    away_idle_minutes: int = 10
     # Wake TV via Wake-on-LAN on mouse motion when the TV is off (e.g. turned off manually)
     wake_on_pointer_when_off: bool = True
     pointer_wake_grace_s: float = 5.0
@@ -176,6 +178,7 @@ class AppConfig:
                 lock_screen_off_delay_s=float(p.get("lock_screen_off_delay_s", cfg.power.lock_screen_off_delay_s)),
                 idle_screen_off_s=int(p.get("idle_screen_off_s", cfg.power.idle_screen_off_s)),
                 idle_poll_interval_s=float(p.get("idle_poll_interval_s", cfg.power.idle_poll_interval_s)),
+                away_idle_minutes=max(0, int(p.get("away_idle_minutes", cfg.power.away_idle_minutes))),
                 wake_on_pointer_when_off=bool(
                     p.get("wake_on_pointer_when_off", cfg.power.wake_on_pointer_when_off)
                 ),
@@ -301,6 +304,8 @@ lock_screen_off_delay_s = {self.power.lock_screen_off_delay_s}
 # Turn off OLED panel after N seconds of desktop inactivity (0 = disabled)
 idle_screen_off_s = {self.power.idle_screen_off_s}
 idle_poll_interval_s = {self.power.idle_poll_interval_s}
+# Mark user as away for automatic panel updates after N minutes of desktop inactivity (0 = screen lock only)
+away_idle_minutes = {self.power.away_idle_minutes}
 # Wake TV via Wake-on-LAN on mouse movement when the TV is off (including manual power-off / lock screen)
 wake_on_pointer_when_off = {b(self.power.wake_on_pointer_when_off)}
 pointer_wake_grace_s = {self.power.pointer_wake_grace_s}

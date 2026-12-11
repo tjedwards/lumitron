@@ -1,0 +1,380 @@
+"""Generic update-notice layer for the Lumitron PC companion.
+
+Polls registered ``UpdateSource`` objects (starting with ``PanelUpdateSource`` for the ESP32 panel),
+maps machine-readable gate/failure reasons to human text, and sends a desktop notification once per
+``(source, version)`` with an "Update now" action.
+
+Plugging in a future host self-updater (``host_update.py``) requires no changes to this module::
+
+    from .host_update import HostUpdateSource  # name="host", check(channel) -> UpdateInfo | None, apply()
+    notifier.register_source(HostUpdateSource(...))
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from .config import CONFIG_DIR
+from .lumitron_client import LumitronError, LumitronSuspended
+from .oslayer.base import Notifier
+
+logger = logging.getLogger("lumitron_host.updates")
+
+NOTIFIED_PATH = CONFIG_DIR / "updates_notified.json"
+ACTION_UPDATE_NOW = "update_now"
+
+_REASON_TEXT: dict[str, str] = {
+    "rail usb": "Panel is on USB power",
+    "no time": "Panel clock not set yet",
+    "outside window": "Outside automatic update window",
+    "user present": "Waiting until you're away",
+    "bad version": "Version previously failed on this panel",
+    "bad signature": "Update signature could not be verified",
+    "no wifi": "Panel has no Wi-Fi connection",
+    "no space": "Not enough free flash space on the panel",
+    "no slot": "Panel is not set up for over-the-air updates",
+    "no key": "Panel has no update signing key",
+    "insecure feed": "Update feed URL must use HTTPS",
+    "bad feed": "Update feed could not be parsed",
+    "bad manifest": "Update manifest is invalid",
+    "schema": "Update manifest format is not supported",
+    "product": "Update is not for this panel",
+    "channel": "Update channel mismatch",
+    "abi": "Update requires a newer MicroPython image (USB update needed)",
+    "boot layer too old": "Update requires a newer boot layer (USB update needed)",
+    "on trial": "Panel is still verifying the previous update",
+    "busy": "Update is already in progress",
+    "offline": "Panel is offline",
+    "suspended": "System is suspending",
+    "updates unavailable": "Panel does not support over-the-air updates",
+    "unknown cmd": "Panel firmware does not support remote updates",
+}
+
+
+def human_reason(reason: str | None) -> str:
+    """Turn a panel machine-readable gate or failure reason into user-facing text."""
+    if not reason:
+        return ""
+    raw = str(reason).strip()
+    if not raw:
+        return ""
+    if raw in _REASON_TEXT:
+        return _REASON_TEXT[raw]
+    if raw.startswith("updates disabled:"):
+        detail = raw.split(":", 1)[1].strip()
+        return human_reason(detail) if detail else "Updates are disabled on this panel"
+    if raw.startswith("http "):
+        return f"Update server error ({raw})"
+    if raw.startswith("net:"):
+        return "Could not reach the update server"
+    if raw.startswith("timeout "):
+        return "Update download timed out"
+    if raw.startswith("hash "):
+        return "Downloaded update file failed verification"
+    if raw.startswith("short read "):
+        return "Update download was interrupted"
+    if raw.startswith("copy mismatch "):
+        return "Local slot file verification failed"
+    if raw.startswith("too long "):
+        return "Downloaded update file exceeded expected size"
+    return raw
+
+
+@dataclass(frozen=True)
+class UpdateInfo:
+    source: str
+    current: str
+    version: str
+    notes: str | None = None
+    url: str | None = None
+    can_apply: bool = True
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    ok: bool
+    state: str = ""
+    reason: str | None = None
+    message: str = ""
+    update: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "ok": self.ok,
+            "state": self.state,
+            "reason": self.reason,
+            "message": self.message,
+        }
+        if self.update is not None:
+            out["update"] = self.update
+        return out
+
+
+@runtime_checkable
+class UpdateSource(Protocol):
+    """Source of available updates (e.g. the ESP32 panel, or a future ``host_update.py``)."""
+
+    name: str
+
+    def check(self, channel: str = "stable") -> UpdateInfo | None | Awaitable[UpdateInfo | None]: ...
+
+    def apply(self) -> ApplyResult | Awaitable[ApplyResult]: ...
+
+
+def panel_update_view(panel: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalized panel update status for ``GET /lumitron/state`` and the Manager banner."""
+    p = panel if isinstance(panel, dict) else {}
+    upd = p.get("update")
+    current = str(p.get("version") or "dev")
+    if not isinstance(upd, dict):
+        return {
+            "state": "unknown",
+            "available": None,
+            "current": current,
+            "reason": None,
+            "reason_text": "",
+            "progress": None,
+            "trial": False,
+            "auto": None,
+            "hold": False,
+            "event": None,
+        }
+    reason = upd.get("reason")
+    return {
+        "state": str(upd.get("state") or "idle"),
+        "available": upd.get("available"),
+        "current": current,
+        "reason": reason,
+        "reason_text": human_reason(reason),
+        "progress": upd.get("progress"),
+        "trial": bool(upd.get("trial")),
+        "auto": upd.get("auto"),
+        "hold": bool(upd.get("hold")),
+        "event": upd.get("event"),
+    }
+
+
+class PanelUpdateSource:
+    """Reads the panel's reported ``update`` state and triggers installs over TCP 5008 (UDP fallback)."""
+
+    name = "panel"
+
+    def __init__(self, controller: Any):
+        self.controller = controller
+
+    def check(self, channel: str = "stable") -> UpdateInfo | None:
+        panel = getattr(self.controller, "panel", None)
+        if not isinstance(panel, dict):
+            return None
+        upd = panel.get("update")
+        if not isinstance(upd, dict) or upd.get("state") != "available":
+            return None
+        version = upd.get("available")
+        if not isinstance(version, str) or not version:
+            return None
+        current = str(panel.get("version") or "dev")
+        can_apply = not bool(upd.get("trial")) and upd.get("state") != "disabled"
+        return UpdateInfo(
+            source=self.name,
+            current=current,
+            version=version,
+            notes=None,
+            url=None,
+            can_apply=can_apply,
+        )
+
+    async def _command(self, action: str, **extra: Any) -> ApplyResult:
+        ctl = self.controller
+        host = getattr(ctl, "host", None)
+        if not host:
+            return ApplyResult(ok=False, state="offline", reason="offline", message=human_reason("offline"))
+        reply: dict[str, Any]
+        try:
+            reply = await ctl._tcp_call(lambda: ctl.client.update(host, action, **extra))
+            if not reply.get("ok") and "unknown cmd" in str(reply.get("error") or ""):
+                # Older proto-1 firmware only exposed `update` on UDP 5007
+                reply = await ctl.client.request(host, "update", action=action, **extra)
+        except LumitronSuspended:
+            return ApplyResult(ok=False, state="suspended", reason="suspended", message=human_reason("suspended"))
+        except (LumitronError, OSError, asyncio.TimeoutError, ValueError) as e:
+            return ApplyResult(ok=False, state="failed", reason=str(e), message=human_reason(str(e)))
+        if not reply.get("ok"):
+            err = str(reply.get("error") or "update refused")
+            return ApplyResult(ok=False, state="failed", reason=err, message=human_reason(err))
+        upd = reply.get("update")
+        if isinstance(upd, dict) and isinstance(getattr(ctl, "panel", None), dict):
+            ctl.panel["update"] = upd
+            if hasattr(ctl, "kick"):
+                ctl.kick()
+        state = str(upd.get("state") or "") if isinstance(upd, dict) else ""
+        reason = upd.get("reason") if isinstance(upd, dict) else None
+        msg = human_reason(reason)
+        blocked = state in ("available", "failed") and bool(reason)
+        return ApplyResult(
+            ok=not blocked,
+            state=state,
+            reason=reason,
+            message=msg,
+            update=upd if isinstance(upd, dict) else None,
+        )
+
+    async def apply(self) -> ApplyResult:
+        return await self._command("install")
+
+    async def check_now(self) -> ApplyResult:
+        return await self._command("check")
+
+    async def dismiss(self) -> ApplyResult:
+        return await self._command("dismiss")
+
+
+def _load_notified(path: Path) -> set[tuple[str, str]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    items = raw.get("notified") if isinstance(raw, dict) else None
+    if not isinstance(items, list):
+        return set()
+    out: set[tuple[str, str]] = set()
+    for pair in items:
+        if isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) and x for x in pair):
+            out.add((pair[0], pair[1]))
+    return out
+
+
+def _save_notified(notified: set[tuple[str, str]], path: Path) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        data = {"notified": [[s, v] for s, v in sorted(notified)]}
+        tmp.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError as e:
+        logger.debug("Could not save %s: %s", path, e)
+
+
+async def _maybe_await(val: Any) -> Any:
+    return await val if inspect.isawaitable(val) else val
+
+
+class UpdateNotifier:
+    """Polls registered ``UpdateSource``s and notifies once per ``(source, version)``."""
+
+    def __init__(self, notifier: Notifier, state_path: Path = NOTIFIED_PATH):
+        self.notifier = notifier
+        self.state_path = state_path
+        self._sources: dict[str, UpdateSource] = {}
+        self._notified: set[tuple[str, str]] = _load_notified(state_path)
+        self.available: dict[str, UpdateInfo] = {}
+        self.last_apply: dict[str, ApplyResult] = {}
+        self._stop = asyncio.Event()
+
+    def register_source(self, source: UpdateSource) -> None:
+        """Register an update source by name.
+
+        A future ``host_update.py`` (``name = "host"``, ``check(channel) -> UpdateInfo | None``,
+        ``apply() -> ApplyResult``) plugs in here with no changes to this class.
+        """
+        self._sources[source.name] = source
+
+    def get_source(self, name: str) -> UpdateSource | None:
+        return self._sources.get(name)
+
+    def has_notified(self, source: str, version: str) -> bool:
+        return (source, version) in self._notified
+
+    def _mark_notified(self, source: str, version: str) -> None:
+        self._notified.add((source, version))
+        _save_notified(self._notified, self.state_path)
+
+    async def _on_action(self, source_name: str, action_id: str) -> None:
+        if action_id != ACTION_UPDATE_NOW:
+            return
+        res = await self.apply(source_name)
+        if not res.ok and res.message:
+            try:
+                await self.notifier.notify("Lumitron update could not start", res.message)
+            except Exception as e:
+                logger.debug("Update failure notification failed: %s", e)
+
+    async def poll_once(self, channel: str = "stable") -> list[UpdateInfo]:
+        found: list[UpdateInfo] = []
+        for name, src in list(self._sources.items()):
+            try:
+                info = await _maybe_await(src.check(channel))
+            except Exception as e:
+                logger.debug("Update check for %s failed: %s", name, e)
+                continue
+            if info is None:
+                self.available.pop(name, None)
+                continue
+            self.available[name] = info
+            found.append(info)
+            if not self.has_notified(info.source, info.version):
+                title = f"Lumitron {info.source} update v{info.version} available"
+                if info.notes:
+                    body = info.notes
+                elif info.current and info.current != "dev":
+                    body = f"Currently running v{info.current}."
+                else:
+                    body = "Ready to install."
+                actions = [(ACTION_UPDATE_NOW, "Update now")] if info.can_apply else []
+                try:
+                    await self.notifier.notify(
+                        title,
+                        body,
+                        actions=actions,
+                        on_action=(lambda aid, s=info.source: self._on_action(s, aid)) if actions else None,
+                    )
+                except Exception as e:
+                    logger.debug("Update notification failed for %s %s: %s", info.source, info.version, e)
+                    continue
+                self._mark_notified(info.source, info.version)
+        return found
+
+    async def apply(self, source_name: str = "panel") -> ApplyResult:
+        src = self._sources.get(source_name)
+        if src is None:
+            res = ApplyResult(ok=False, state="failed", reason="unknown source",
+                              message=f"Unknown update source {source_name!r}")
+            self.last_apply[source_name] = res
+            return res
+        res = await _maybe_await(src.apply())
+        if not isinstance(res, ApplyResult):
+            if isinstance(res, dict):
+                res = ApplyResult(
+                    ok=bool(res.get("ok", True)),
+                    state=str(res.get("state") or ""),
+                    reason=res.get("reason"),
+                    message=str(res.get("message") or human_reason(res.get("reason"))),
+                    update=res.get("update") if isinstance(res.get("update"), dict) else None,
+                )
+            else:
+                res = ApplyResult(ok=bool(res))
+        self.last_apply[source_name] = res
+        return res
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    async def run(
+        self,
+        interval_s: float = 15.0,
+        get_channel: Callable[[], str] | None = None,
+    ) -> None:
+        self._stop.clear()
+        while not self._stop.is_set():
+            channel = get_channel() if get_channel is not None else "stable"
+            await self.poll_once(channel)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=interval_s)
+            except asyncio.TimeoutError:
+                pass

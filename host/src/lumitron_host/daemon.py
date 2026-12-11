@@ -21,6 +21,7 @@ from .oslayer.base import DelayLock, IdleMonitor, KeepAwake, PowerEvents, Screen
 from .screen import ScreenMirror
 from .displays import Capability, create_display
 from .displays.lg_webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down
+from .updates import PanelUpdateSource, UpdateNotifier, panel_update_view
 
 logger = logging.getLogger("lumitron_host.daemon")
 
@@ -104,6 +105,9 @@ class LGC6Daemon:
             notify=self._send_desktop_notification,
         )
         self.lumitron = LumitronController(self._lumitron_inputs)
+        self.panel_updates = PanelUpdateSource(self.lumitron)
+        self.update_notifier = UpdateNotifier(self.notifier)
+        self.update_notifier.register_source(self.panel_updates)
         self.inhibitor: KeepAwake | None = None
 
         self._sleep_delay: DelayLock | None = None
@@ -113,6 +117,9 @@ class LGC6Daemon:
         self._lock_timer_task: asyncio.Task[None] | None = None
         self._idle_monitor: IdleMonitor | None = None
         self._idle_task: asyncio.Task[None] | None = None
+        self._away_idle_monitor: IdleMonitor | None = None
+        self._away_idle_task: asyncio.Task[None] | None = None
+        self._update_task: asyncio.Task[None] | None = None
         self._tv_conn_task: asyncio.Task[None] | None = None
         self._popup_proc: asyncio.subprocess.Process | None = None
         self._popup_stderr_task: asyncio.Task[None] | None = None
@@ -136,6 +143,7 @@ class LGC6Daemon:
         self._unpark_pending = False
         self.screen_locked = False
         self.idle_active = False
+        self.away_idle = False
         self.suspending = False
         self.parked_since: float | None = None
         self.away_since: float | None = None
@@ -441,11 +449,23 @@ class LGC6Daemon:
             self.popup_held = False
             await self._hide_corner_popup()
 
+    def is_user_away(self) -> bool:
+        """True when the screen is locked or the user has been idle >= away_idle_minutes."""
+        if self.screen_locked or getattr(self, "away_idle", False):
+            return True
+        limit_s = max(0, self.cfg.power.away_idle_minutes) * 60
+        if self.idle_active and self.away_since is not None and limit_s > 0:
+            elapsed = (time.monotonic() - self.away_since) + max(0, self.cfg.power.idle_screen_off_s)
+            if elapsed >= limit_s:
+                return True
+        return False
+
     def _lumitron_inputs(self) -> Inputs:
         return Inputs(
             presence=self.get_presence_info()["presence"],
             screen_state=self.screen_mirror.state,
             screen_paused=self.screen_mirror.paused,
+            away=self.is_user_away(),
         )
 
     async def _on_prepare_for_sleep(self, sleeping: bool) -> None:
@@ -558,6 +578,8 @@ class LGC6Daemon:
         self.screen_locked = active
         self._sync_mouse_pause()
         self._update_away_timestamp()
+        if getattr(self, "lumitron", None) is not None:
+            self.lumitron.kick()
 
         if self._lock_timer_task and not self._lock_timer_task.done():
             self._lock_timer_task.cancel()
@@ -591,6 +613,16 @@ class LGC6Daemon:
         self._update_away_timestamp()
         if self.panel_off_by_daemon and self.panel_off_reason == "idle":
             await self._turn_panel_on("activity")
+
+    async def _on_away_idle(self) -> None:
+        self.away_idle = True
+        if getattr(self, "lumitron", None) is not None:
+            self.lumitron.kick()
+
+    async def _on_away_resume(self) -> None:
+        self.away_idle = False
+        if getattr(self, "lumitron", None) is not None:
+            self.lumitron.kick()
 
     # --- Corner Park (keep-awake + dim + minimalist dark HUD) ---
 
@@ -660,6 +692,17 @@ class LGC6Daemon:
                 poll_interval_s=self.cfg.power.idle_poll_interval_s,
             )
             self._idle_task = asyncio.create_task(self._idle_monitor.run())
+
+    def _start_away_idle_monitor(self) -> None:
+        mins = self.cfg.power.away_idle_minutes
+        if mins > 0:
+            self._away_idle_monitor = self.os.idle_monitor(
+                timeout_ms=mins * 60 * 1000,
+                on_idle=self._on_away_idle,
+                on_resume=self._on_away_resume,
+                poll_interval_s=self.cfg.power.idle_poll_interval_s,
+            )
+            self._away_idle_task = asyncio.create_task(self._away_idle_monitor.run())
 
     async def _apply_live_config(self, query: dict[str, list[str]]) -> dict[str, Any]:
         changed = False
@@ -1316,6 +1359,7 @@ class LGC6Daemon:
             "/lumitron/dim": ("POST", "DELETE"), "/lumitron/ui": ("POST",), "/lumitron/state": ("GET",),
             "/lumitron/settings": ("PUT",), "/lumitron/orientation-preview": ("POST",),
             "/lumitron/overlay/clock": ("PUT",), "/lumitron/share": ("POST",),
+            "/lumitron/update": ("GET", "POST"),
         }
         if path not in routes:
             return 404, {"error": f"no such endpoint {path}"}
@@ -1332,6 +1376,26 @@ class LGC6Daemon:
                 from .share_cmd import http_share
 
                 return await http_share(b, data)
+            if path == "/lumitron/update":
+                if method == "GET":
+                    return 200, panel_update_view(b.panel)
+                action = data.get("action", "install")
+                if action not in ("check", "install", "dismiss"):
+                    return 400, {"error": 'POST {"action": "check" | "install" | "dismiss"}'}
+                src = getattr(self, "panel_updates", None) or PanelUpdateSource(b)
+                if action == "install":
+                    res = await src.apply()
+                elif action == "check":
+                    res = await src.check_now()
+                else:
+                    res = await src.dismiss()
+                if res.reason in ("offline", "suspended"):
+                    return 503, {"error": res.message, **res.to_dict()}
+                if not res.ok:
+                    if res.update is not None:
+                        return 200, res.to_dict()
+                    return 502, {"error": res.message or "update failed", **res.to_dict()}
+                return 200, res.to_dict()
             if path == "/lumitron/orientation-preview":
                 show, ix, iy = data.get("show", True), data.get("invert_x"), data.get("invert_y")
                 if not isinstance(show, bool) or any(v is not None and not isinstance(v, bool) for v in (ix, iy)):
@@ -1446,6 +1510,7 @@ class LGC6Daemon:
             asyncio.create_task(self._wake_tv("startup"))
 
         self._start_idle_monitor()
+        self._start_away_idle_monitor()
 
         # Mouse streaming follows the `mouse` scene selection (the controller calls this on changes)
         self.lumitron.on_mouse_want = self._set_mouse_streaming
@@ -1454,6 +1519,9 @@ class LGC6Daemon:
         await self.screen_mirror.restore_dim(force=True)
 
         await self.lumitron.start()
+        self._update_task = asyncio.create_task(
+            self.update_notifier.run(get_channel=lambda: str(self.lumitron.panel.get("channel") or "stable"))
+        )
 
         logger.info(
             "LG C6 daemon running (tv=%s, pc_input=%r, idle_off=%ds, corner=%s/%s)",
@@ -1474,12 +1542,20 @@ class LGC6Daemon:
         if self.lumitron.started and not self.lumitron.suspended and await self._is_system_shutting_down():
             await self.lumitron.on_sleep("shutdown")
         await self.lumitron.stop()
+        if getattr(self, "update_notifier", None) is not None:
+            self.update_notifier.stop()
+        if getattr(self, "_update_task", None) is not None:
+            self._update_task.cancel()
         await self.mouse_tracker.stop()
         await self.screen_mirror.shutdown()
         if self._idle_monitor:
             self._idle_monitor.stop()
         if self._idle_task:
             self._idle_task.cancel()
+        if getattr(self, "_away_idle_monitor", None):
+            self._away_idle_monitor.stop()
+        if getattr(self, "_away_idle_task", None):
+            self._away_idle_task.cancel()
         if self._lock_timer_task:
             self._lock_timer_task.cancel()
         self._cancel_standby_wake_watch()
@@ -1511,4 +1587,6 @@ class LGC6Daemon:
             await self.power.stop()
         if self.lock_monitor:
             await self.lock_monitor.stop()
+        if hasattr(self.notifier, "stop"):
+            self.notifier.stop()
         await self.os.close()
