@@ -766,6 +766,9 @@ def build_parser() -> argparse.ArgumentParser:
     from . import share_cmd
 
     share_cmd.add_parser(sub)
+    from . import setup_cmd
+
+    setup_cmd.add_parser(sub)
 
     p_disp = sub.add_parser("displays", help="List display backends and DDC/CI monitors (read-only, no VCP traffic)")
     p_disp.add_argument("--show-serial", action="store_true", help="Print EDID serial numbers unmasked")
@@ -832,6 +835,10 @@ def main(argv: list[str] | None = None) -> int:
             return _run_screen(cfg, args.action, args.value)
         if args.command == "lumitron":
             return asyncio.run(_run_lumitron(cfg, args))
+        if args.command == "setup":
+            from . import setup_cmd
+
+            return setup_cmd.run(cfg, args)
         if args.command == "share":
             from . import share_cmd
 

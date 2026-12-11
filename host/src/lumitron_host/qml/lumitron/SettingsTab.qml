@@ -228,7 +228,15 @@ ScrollView {
             }
             Hint { text: "Lumitron checks once a day and shows a notification when an update is ready." }
         }
+
+        Card {
+            title: "Panel setup"
+            Layout.fillWidth: true
+            Hint { text: "New panel, new Wi-Fi network or a new PC? Plug the panel in over USB to set its Wi-Fi and timezone and pair it with this PC." }
+            Pill { text: "Set up panel over USB…"; enabled: Store.apiUp; onClicked: setup.openSetup() }
+        }
     }
 
     ColorPickerPopup { id: picker }
+    PanelSetup { id: setup }
 }

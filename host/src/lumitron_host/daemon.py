@@ -31,7 +31,8 @@ LUMITRON_UI_QML = Path(__file__).resolve().parent / "lumitron_manager.qml"
 LUMITRON_UI_UNIT = "lumitron-ui"
 LUMITRON_UI_CAPTION = "Lumitron"
 HTTP_STATUS = {
-    200: "200 OK", 400: "400 Bad Request", 404: "404 Not Found", 405: "405 Method Not Allowed",
+    200: "200 OK", 202: "202 Accepted", 400: "400 Bad Request", 403: "403 Forbidden",
+    404: "404 Not Found", 405: "405 Method Not Allowed",
     409: "409 Conflict", 413: "413 Payload Too Large", 422: "422 Unprocessable Entity",
     500: "500 Internal Server Error", 502: "502 Bad Gateway", 503: "503 Service Unavailable",
 }
@@ -1092,6 +1093,11 @@ class LGC6Daemon:
                 status = HTTP_STATUS[400]
                 body = (json.dumps({"error": bad_body}) + "\n").encode("utf-8")
                 ctype = "application/json"
+            elif path.startswith("/lumitron/setup/"):  # "Set up panel" over USB (panel_setup.py)
+                code, payload = await self._setup_service().http(method, path, req_body, headers)
+                status = HTTP_STATUS.get(code, f"{code} Error")
+                body = (json.dumps(payload) + "\n").encode("utf-8")
+                ctype = "application/json"
             elif path.startswith("/lumitron/"):
                 code, payload = await self._lumitron_http(method, path, req_body)
                 status = HTTP_STATUS.get(code, f"{code} Error")
@@ -1397,6 +1403,15 @@ class LGC6Daemon:
             except Exception:
                 pass
 
+    def _setup_service(self) -> Any:
+        svc = getattr(self, "_setup_svc", None)
+        if svc is None:
+            from .panel_setup import SetupService
+
+            b = self.lumitron
+            svc = self._setup_svc = SetupService(b.save_pairing, lambda: (b.pc.device_id, b.pc.token))
+        return svc
+
     # --- Lumitron HTTP API (/lumitron/*) ---
     async def _lumitron_http(self, method: str, path: str, raw: bytes) -> tuple[int, dict[str, Any]]:
         """Route /lumitron/*. Handlers only change
@@ -1692,6 +1707,14 @@ class LGC6Daemon:
         if self._http_server:
             self._http_server.close()
             await self._http_server.wait_closed()
+        setup_svc = getattr(self, "_setup_svc", None)
+        setup_task = getattr(setup_svc, "_task", None)
+        if setup_task is not None and not setup_task.done():
+            setup_task.cancel()
+            try:
+                await setup_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
         await self._hide_corner_popup()
         await self._close_lumitron_ui_process()

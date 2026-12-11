@@ -15,6 +15,7 @@ dependencies = [
     "windows-toasts>=1.3; sys_platform == \"win32\"",
     # DDC/CI monitors on Windows (Dxva2). Linux talks to /dev/i2c-N with the standard library.
     "monitorcontrol>=4.0; sys_platform == \"win32\"",
+    "pyserial>=3.5",  # "Set up panel" over USB (panel_usb.py, imported lazily)
     "websockets>=17.4",
 ]
 

@@ -9,6 +9,10 @@ update bundle), e.g.:
 
 Optional keys: "pin", "notes", "status_led" ({"pin": 21, "order": "rgb"}, or
 null for no LED) and "power" (merged over profile-level power settings).
+Provisioning keys (written by `lumitron setup` / tools/provision.py over USB):
+"wifi" ({"ssid": ..., "password": ...}), "tz" ({"offset_hours": -6, "us_dst": true})
+and "control_token" (the LAN token). local_settings() reads them, with a one-time
+fallback to the legacy local_secrets.py.
 
 The factory chip ID (machine.unique_id()) is still reported as `device_id`:
     import binascii, machine
@@ -91,7 +95,10 @@ PANEL_PROFILES = {
 #     "<12-hex chip id>": {"name": "panel-02", "profile": "21x32"},
 DEVICE_JSON = "/device.json"   # absolute: the app may later run from an OTA slot directory
 DEVICE_KEYS = ("name", "profile", "pin", "notes", "status_led", "power",
-               "channel", "auto_update", "feed_url", "dev_feed")  # OTA keys: protocol/OTA.md section 7
+               "channel", "auto_update", "feed_url", "dev_feed",  # OTA keys: protocol/OTA.md section 7
+               "wifi", "tz", "control_token")                     # provisioning (lumitron setup)
+SECRET_KEYS = ("wifi", "control_token")  # never printed, not even when invalid
+TOKEN_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 DEVICES = {}
 
 DEFAULT_PROFILE = "21x31"
@@ -116,7 +123,40 @@ def _valid_device_value(key, v):
         return isinstance(v, str) and (v.startswith("https://") or v.startswith("http://")) and len(v) <= 200
     if key == "dev_feed":
         return isinstance(v, bool)
+    if key == "wifi":
+        return valid_wifi(v)
+    if key == "tz":
+        return valid_tz(v)
+    if key == "control_token":
+        return valid_token(v)
     return False
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def valid_wifi(v):
+    """{"ssid": 1..32 bytes, "password": "" (open network) or 8..64 chars (WPA2 passphrase / 64 hex)}."""
+    if not isinstance(v, dict) or not isinstance(v.get("ssid"), str):
+        return False
+    pw = v.get("password", "")
+    if not isinstance(pw, str):
+        return False
+    n, m = len(v["ssid"].encode()), len(pw.encode())
+    return 1 <= n <= 32 and (m == 0 or 8 <= m <= 64)
+
+
+def valid_tz(v):
+    """{"offset_hours": -12..14 in quarter hours, "us_dst": bool}."""
+    if not isinstance(v, dict) or not _num(v.get("offset_hours")) or not isinstance(v.get("us_dst"), bool):
+        return False
+    h = v["offset_hours"]
+    return -12 <= h <= 14 and h * 4 == int(h * 4)
+
+
+def valid_token(v):
+    return isinstance(v, str) and 16 <= len(v) <= 64 and all(c in TOKEN_CHARS for c in v)
 
 
 def sanitize_device_entry(data, source=DEVICE_JSON):
@@ -129,9 +169,36 @@ def sanitize_device_entry(data, source=DEVICE_JSON):
         if k in data:
             if _valid_device_value(k, data[k]):
                 out[k] = data[k]
+            elif k in SECRET_KEYS:
+                print("[devices] ignoring bad %r in %s" % (k, source))
             else:
                 print("[devices] ignoring bad %r in %s: %r" % (k, source, data[k]))
     return out
+
+
+def local_settings(path=None):
+    """Wi-Fi, timezone and LAN token for this board.
+
+    device.json (provisioned by `lumitron setup`) wins per key; a key it doesn't have falls
+    back once to the legacy local_secrets.py, then to the default. Desktop Python reads no
+    device.json unless a path is given. Never raises.
+    """
+    d = (load_device_json(path) if (path or IS_MICROPYTHON) else None) or {}
+    try:
+        import local_secrets as ls
+    except ImportError:
+        ls = None
+    wifi = d.get("wifi")
+    tz = d.get("tz")
+    tok = d.get("control_token")
+    return {
+        "wifi_ssid": wifi["ssid"] if wifi else getattr(ls, "WIFI_SSID", ""),
+        "wifi_pass": wifi.get("password", "") if wifi else getattr(ls, "WIFI_PASS", ""),
+        "tz_hours": tz["offset_hours"] if tz else getattr(ls, "TIMEZONE_OFFSET_HOURS", -6),
+        "us_dst": tz["us_dst"] if tz else getattr(ls, "USE_US_DST", True),
+        "token": tok if tok else getattr(ls, "CONTROL_TOKEN", ""),
+        "ntp_host": getattr(ls, "NTP_HOST", "pool.ntp.org"),
+    }
 
 
 def load_device_json(path=None):

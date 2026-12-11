@@ -582,10 +582,7 @@ class ConfigStore:
 
     def _atomic_write(self, data: bytes) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            mode = self.path.stat().st_mode & 0o777
-        except OSError:
-            mode = 0o600  # it holds the panel token
+        mode = 0o600  # always owner-only: it holds the panel token
         tmp = self.path.with_name(f".{self.path.name}.tmp-{os.getpid()}")
         # O_BINARY: on Windows a CRT fd opens in text mode and would write \r\n (breaking the sha)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), mode)

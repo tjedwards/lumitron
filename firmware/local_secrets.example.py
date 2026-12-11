@@ -1,5 +1,9 @@
 """
-Lumitron -- Local Secrets Template
+Lumitron -- Local Secrets Template (legacy fallback)
+
+Legacy: `device.json` (written over USB by `lumitron setup` or `tools/provision.py`)
+wins per key for Wi-Fi, timezone, and `control_token`. `local_secrets.py` is kept as
+a one-time fallback for boards that have not migrated yet (and for `NTP_HOST`).
 
 Copy this file to `local_secrets.py` (gitignored), fill in your real values,
 and upload `local_secrets.py` once to ESP32 flash alongside `devices.py`.

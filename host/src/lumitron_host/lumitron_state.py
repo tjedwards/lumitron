@@ -369,6 +369,29 @@ class LumitronApiMixin:
         logger.info("Lumitron clock options for %s: %s", scene, "updated" if own is not None else "customized")
         return 200, self.get_state()
 
+    async def save_pairing(self, device_id: str, token: str) -> None:
+        """"Set up panel": this PC's pc.device_id / pc.token (panel_setup.pairing_patch), under the config lock.
+        Raises ConfigUnreadable when lumitron.json can't be parsed (never written over)."""
+        from .panel_setup import pairing_patch
+
+        async with self._config_lock:
+            cfg = self.store.load_writable()
+            new = pairing_patch(cfg, device_id, token)
+            if new != cfg:
+                self._commit(new, debounce=False)
+        self._next_poll = 0.0
+        if getattr(self, "_next_probe", None) is not None:
+            self._next_probe = 0.0
+        if getattr(self, "_next_sweep", None) is not None:
+            self._next_sweep = 0.0
+        if getattr(self, "_sweep_every", None) is not None:
+            from .lumitron import SWEEP_FIRST_S
+
+            self._sweep_every = SWEEP_FIRST_S
+        kick = getattr(self, "kick", None)
+        if callable(kick):
+            kick()
+
     async def settings_put(self, patch: Any) -> tuple[int, dict[str, Any]]:
         async with self._config_lock:
             try:

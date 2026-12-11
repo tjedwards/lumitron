@@ -243,7 +243,7 @@ class LumitronController(LumitronApiMixin):
         logger.info("Lumitron at %s lost (%s); searching", self.host, why)
         self.switch.abort(f"the panel was lost ({why})", sw.LOST)
         self.host, self.panel, self._state_at, self._fails = None, {}, float("-inf"), 0
-        self._next_probe, self._next_sweep = 0.0, time.monotonic() + PROBE_EVERY_S
+        self._next_probe, self._next_sweep, self._sweep_every = 0.0, time.monotonic() + PROBE_EVERY_S, SWEEP_FIRST_S
         self._reset_session()
 
     # ------------------------------------------------------------------ main loop & reload
@@ -294,6 +294,10 @@ class LumitronController(LumitronApiMixin):
             or (new.pc.device_id and self.pong is not None and self.pong.device_id != new.pc.device_id)
         ):
             self._lost("lumitron.json now names a different panel")
+        elif self.host is None and new.pc != old.pc:
+            self._next_probe = 0.0
+            self._next_sweep = 0.0
+            self._sweep_every = SWEEP_FIRST_S
         if log:
             logger.info("Reloaded %s", self.config_path)
 

@@ -1,8 +1,8 @@
 """
 lumitron_time.py -- Local wall-clock time from the RTC (set by NTP) with timezone + US DST.
 
-Settings come from local_secrets.py (TIMEZONE_OFFSET_HOURS, USE_US_DST), the
-same as demo_time.py. On desktop Python the OS local time is used as-is.
+Settings come from device.json "tz" (devices.local_settings; legacy fallback:
+local_secrets.py TIMEZONE_OFFSET_HOURS, USE_US_DST). On desktop Python the OS local time is used as-is.
 
 Fix vs demo_time.py: the DST hour is applied to the UTC seconds *before* the
 tuple is built (localtime(utc + (tz + dst) * 3600)), so 23:xx standard time
@@ -18,13 +18,12 @@ try:
 except ImportError:
     IS_MICROPYTHON = False
 
-try:
-    import local_secrets
-    TIMEZONE_OFFSET_HOURS = getattr(local_secrets, "TIMEZONE_OFFSET_HOURS", -6)
-    USE_US_DST = getattr(local_secrets, "USE_US_DST", True)
-except ImportError:
-    TIMEZONE_OFFSET_HOURS = -6
-    USE_US_DST = True
+import devices
+
+_S = devices.local_settings()
+TIMEZONE_OFFSET_HOURS = _S["tz_hours"]
+USE_US_DST = _S["us_dst"]
+del _S
 
 # RTC years before this mean "never synced" (MicroPython boots at 2000-01-01)
 MIN_VALID_YEAR = 2024
