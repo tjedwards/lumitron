@@ -34,11 +34,13 @@ class TVConfig:
 
 @dataclass
 class DisplayConfig:
-    # "auto" = "lg_webos" when [tv] ip is set, else "none" (panel-only). Explicit: "lg_webos" | "none".
+    # "auto" = "lg_webos" when [tv] ip is set, else "none" (panel-only). Explicit: "lg_webos" | "ddcci" | "none".
     backend: str = "auto"
-    # Reserved for the DDC/CI backend (wave D): profile name/path override, and which monitor to drive.
+    # DDC/CI backend: profile name/path override, and which monitor to drive (selector, see displays/ddcci.py).
     profile: str = ""
     monitor: str = ""
+    # DDC/CI brightness writer: "auto" (leave it to KDE PowerDevil on Plasma, drive it elsewhere), "on", "off".
+    ddc_brightness: str = "auto"
 
 
 @dataclass
@@ -173,6 +175,7 @@ class AppConfig:
                 backend=str(dsp.get("backend", cfg.display.backend)).strip().lower() or "auto",
                 profile=str(dsp.get("profile", cfg.display.profile)).strip(),
                 monitor=str(dsp.get("monitor", cfg.display.monitor)).strip(),
+                ddc_brightness=str(dsp.get("ddc_brightness", cfg.display.ddc_brightness)).strip().lower() or "auto",
             )
 
         if isinstance(raw.get("power"), dict):
@@ -299,11 +302,14 @@ connect_timeout_s = {self.tv.connect_timeout_s}
 wol_broadcast = "{self.tv.wol_broadcast}"
 
 [display]
-# "auto" (LG webOS when [tv] ip is set, otherwise none), "lg_webos", or "none" (panel only, no TV/monitor control)
+# "auto" (LG webOS when [tv] ip is set, otherwise none), "lg_webos", "ddcci" (DDC/CI monitor), or "none" (panel only)
 backend = {json.dumps(self.display.backend)}
-# Reserved for DDC/CI monitors (not used yet): profile override and which monitor to drive
+# DDC/CI only. profile: shipped profile name or path to a .toml ("" = match by EDID).
+# monitor: "" (auto), a model name/glob, or "model=..., serial=..., connector=..." (`lumitron displays` lists them)
 profile = {json.dumps(self.display.profile)}
 monitor = {json.dumps(self.display.monitor)}
+# "auto" (KDE PowerDevil keeps DDC brightness on Plasma; lumitron drives it elsewhere), "on", or "off"
+ddc_brightness = {json.dumps(self.display.ddc_brightness)}
 
 [power]
 # Wake TV via Wake-on-LAN on login / resume from suspend

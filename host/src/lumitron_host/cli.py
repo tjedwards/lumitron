@@ -767,6 +767,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     share_cmd.add_parser(sub)
 
+    p_disp = sub.add_parser("displays", help="List display backends and DDC/CI monitors (read-only, no VCP traffic)")
+    p_disp.add_argument("--show-serial", action="store_true", help="Print EDID serial numbers unmasked")
+
     sub.add_parser("daemon", help="Run the unified background daemon")
     sub.add_parser("test-corner", help="Run a 3-second self-test of corner dimming and sleep inhibition")
 
@@ -814,6 +817,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "install":
             return _run_install(cfg, start_now=not args.no_start)
+        if args.command == "displays":
+            from .displays.ddcci import report_lines
+
+            print("\n".join(report_lines(cfg, show_serial=args.show_serial)))
+            return 0
         if args.command == "presence":
             return _run_presence(cfg, as_json=args.json)
         if args.command == "alert":

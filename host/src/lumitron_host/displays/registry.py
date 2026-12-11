@@ -34,7 +34,10 @@ def available_backends() -> tuple[str, ...]:
 
 
 def resolve_backend_name(cfg: AppConfig) -> str:
-    """`auto` -> `lg_webos` when `[tv] ip` is set, else `none`. Unknown names warn and resolve like `auto`."""
+    """`auto` -> `lg_webos` when `[tv] ip` is set, else `none`. Unknown names warn and resolve like `auto`.
+
+    `ddcci` is never auto-selected: probing i2c buses at every startup is too intrusive for installs that don't use it.
+    """
     requested = (cfg.display.backend or AUTO).strip().lower() or AUTO
     if requested != AUTO and requested not in _BACKENDS:
         logger.warning(
@@ -66,5 +69,12 @@ def _none(cfg: AppConfig, **_ignored: Any) -> Display:
     return NoneDisplay()
 
 
+def _ddcci(cfg: AppConfig, **_ignored: Any) -> Display:
+    from .ddcci import create_ddcci_display
+
+    return create_ddcci_display(cfg)
+
+
+register_backend("ddcci", _ddcci)
 register_backend("lg_webos", _lg_webos)
 register_backend("none", _none)

@@ -4,7 +4,7 @@
 - `lg_webos`: LG webOS TVs (the original `webos.py`, unchanged behaviour).
 - `none`: panel-only installs.
 - `registry`: `[display] backend` -> instance.
-- `profile`, `ddcci`: DDC/CI monitor profile format and worker skeleton (implemented in wave D).
+- `ddcci` (+ `ddc_enum`, `edid`, `ddc_dimmer`): DDC/CI monitors, brightness first; `profile`: monitor profile TOML.
 """
 
 from .base import CAPABILITY_METHODS, Capability, Display, DisplayBase, DisplayUnsupported, VolumeState

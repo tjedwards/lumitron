@@ -20,6 +20,7 @@ from . import ui
 from .oslayer.base import DelayLock, DisplayStateEvents, IdleMonitor, KeepAwake, PowerEvents, ScreenLockMonitor
 from .screen import ScreenMirror
 from .displays import Capability, create_display
+from .displays.ddc_dimmer import wrap_dimmer
 from .displays.lg_webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down
 from .updates import HostUpdateSource, PanelUpdateSource, UpdateNotifier, panel_update_view
 
@@ -139,6 +140,8 @@ class LGC6Daemon:
         self._tv_lock = asyncio.Lock()
         # Display backend ([display] backend); lg_webos sends over the persistent socket below.
         self.display = create_display(cfg, transport=self._send_tv_request)
+        # DDC/CI monitors: park/restore through the monitor's own brightness; the OS dimmer stays the fallback.
+        self.display_mgr = wrap_dimmer(self.display, self.display_mgr)
 
         # Persistent WebOS connection & cached state (enables <1ms power_off before Wi-Fi drops on suspend)
         self._tv: WebOSClient | None = None
@@ -1364,7 +1367,11 @@ class LGC6Daemon:
                     "lumitron": self.lumitron.get_state(),
                     "updates": self._updates_summary(),
                     "platform": self.os.name,
-                    "capabilities": self.os.caps._asdict(),
+                    "capabilities": {
+                        **self.os.caps._asdict(),
+                        # DDC/CI brightness dims the desktop even where the OS layer has no dimmer (Windows)
+                        "desktop_dim": self.os.caps.desktop_dim or bool(getattr(self.display_mgr, "supported", False)),
+                    },
                 }
                 body = (json.dumps(payload) + "\n").encode("utf-8")
                 ctype = "application/json"

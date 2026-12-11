@@ -1,0 +1,27 @@
+# HP HyperX OMEN OLED 27q -- DRAFT, NOT PROBED.
+# The monitor was not attached when this was written (2026-12-10). Everything below is the generic brightness-only
+# profile with conservative timing and a guessed EDID match. Replace it from real `ddcutil capabilities` output using
+# the procedure in docs/roadmap.md section 7 ("Probing a DDC/CI monitor") before relying on it.
+schema = 1
+name = "HP HyperX OMEN OLED 27q"
+draft = true
+notes = """Unprobed draft. Assumed: brightness on VCP 0x10 only. Not assumed: input (0x60), power (0xD6), OLED-care \
+codes. Many OLED monitors ignore or NACK 0x10 while HDR is on, and answer (0, 0) or NACK while waking or running a \
+pixel refresh. Never probe vendor codes 0xE0-0xFF on this panel (factory reset / scaler lockups on some OLEDs)."""
+
+[match]
+manufacturer = "HPN"    # HP's PNP id (assumed: HyperX-branded OMEN monitors are sold by HP)
+model = "*OMEN*27q*"    # guessed; the EDID 0xFC name is at most 13 chars. Note: also matches the OMEN 27qs (IPS LCD).
+
+[ddc]
+min_interval_ms = 100   # conservative until timed on hardware
+ack_delay_ms = 50       # extra settle after a set, on top of the 50 ms DDC/CI minimum
+retries = 3
+retry_delay_ms = 200
+debounce_ms = 200
+
+[vcp.brightness]
+code = 0x10
+# min / max left to what the monitor reports
+
+# [vcp.extra]   # OLED-care codes: fill in only from `ddcutil capabilities` on the real monitor

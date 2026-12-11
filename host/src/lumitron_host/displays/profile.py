@@ -6,11 +6,13 @@ A profile describes one monitor MODEL's quirks. Which physical monitor to drive 
 ```toml
 schema = 1
 name = "Generic DDC/CI"
+draft = false               # optional; true = written without probing the monitor (logged as a warning)
+notes = ""                  # optional free text: provenance, how it was probed
 
 [match]                     # EDID identity; every key given must match, absent keys are wildcards
 manufacturer = "HPN"        # 3-letter PNP id (case-insensitive)
-model = "OMEN 27qs"         # monitor-name descriptor (0xFC); compared case-folded, spaces trimmed;
-                            # a trailing "*" makes it a prefix match (EDID names are cut at 13 chars)
+model = "*OMEN*27q*"        # monitor-name descriptor (0xFC); compared case-folded, spaces trimmed;
+                            # shell-style glob ("*", "?"); EDID names are cut at 13 chars
 product_code = 0x1234       # optional
 
 [ddc]
@@ -41,15 +43,19 @@ standby = 0x04
 [vcp.extra]                 # vendor / OLED-care codes, name -> code; documented, not wired to the UI
 ```
 
-Lookup order (first match wins): `[display] profile` (explicit name or path) > user profiles in
-`~/.config/lumitron/displays/*.toml` > shipped `lumitron_host/displays/profiles/*.toml`. Within one directory the
-profile whose `[match]` names more keys wins; a profile with an empty `[match]` is the generic fallback.
+Lookup order (first match wins): `[display] profile` (a path, or a file stem / `name` from the user dir, then the
+shipped set) > user profiles in `<config dir>/displays/*.toml` (`~/.config/lumitron/displays` on Linux) > shipped
+`lumitron_host/displays/profiles/*.toml` > the generic fallback. Model-specific profiles (non-empty `[match]`) are
+tried in both directories before any generic one; within one directory the profile whose `[match]` names more keys
+wins. A malformed user profile is logged and skipped.
 """
 
 from __future__ import annotations
 
+import fnmatch
+import logging
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -57,6 +63,18 @@ from typing import Any
 from .base import Capability
 
 SCHEMA_VERSION = 1
+USER_PROFILE_DIR: Path | None = None  # tests patch this; None = `<config dir>/displays`
+
+
+def user_profile_dir() -> Path:
+    """`~/.config/lumitron/displays` on Linux, `%APPDATA%\\lumitron\\displays` on Windows (next to config.toml)."""
+    if USER_PROFILE_DIR is not None:
+        return USER_PROFILE_DIR
+    from ..config import CONFIG_DIR
+
+    return CONFIG_DIR / "displays"
+
+logger = logging.getLogger("lumitron_host.displays")
 
 
 class ProfileError(ValueError):
@@ -83,7 +101,7 @@ class ProfileMatch:
 
     @property
     def specificity(self) -> int:
-        model = self.model.strip().rstrip("*")  # a bare "*" is a wildcard, not a constraint
+        model = self.model.strip().strip("*? ")  # a bare "*" is a wildcard, not a constraint
         return sum(1 for v in (self.manufacturer.strip(), model, self.product_code) if v not in ("", None))
 
     def matches(self, edid: EDIDInfo) -> bool:
@@ -94,10 +112,7 @@ class ProfileMatch:
         if self.model:
             want = self.model.strip().casefold()
             have = edid.model.strip().casefold()
-            if want.endswith("*"):
-                if not have.startswith(want[:-1]):
-                    return False
-            elif want != have:
+            if not fnmatch.fnmatchcase(have, want):
                 return False
         return True
 
@@ -142,6 +157,9 @@ class DisplayProfile:
     power: VCPPower | None = None
     extra: dict[str, int] = field(default_factory=dict)
     overrides: dict[Capability, bool] = field(default_factory=dict)
+    draft: bool = False
+    notes: str = ""
+    source: str = ""  # file it was loaded from (for logs / `lumitron displays`)
 
     @property
     def capabilities(self) -> frozenset[Capability]:
@@ -197,6 +215,10 @@ def parse_profile(raw: dict[str, Any]) -> DisplayProfile:
     name = raw.get("name")
     if not isinstance(name, str) or not name.strip():
         raise ProfileError("profile needs a non-empty `name`")
+    draft = raw.get("draft", False)
+    if not isinstance(draft, bool):
+        raise ProfileError("draft: expected true/false")
+    notes = _str(raw.get("notes", ""), "notes")
 
     m = _table(raw, "match", "") or {}
     pc = m.get("product_code")
@@ -270,6 +292,8 @@ def parse_profile(raw: dict[str, Any]) -> DisplayProfile:
         power=power,
         extra=extra,
         overrides=overrides,
+        draft=draft,
+        notes=notes,
     )
 
 
@@ -280,9 +304,10 @@ def load_profile(path: Path) -> DisplayProfile:
     except tomllib.TOMLDecodeError as e:
         raise ProfileError(f"{path}: {e}") from e
     try:
-        return parse_profile(raw)
+        prof = parse_profile(raw)
     except ProfileError as e:
         raise ProfileError(f"{path}: {e}") from e
+    return replace(prof, source=str(path))
 
 
 def shipped_profiles() -> list[DisplayProfile]:
@@ -293,8 +318,62 @@ def shipped_profiles() -> list[DisplayProfile]:
         return out
     for entry in sorted(root.iterdir(), key=lambda e: e.name):
         if entry.name.endswith(".toml"):
-            out.append(parse_profile(tomllib.loads(entry.read_text(encoding="utf-8"))))
+            prof = parse_profile(tomllib.loads(entry.read_text(encoding="utf-8")))
+            out.append(replace(prof, source=f"shipped:{entry.name}"))
     return out
+
+
+def user_profiles(directory: Path | None = None) -> list[DisplayProfile]:
+    """`~/.config/lumitron/displays/*.toml`; a broken file is logged and skipped, not fatal."""
+    d = user_profile_dir() if directory is None else directory
+    out: list[DisplayProfile] = []
+    if not d.is_dir():
+        return out
+    for path in sorted(d.glob("*.toml")):
+        try:
+            out.append(load_profile(path))
+        except (OSError, ProfileError) as e:
+            logger.warning("Skipping display profile %s", e)
+    return out
+
+
+def generic_profile() -> DisplayProfile:
+    for prof in shipped_profiles():
+        if prof.match.specificity == 0:
+            return prof
+    return DisplayProfile(name="Generic DDC/CI", brightness=VCPRange(code=0x10))
+
+
+def find_profile(spec: str, user_dir: Path | None = None) -> DisplayProfile:
+    """`[display] profile`: a path to a .toml, or a profile stem / name from the user dir or the shipped set."""
+    spec = spec.strip()
+    path = Path(spec).expanduser()
+    if spec.endswith(".toml") or path.is_file():
+        return load_profile(path)
+    wanted = spec.casefold()
+    d = user_profile_dir() if user_dir is None else user_dir
+    for prof in user_profiles(d) + shipped_profiles():
+        stem = Path(prof.source.removeprefix("shipped:")).stem.casefold()
+        if wanted in (stem, prof.name.casefold()):
+            return prof
+    raise ProfileError(f"no display profile named {spec!r}")
+
+
+def resolve_profile(edid: EDIDInfo, override: str = "", user_dir: Path | None = None) -> DisplayProfile:
+    """Override > user dir > shipped > generic (see module docstring)."""
+    if override.strip():
+        return find_profile(override, user_dir)
+    sources = (user_profiles(user_dir), shipped_profiles())
+    for candidates in sources:
+        specific = [p for p in candidates if p.match.specificity > 0]
+        hit = best_match(specific, edid)
+        if hit is not None:
+            return hit
+    for candidates in sources:
+        hit = best_match(candidates, edid)
+        if hit is not None:
+            return hit
+    return generic_profile()
 
 
 def best_match(profiles: list[DisplayProfile], edid: EDIDInfo) -> DisplayProfile | None:

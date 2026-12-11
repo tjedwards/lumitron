@@ -17,7 +17,7 @@ sections below where they conflict.
 | B | Share codes (format below) | done |
 | C | OTA design + manifest schema, release pipeline + Pages feed + Windows installer, updater code | done |
 | D | Windows port: Win32 adapters, tray app with the daemon in-process, CI on windows-latest (screen-mirror worker, mouse scene, hot corner still to do) | in progress |
-| D | DDC/CI brightness-only, then monitor profiles after probing | planned |
+| D | DDC/CI backend (`displays/ddcci.py`): brightness on Linux + Windows, profiles, `lumitron displays`; OMEN 27q profile is an unprobed draft | done (D2) |
 | D | "Set up panel" over USB + dev `tools/provision.py` | planned |
 
 ## 0. Decisions that override later sections
@@ -54,6 +54,16 @@ sections below where they conflict.
 - DDC calls go through one worker thread with debounce.
 - Windows EDID via `QueryDisplayConfig`/WMI. Explicit multi-monitor selection. Don't fight KDE PowerDevil over i2c.
 - Ship `none` and brightness-only DDC first; 0xD6 deferred.
+- Done in wave D2 (`host/src/lumitron_host/displays/`): `ddcci.py` (worker, backend, selection), `ddc_enum.py`
+  (EDID enumeration + transports), `ddc_dimmer.py` (corner dimming through DDC). How it works:
+  - **Transports.** Linux talks to `/dev/i2c-N` with the standard library. Windows uses `monitorcontrol`'s Dxva2
+    wrapper, a win32-only dependency.
+  - **PowerDevil.** It is not fought, in two ways:
+    - In `[display] ddc_brightness = "auto"` on Plasma, lumitron leaves DDC brightness to PowerDevil. The KDE brightness
+      slider already writes DDC through it, and parking uses KWin's dimming.
+    - Every lumitron i2c transaction holds the same `flock()` that libddcutil/ddcutil take.
+  - **Opt-in.** `ddcci` is never auto-selected (`backend = "ddcci"`).
+  - **Not yet.** Input switching waits for probing on real hardware.
 
 **Windows mapping additions**
 - Audio (`pactl`) and Bluetooth: hidden on Windows.
@@ -207,13 +217,36 @@ channel live in `device.json`, written at provisioning. Gifted panels' chip IDs 
 | Backend | Power/standby | Brightness | Input | Notes |
 |---|---|---|---|---|
 | `lg_webos` | yes | yes (OLED light) | yes | today's code, unchanged behaviour |
-| `ddcci` generic | VCP 0xD6 (often partial) | VCP 0x10 | VCP 0x60 | `monitorcontrol` covers Linux + Windows |
-| HP OMEN OLED 27q | via `ddcci` + profile | via profile | via profile | profile TOML for quirks: VCP ranges, slow-ack delays, OLED care codes if exposed |
+| `ddcci` generic | deferred (0xD6) | **VCP 0x10 (done)** | after probing (0x60) | stdlib i2c-dev on Linux, `monitorcontrol` (Dxva2) on Windows |
+| HP OMEN OLED 27q | deferred | via `ddcci` + profile (**draft, unprobed**) | not yet | `profiles/hp_omen_oled_27q.toml`: generic brightness + conservative timing until probed |
 | `none` | - | - | - | panel-only installs |
 
 Auto-detect by EDID (manufacturer + model) and match a profile; fall back to generic. The OMEN profile needs hands-on
 probing first (`ddcutil capabilities` on Linux, or `monitorcontrol` on Windows) to learn what it really exposes; OLED
 monitors often limit DDC power control. Software dimming (overlay) stays as fallback where DDC brightness is missing.
+
+### Probing a DDC/CI monitor (read-only), to replace a draft profile
+
+On 2026-12-10 only the LG C6 was attached to the dev PC (HDMI-A-1, no DDC/CI), so the OMEN 27q profile is a draft.
+To probe it:
+
+1. Attach it directly: no KVM, and on DisplayPort without an MST hub if possible.
+2. Run, all read-only:
+   - `lumitron displays`: EDID identity, i2c bus, matched profile;
+   - `ddcutil detect`;
+   - `ddcutil capabilities --display N`;
+   - `ddcutil getvcp 10 --display N`, repeated a few times;
+   - `ddcutil getvcp 60 --display N`.
+   - Windows: `lumitron displays`, then e.g. ClickMonitorDDC or `monitorcontrol`'s CLI in read mode.
+3. Repeat `getvcp 10` with HDR on, and right after waking from DPMS. OLEDs often NACK, or answer `0/0`, there.
+4. Record in the profile:
+   - the exact EDID `0xFC` name for `[match] model`;
+   - the 0x10 range, if the reported max is not 100;
+   - any input values (0x60) that read back reliably;
+   - timing, if retries were needed.
+   Redact serial numbers.
+5. Writes (`setvcp`) only after the owner agrees, one code at a time: 0x10 first. Never probe vendor codes
+   0xE0-0xFF on an OLED. Then drop `draft = true`.
 
 ## 8. Windows port, by Linux module
 
