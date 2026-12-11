@@ -1,0 +1,4 @@
+# Pinned compiler for release builds (.github/workflows/release.yml, ubuntu x86_64 runner).
+# Must match firmware/tools/bundle.py MICROPYTHON["version"]; install with --require-hashes.
+mpy-cross==1.29.0.post2 \
+    --hash=sha256:026f088706e7a4b19817ede9c22a9086e0dd837d58ec27243cd0bd742b3b6bde

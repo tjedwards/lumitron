@@ -1,0 +1,81 @@
+; Inno Setup 6 script: per-user installer for the Windows app (docs/RELEASING.md).
+; Built by .github/workflows/release.yml:
+;   ISCC /DAppVersion=0.5.0-beta.2 /DAppNumVersion=0.5.0.2 /DSourceDir=..\..\dist\Lumitron /O..\..\dist lumitron.iss
+; Output: Lumitron-Setup-<AppVersion>.exe (the name host_update.installer_url expects).
+;
+; Trust model: no admin rights ever (PrivilegesRequired=lowest), installs into %LOCALAPPDATA%\Programs\Lumitron.
+; Updates run this silently (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS) only after the user
+; asked in the app; the app verified its signed sha256 first (host_update.py).
+
+#ifndef AppVersion
+  #error Define AppVersion (/DAppVersion=X.Y.Z[-beta.N])
+#endif
+#ifndef AppNumVersion
+  #define AppNumVersion "0.0.0.0"
+#endif
+#ifndef SourceDir
+  #define SourceDir "..\..\dist\Lumitron"
+#endif
+
+[Setup]
+; Fixed forever: identifies the installation for upgrades and uninstall.
+AppId={{8B0E6C52-4D3A-4F0B-9E57-2C8F5A1D7E43}
+AppName=Lumitron
+AppVersion={#AppVersion}
+AppVerName=Lumitron {#AppVersion}
+AppPublisher=Lumitron
+AppPublisherURL=https://github.com/tjedwards/lumitron
+AppUpdatesURL=https://github.com/tjedwards/lumitron/releases
+VersionInfoVersion={#AppNumVersion}
+PrivilegesRequired=lowest
+; {userpf} = %LOCALAPPDATA%\Programs in a per-user install.
+DefaultDirName={userpf}\Lumitron
+DisableDirPage=yes
+UsePreviousAppDir=no
+DefaultGroupName=Lumitron
+DisableProgramGroupPage=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+; The app is closed by the updater itself; these are the safety net. Never let Restart Manager relaunch it too
+; (the [Run] entry below does that), or there would be two instances.
+CloseApplications=force
+RestartApplications=no
+OutputBaseFilename=Lumitron-Setup-{#AppVersion}
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+UninstallDisplayIcon={app}\Lumitron.exe
+SetupLogging=yes
+
+[InstallDelete]
+; PyInstaller onedir: drop the previous build's libraries so removed DLLs / QML files don't linger.
+; User data lives in %APPDATA%\Lumitron and %LOCALAPPDATA%\Lumitron, never under {app}.
+Type: filesandordirs; Name: "{app}\_internal"
+
+[Files]
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{userprograms}\Lumitron"; Filename: "{app}\Lumitron.exe"
+
+[Run]
+; First (interactive) install: a "Launch Lumitron" checkbox on the last page.
+Filename: "{app}\Lumitron.exe"; Description: "Launch Lumitron"; Flags: nowait postinstall skipifsilent
+; Silent update: relaunch the app the update closed.
+Filename: "{app}\Lumitron.exe"; Flags: nowait skipifnotsilent
+
+[Code]
+// Wait (up to 15 s) for the running app to release its single-instance mutex (host_update.APP_MUTEX) after it
+// started this installer and quit, so no file is locked while it is replaced.
+function InitializeSetup(): Boolean;
+var
+  i: Integer;
+begin
+  i := 0;
+  while CheckForMutexes('LumitronAppMutex') and (i < 30) do
+  begin
+    Sleep(500);
+    i := i + 1;
+  end;
+  Result := True;
+end;
