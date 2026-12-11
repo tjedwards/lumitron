@@ -88,11 +88,26 @@ def _import_monitorcontrol_vcp() -> Any:
     return vcp
 
 
-class MonitorControlTransport:
-    """Windows: `VCPTransport` over a `monitorcontrol` VCP object (entered on creation, exited on close)."""
+_NO_HANDLE = object()
 
-    def __init__(self, vcp_obj: Any) -> None:
-        self._vcp = vcp_obj
+
+class MonitorControlTransport:
+    """Windows: `VCPTransport` over a `monitorcontrol` VCP object (entered on creation, exited on close).
+
+    Destroys the physical monitor handle deterministically in `close()` on the calling (worker) thread instead of
+    relying on `WindowsVCP.__del__`, and drops its reference to the VCP object.
+    """
+
+    def __init__(
+        self,
+        vcp_obj: Any,
+        *,
+        handle: Any = _NO_HANDLE,
+        destroy: Callable[[Any], None] | None = None,
+    ) -> None:
+        self._vcp: Any = vcp_obj
+        self._handle: Any = getattr(vcp_obj, "handle", _NO_HANDLE) if handle is _NO_HANDLE else handle
+        self._destroy: Callable[[Any], None] = _destroy_physical_handle if destroy is None else destroy
         self._vcp.__enter__()
 
     def get_vcp(self, code: int) -> tuple[int, int]:
@@ -103,10 +118,18 @@ class MonitorControlTransport:
         self._vcp.set_vcp_feature(code, value)
 
     def close(self) -> None:
-        try:
-            self._vcp.__exit__(None, None, None)
-        except Exception as e:  # closing must not mask the reason we're closing
-            logger.debug("DDC transport close failed: %s", e)
+        vcp, self._vcp = self._vcp, None
+        handle, self._handle = self._handle, _NO_HANDLE
+        if vcp is not None:
+            try:
+                vcp.__exit__(None, None, None)
+            except Exception as e:  # closing must not mask the reason we're closing
+                logger.debug("DDC transport close failed: %s", e)
+        if handle is not _NO_HANDLE:
+            try:
+                self._destroy(handle)
+            except Exception as e:
+                logger.debug("DDC physical monitor destroy failed: %s", e)
 
 
 class DDCProtocolError(OSError):
@@ -194,6 +217,10 @@ class I2CTransport:
         self._sleep = sleep
         self._clock = clock
         self._lock_wait_s = lock_wait_s
+
+    def set_sleep(self, sleep: Callable[[float], None]) -> None:
+        """Replace the sleep callable (used by `DDCWorker` so flock backoff and settles abort on `stop()`)."""
+        self._sleep = sleep
 
     def _transaction(self, request: bytes, reply_len: int, settle_s: float) -> bytes:
         fd = self._os.open(self.path, os.O_RDWR)
@@ -513,13 +540,17 @@ def _windows_physical_monitors() -> dict[str, list[tuple[Any, str]]]:  # pragma:
     return out
 
 
-def _destroy_physical(handles: list[Any]) -> None:  # pragma: no cover - Windows only
+def _destroy_physical_handle(handle: Any) -> None:  # pragma: no cover - Windows only
     import ctypes
-
     from ctypes import wintypes
 
+    h = handle if isinstance(handle, wintypes.HANDLE) else wintypes.HANDLE(0 if handle is None else handle)
+    ctypes.windll.dxva2.DestroyPhysicalMonitor(h)
+
+
+def _destroy_physical(handles: list[Any]) -> None:  # pragma: no cover - Windows only
     for h in handles:
-        ctypes.windll.dxva2.DestroyPhysicalMonitor(wintypes.HANDLE(h))
+        _destroy_physical_handle(h)
 
 
 def windows_identity(t: WinTarget, edid: bytes | None = None) -> EDIDInfo:
@@ -538,6 +569,38 @@ def windows_identity(t: WinTarget, edid: bytes | None = None) -> EDIDInfo:
                         model=t.friendly_name, serial="", connector=t.connector, bus_id=t.device_path)
 
 
+def open_windows_transport(
+    device_path: str,
+    *,
+    get_physical: Callable[[], dict[str, list[tuple[Any, str]]]],
+    get_targets: Callable[[], list[WinTarget]],
+    make_transport: Callable[[Any, str, Callable[[Any], None]], VCPTransport],
+    destroy: Callable[[list[Any]], None] = _destroy_physical,
+    pair: Callable[
+        [list[WinTarget], dict[str, list[tuple[Any, str]]]],
+        list[tuple[WinTarget, Any, str, bool]],
+    ] = pair_windows_targets,
+) -> VCPTransport:
+    """Open the VCP transport for `device_path`, destroying every handle not handed to a constructed transport."""
+    physical = get_physical()
+    to_destroy = [h for lst in physical.values() for h, _d in lst]
+    try:
+        keep: tuple[Any, str] | None = None
+        for t, handle, desc, _amb in pair(get_targets(), physical):
+            if keep is None and t.device_path == device_path:
+                keep = (handle, desc)
+        if keep is None:
+            raise OSError(errno.ENODEV, f"monitor {device_path} is no longer attached")
+        raw_handle, desc = keep
+        handle = 0 if raw_handle is None else raw_handle  # c_void_p fields read 0 as None
+        transport = make_transport(handle, desc, lambda h: destroy([h]))
+        to_destroy.remove(raw_handle)
+        return transport
+    finally:
+        if to_destroy:
+            destroy(to_destroy)
+
+
 def _windows_opener(device_path: str) -> Callable[[], VCPTransport]:  # pragma: no cover - Windows only
     """Re-enumerate on the worker thread and keep only this monitor's handle (thread affinity, see docstring)."""
 
@@ -545,18 +608,21 @@ def _windows_opener(device_path: str) -> Callable[[], VCPTransport]:  # pragma: 
         _import_monitorcontrol_vcp()
         from monitorcontrol.vcp.vcp_windows import WindowsVCP  # type: ignore[import-not-found]
 
-        physical = _windows_physical_monitors()
-        keep: tuple[Any, str] | None = None
-        for t, handle, desc, _amb in pair_windows_targets(_windows_query_targets(), physical):
-            if keep is None and t.device_path == device_path:
-                keep = (handle, desc)
-            else:
-                _destroy_physical([handle])
-        _destroy_physical([h for lst in physical.values() for h, _d in lst])
-        if keep is None:
-            raise OSError(errno.ENODEV, f"monitor {device_path} is no longer attached")
-        handle = 0 if keep[0] is None else keep[0]  # c_void_p fields read 0 as None
-        return MonitorControlTransport(WindowsVCP(handle, keep[1]))  # WindowsVCP.__del__ destroys the handle
+        class _OwnedWindowsVCP(WindowsVCP):
+            def __del__(self) -> None:
+                # Handle lifetime is owned by MonitorControlTransport.close() / open_windows_transport().
+                pass
+
+        def make_transport(handle: Any, desc: str, destroy_one: Callable[[Any], None]) -> VCPTransport:
+            return MonitorControlTransport(_OwnedWindowsVCP(handle, desc), handle=handle, destroy=destroy_one)
+
+        return open_windows_transport(
+            device_path,
+            get_physical=_windows_physical_monitors,
+            get_targets=_windows_query_targets,
+            make_transport=make_transport,
+            destroy=_destroy_physical,
+        )
 
     return open_
 

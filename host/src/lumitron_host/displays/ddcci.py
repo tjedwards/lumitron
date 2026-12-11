@@ -1,4 +1,5 @@
-"""DDC/CI monitor backend: brightness (MCCS VCP 0x10) over `monitorcontrol` (Linux i2c-dev, Windows Dxva2).
+"""DDC/CI monitor backend: brightness (MCCS VCP 0x10) over Linux i2c-dev (stdlib `ddc_enum.I2CTransport`) or
+Windows Dxva2 (`monitorcontrol`).
 
 Design (roadmap section 0, "Displays"; design note D2):
 
@@ -19,7 +20,7 @@ Design (roadmap section 0, "Displays"; design note D2):
     (`oslayer/linux/kde.py`) sets normal brightness through PowerDevil and parks with KWin's dimming, so there is
     exactly one DDC writer.
   * Bus arbitration on Linux, always: each transaction holds `flock()` on `/dev/i2c-N`, the lock libddcutil and the
-    ddcutil CLI take by default, so packets never interleave (`ddc_enum.FlockTransport`).
+    ddcutil CLI take by default, so packets never interleave (`ddc_enum.I2CTransport`).
   * Value level: `DisplayBrightnessDimmer.restore()` re-reads the monitor and adopts a level someone else set while
     parked instead of overwriting it.
 - Capability gating: brightness only. Input (0x60) waits for probing on real hardware; VCP 0xD6 standby is deferred
@@ -29,8 +30,10 @@ Design (roadmap section 0, "Displays"; design note D2):
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -40,7 +43,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .base import Capability, DisplayBase
-from .ddc_enum import BusBusy, DDCMonitor, VCPTransport, enumerate_monitors
+from .ddc_enum import BusBusy, DDCMonitor, DDCProtocolError, VCPTransport, enumerate_monitors
 from .edid import mask_serial
 from .profile import DDCTiming, DisplayProfile, EDIDInfo, ProfileError, resolve_profile
 
@@ -111,7 +114,7 @@ class DDCWorker:
         self._sleep = sleep or self._interruptible_sleep
         self._cv = threading.Condition()
         self._sets: dict[int, _PendingSet] = {}
-        self._gets: deque[tuple[int, _Waiter]] = deque()
+        self._gets: deque[tuple[int, _Waiter, Callable[[int, int], None] | None]] = deque()
         self._stopping = False
         self._thread: threading.Thread | None = None
         self._transport: VCPTransport | None = None
@@ -147,13 +150,17 @@ class DDCWorker:
 
     # ---- submit (asyncio side)
 
-    async def submit_get(self, code: int) -> tuple[int, int]:
+    async def submit_get(
+        self,
+        code: int,
+        validate: Callable[[int, int], None] | None = None,
+    ) -> tuple[int, int]:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
         with self._cv:
             if self._stopping:
                 raise WorkerStopped("DDC worker stopped")
-            self._gets.append((code, (loop, fut)))
+            self._gets.append((code, (loop, fut), validate))
             self._cv.notify_all()
         self.start()
         return await fut
@@ -179,11 +186,11 @@ class DDCWorker:
     def _next_job(self) -> tuple[str, int, Any] | None:
         """Under the lock: the next job, or None after waiting (re-check)."""
         if self._gets:
-            code, waiter = self._gets[0]
+            code, waiter, validate = self._gets[0]
             if code in self._sets:  # flush the pending write first so the read sees it
                 return ("set", code, self._sets.pop(code))
             self._gets.popleft()
-            return ("get", code, waiter)
+            return ("get", code, (waiter, validate))
         if self._sets:
             code, pending = min(self._sets.items(), key=lambda kv: kv[1].due)
             wait = pending.due - self._clock()
@@ -205,10 +212,18 @@ class DDCWorker:
                     continue
                 kind, code, payload = job
                 if kind == "get":
+                    waiter, validate = payload
+
+                    def _do_get(t: VCPTransport) -> tuple[int, int]:
+                        cur, mx = t.get_vcp(code)
+                        if validate is not None:
+                            validate(cur, mx)
+                        return cur, mx
+
                     try:
-                        _resolve(payload, self._transact(lambda t: t.get_vcp(code)))
+                        _resolve(waiter, self._transact(_do_get))
                     except Exception as e:
-                        _resolve(payload, exc=e)
+                        _resolve(waiter, exc=e)
                 else:
                     pending: _PendingSet = payload
                     try:
@@ -232,7 +247,7 @@ class DDCWorker:
             gets, sets = list(self._gets), list(self._sets.values())
             self._gets.clear()
             self._sets.clear()
-        for _code, w in gets:
+        for _code, w, _validate in gets:
             _resolve(w, exc=exc)
         for p in sets:
             for w in p.waiters:
@@ -251,6 +266,9 @@ class DDCWorker:
             try:
                 if self._transport is None:
                     self._transport = self._opener()
+                    set_sleep = getattr(self._transport, "set_sleep", None)
+                    if callable(set_sleep):
+                        set_sleep(self._sleep)
                 self.transactions += 1
                 result = op(self._transport)
                 self._last_tx = self._clock()
@@ -329,10 +347,16 @@ class DDCCIDisplay(DisplayBase):
     async def get_brightness(self) -> int | None:
         if not self.has(Capability.BRIGHTNESS):
             raise self._unsupported(Capability.BRIGHTNESS)
-        assert self.profile.brightness is not None
-        cur, mx = await self._worker.submit_get(self.profile.brightness.code)
-        if mx <= self.profile.brightness.min and self.profile.brightness.max is None:
-            # OLEDs answer (0, 0) while waking or running a pixel refresh: not a real reading.
+        b = self.profile.brightness
+        assert b is not None
+
+        def _validate(cur: int, mx: int) -> None:
+            if (cur == 0 and mx == 0) or (mx <= b.min and b.max is None):
+                # OLEDs answer (0, 0) while waking or running a pixel refresh: retryable protocol error.
+                raise DDCProtocolError(errno.EAGAIN, f"implausible brightness reply (current {cur}, max {mx})")
+
+        cur, mx = await self._worker.submit_get(b.code, validate=_validate)
+        if (cur == 0 and mx == 0) or (mx <= b.min and b.max is None):
             raise DDCError(f"DDC: implausible brightness reply (current {cur}, max {mx})")
         if mx > 0:
             self._reported_max = mx
@@ -387,36 +411,43 @@ def parse_selector(text: str) -> dict[str, str]:
     return out
 
 
+_DRM_CARD_PREFIX = re.compile(r"^card\d+-")
+
+
 def _matches(edid: EDIDInfo, sel: dict[str, str]) -> bool:
     import fnmatch
 
     def glob(have: str, want: str) -> bool:
         return fnmatch.fnmatchcase(have.strip().casefold(), want.strip().casefold())
 
+    bare_connector = _DRM_CARD_PREFIX.sub("", edid.connector)
     checks = {
         "model": lambda v: glob(edid.model, v),
         "serial": lambda v: edid.serial.strip() == v,
         "mfg": lambda v: edid.manufacturer.upper() == v.upper(),
         # "card1-DP-1" (Linux DRM, unique across GPUs) also answers to the bare "DP-1"
-        "connector": lambda v: glob(edid.connector, v) or glob(edid.connector.split("-", 1)[-1], v),
+        "connector": lambda v: glob(edid.connector, v) or glob(bare_connector, v),
         "bus": lambda v: edid.bus_id == v or edid.bus_id.rsplit("/", 1)[-1] == v,
     }
     return all(checks[k](v) for k, v in sel.items())
 
 
+def _selector_value(value: str) -> str:
+    """Replace selector delimiters (`,` and `=`) with `*` so `parse_selector` always accepts the output."""
+    return value.replace(",", "*").replace("=", "*").strip()
+
+
 def selector_for(edid: EDIDInfo, others: list[EDIDInfo]) -> str:
     """A `[display] monitor` value that picks `edid` out of `others` (for `lumitron displays`). Never contains the
     serial (it is printed masked); identical units on one PC are told apart by connector."""
-    parts = []
+    sel: dict[str, str] = {}
     if edid.manufacturer:
-        parts.append(f"mfg={edid.manufacturer}")
+        sel["mfg"] = _selector_value(edid.manufacturer)
     if edid.model:
-        parts.append(f"model={edid.model}")
-    sel = ", ".join(parts)
-    if not parts or sum(1 for o in others if _matches(o, parse_selector(sel))) > 1:
-        parts.append(f"connector={edid.connector}")
-        sel = ", ".join(parts)
-    return sel
+        sel["model"] = _selector_value(edid.model)
+    if not sel or sum(1 for o in others if _matches(o, sel)) > 1:
+        sel["connector"] = _selector_value(edid.connector)
+    return ", ".join(f"{k}={v}" for k, v in sel.items())
 
 
 def select_monitor(monitors: list[DDCMonitor], selector: str, user_dir: Any = None) -> DDCMonitor | None:
@@ -501,7 +532,7 @@ def create_ddcci_display(cfg: AppConfig, *, monitors: list[DDCMonitor] | None = 
     try:
         profile = resolve_profile(mon.edid, cfg.display.profile)
     except (OSError, ProfileError) as e:
-        logger.warning("DDC/CI: [display] profile %r: %s; using the generic profile", cfg.display.profile, e)
+        logger.warning("DDC/CI: [display] profile %r: %s; matching by EDID instead", cfg.display.profile, e)
         profile = resolve_profile(mon.edid)
     if profile.draft:
         logger.warning("DDC/CI: profile %r is a draft (not probed on real hardware): %s", profile.name, profile.notes)

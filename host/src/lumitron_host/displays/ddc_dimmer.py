@@ -77,7 +77,8 @@ class DisplayBrightnessDimmer(DesktopDimmer):
 
     async def _park(self) -> bool:
         """Remember the current level (unless already known from a park) and set the parked one."""
-        if self._parked_pct is None:
+        entering = self._parked_pct is None
+        if entering:
             current = await self._read()
             if current is None:
                 return False
@@ -85,10 +86,16 @@ class DisplayBrightnessDimmer(DesktopDimmer):
         try:
             await self.display.set_brightness(self.dim_percent)
         except Exception as e:
-            logger.warning("DDC dim failed (%s); using software dimming", e)
+            if entering:
+                logger.warning("DDC dim failed (%s); using software dimming", e)
+            else:
+                logger.warning("DDC dim update failed (%s); staying in DDC mode", e)
             return False
-        back = await self._read()
-        self._parked_pct = self.dim_percent if back is None else back
+        if entering:
+            back = await self._read()
+            self._parked_pct = self.dim_percent if back is None else back
+        else:
+            self._parked_pct = self.dim_percent
         return True
 
     async def _software_dim(self) -> None:
@@ -140,16 +147,21 @@ class DisplayBrightnessDimmer(DesktopDimmer):
         if self._via_fallback or self.blacked_out:
             await self.fallback.set_dim_percent(self.dim_percent)
             return
-        if self.is_dimmed and not await self._park():
+        if not self.is_dimmed:
+            return
+        already_parked = self._parked_pct is not None
+        if not await self._park():
+            if already_parked:
+                return
             await self._software_dim()
 
     @_serialized
     async def set_brightness(self, percent: int) -> None:
         """Normal (unparked) level; while parked it only takes effect on restore()."""
         pct = max(0, min(100, int(percent)))
-        self.normal_pct = pct
         if self._parked_pct is None and not self.blacked_out:
             await self.display.set_brightness(pct)
+        self.normal_pct = pct
 
 
 def wrap_dimmer(display: Display, fallback: DesktopDimmer) -> DesktopDimmer:

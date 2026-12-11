@@ -26,10 +26,12 @@ from lumitron_host.displays.ddc_enum import (
     DDCMonitor,
     DDCProtocolError,
     I2CTransport,
+    MonitorControlTransport,
     WinTarget,
     build_get_request,
     build_set_request,
     linux_monitors,
+    open_windows_transport,
     pair_windows_targets,
     parse_get_reply,
     registry_key_from_device_path,
@@ -109,18 +111,21 @@ class FakeTransport:
     """Records VCP traffic; holds a value per code; optional failure script."""
 
     def __init__(self, values: dict[int, int] | None = None, maximum: int = 100, fail: list[Exception] | None = None,
-                 clamp_min: int = 0) -> None:
+                 clamp_min: int = 0, replies: list[tuple[int, int]] | None = None) -> None:
         self.values = dict(values or {0x10: 60})
         self.maximum = maximum
         self.fail = list(fail or [])
         self.clamp_min = clamp_min
+        self.replies = list(replies or [])
         self.ops: list[tuple] = []
         self.threads: set[int] = set()
         self.closed = 0
         self.gate: threading.Event | None = None
+        self.entered = threading.Event()
 
     def _step(self) -> None:
         self.threads.add(threading.get_ident())
+        self.entered.set()
         if self.gate is not None:
             self.gate.wait(2)
         if self.fail:
@@ -129,6 +134,8 @@ class FakeTransport:
     def get_vcp(self, code: int) -> tuple[int, int]:
         self._step()
         self.ops.append(("get", code))
+        if self.replies:
+            return self.replies.pop(0)
         return self.values.get(code, 0), self.maximum
 
     def set_vcp(self, code: int, value: int) -> None:
@@ -377,6 +384,104 @@ class WindowsHelperTests(unittest.TestCase):
         e = windows_identity(WinTarget("g", "p", "X", 0x0E22, 0x3699, 5, 2, flags=0), b"")
         self.assertEqual((e.manufacturer, e.product_code, e.connector), ("", None, "HDMI-2"))  # ids not valid
 
+    def test_monitor_control_transport_close_destroys_once(self):
+        events: list[str] = []
+
+        class FakeVCP:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                events.append("enter")
+                return self
+
+            def __exit__(self, *_a):
+                events.append("exit")
+
+            def get_vcp_feature(self, code):
+                return 40, 100
+
+            def set_vcp_feature(self, code, value):
+                events.append(f"set {code:#x}={value}")
+
+        destroyed: list[object] = []
+        vcp = FakeVCP(handle=0)  # HANDLE(0) is a valid Windows physical monitor handle
+        t = MonitorControlTransport(vcp, destroy=destroyed.append)
+        self.assertEqual(t.get_vcp(0x10), (40, 100))
+        t.set_vcp(0x10, 50)
+        t.close()
+        t.close()  # idempotent
+        self.assertEqual(events, ["enter", "set 0x10=50", "exit"])
+        self.assertEqual(destroyed, [0])
+        self.assertIsNone(t._vcp)
+
+    def test_open_windows_transport_cleanup_on_errors_and_success(self):
+        phys = {r"\\.\DISPLAY1": [(0, "a"), (1, "extra")], r"\\.\DISPLAY2": [(2, "b")]}
+        targets = [WinTarget(r"\\.\DISPLAY1", "pa", "A", 0, 0)]
+
+        # 1. Pairing raises -> every physical handle is destroyed
+        destroyed: list[object] = []
+
+        def boom_pair(_ts, _p):
+            raise RuntimeError("pair boom")
+
+        with self.assertRaises(RuntimeError):
+            open_windows_transport(
+                "pa",
+                get_physical=lambda: {k: list(v) for k, v in phys.items()},
+                get_targets=lambda: list(targets),
+                make_transport=lambda h, d, destroy_one: None,
+                destroy=destroyed.extend,
+                pair=boom_pair,
+            )
+        self.assertEqual(destroyed, [0, 1, 2])
+
+        # 2. Transport construction raises -> kept handle AND leftovers are all destroyed
+        destroyed.clear()
+
+        def boom_vcp(_h, _d, _destroy_one):
+            raise RuntimeError("vcp boom")
+
+        with self.assertRaises(RuntimeError):
+            open_windows_transport(
+                "pa",
+                get_physical=lambda: {k: list(v) for k, v in phys.items()},
+                get_targets=lambda: list(targets),
+                make_transport=boom_vcp,
+                destroy=destroyed.extend,
+            )
+        self.assertEqual(destroyed, [0, 1, 2])
+
+        # 3. Success -> leftovers destroyed immediately, kept handle destroyed on close()
+        destroyed.clear()
+        created: list[tuple[object, str]] = []
+
+        class FakeVCP:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                pass
+
+        def make_t(handle, desc, destroy_one):
+            created.append((handle, desc))
+            return MonitorControlTransport(FakeVCP(handle), handle=handle, destroy=destroy_one)
+
+        transport = open_windows_transport(
+            "pa",
+            get_physical=lambda: {k: list(v) for k, v in phys.items()},
+            get_targets=lambda: list(targets),
+            make_transport=make_t,
+            destroy=destroyed.extend,
+        )
+        self.assertEqual(created, [(0, "a")])
+        self.assertEqual(destroyed, [1, 2])
+        transport.close()
+        self.assertEqual(destroyed, [1, 2, 0])
+
 
 # --------------------------------------------------------------------------- profiles
 
@@ -426,6 +531,15 @@ class ProfileTests(IsolatedProfiles):
         with self.assertRaises(ProfileError):
             find_profile("nope")
 
+    def test_resolve_profile_reads_directories_once(self):
+        edid = EDIDInfo(manufacturer="DEL", model="U2720Q")  # falls through to generic
+        with mock.patch.object(profile_mod, "user_profiles", wraps=profile_mod.user_profiles) as m_user, \
+                mock.patch.object(profile_mod, "shipped_profiles", wraps=profile_mod.shipped_profiles) as m_shipped:
+            prof = resolve_profile(edid)
+        self.assertEqual(prof.name, "Generic DDC/CI")
+        self.assertEqual(m_user.call_count, 1)
+        self.assertEqual(m_shipped.call_count, 1)
+
 
 # --------------------------------------------------------------------------- selection
 
@@ -449,6 +563,11 @@ class SelectionTests(IsolatedProfiles):
         self.assertIs(select_monitor([dell, omen], "serial=S9"), omen)
         self.assertIs(select_monitor([dell, omen], "bus=i2c-4"), dell)
         self.assertIsNone(select_monitor([dell, omen], "mfg=SAM"))
+        # Windows connectors ("DP-1", "HDMI-1"): do not strip the output-tech prefix down to "1"
+        win_dp = monitor(connector="DP-1")
+        win_hdmi = monitor(connector="HDMI-1")
+        self.assertIsNone(select_monitor([win_dp, win_hdmi], "connector=1"))
+        self.assertIs(select_monitor([win_dp, win_hdmi], "connector=HDMI-1"), win_hdmi)
 
     def test_selector_for(self):
         a = EDIDInfo(manufacturer="DEL", model="U2720Q", serial="1", connector="card0-DP-1")
@@ -461,6 +580,13 @@ class SelectionTests(IsolatedProfiles):
                 [DDCMonitor(x, lambda: None) for x in (m,)], selector_for(e, [a, b, c]))]
             self.assertEqual(hits, [e])
             self.assertNotIn("serial", selector_for(e, [a, b, c]))
+        tricky = EDIDInfo(manufacturer="DEL", model="Foo, Bar=1", connector="DP-1")
+        sel = selector_for(tricky, [a, b, c, tricky])
+        self.assertEqual(parse_selector(sel), {"mfg": "DEL", "model": "Foo* Bar*1"})
+        self.assertEqual(
+            [m for m in (a, b, c, tricky) if select_monitor([DDCMonitor(m, lambda: None)], sel)],
+            [tricky],
+        )
 
 
 class PolicyTests(unittest.TestCase):
@@ -553,15 +679,40 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await w.submit_set(0x10, 1)
         self.assertEqual(await w.submit_get(0x10), (60, 100))  # still alive
 
+    async def test_bus_busy_retries_without_reopening(self):
+        t = FakeTransport(fail=[BusBusy(errno.EWOULDBLOCK, "busy"), BusBusy(errno.EWOULDBLOCK, "busy")])
+        opens = 0
+
+        def opener():
+            nonlocal opens
+            opens += 1
+            return t
+
+        w = DDCWorker(opener, FAST)
+        self.addCleanup(w.stop)
+        with self.assertLogs("lumitron_host.displays.ddcci", "INFO") as logs:
+            self.assertEqual(await w.submit_get(0x10), (60, 100))
+        self.assertEqual(opens, 1)  # BusBusy does not tear down the transport
+        self.assertEqual(t.closed, 0)
+        self.assertEqual(w.transactions, 3)
+        self.assertEqual(sum("bus busy" in line for line in logs.output), 1)  # rate-limited
+
     async def test_pacing_sleeps(self):
         t = FakeTransport()
+        now = [10.0]
         slept: list[float] = []
+
+        def fake_sleep(s: float) -> None:
+            slept.append(s)
+            now[0] += s
+
         w = self.worker(t, DDCTiming(min_interval_ms=100, ack_delay_ms=40, retries=0, debounce_ms=0),
-                        sleep=slept.append)
+                        clock=lambda: now[0], sleep=fake_sleep)
         await w.submit_set(0x10, 5)
         await w.submit_get(0x10)
-        self.assertIn(0.04, slept)  # ack delay after the set
-        self.assertTrue(any(0 < s <= 0.1 for s in slept if s != 0.04))  # min interval before the get
+        self.assertEqual(len(slept), 2)
+        self.assertAlmostEqual(slept[0], 0.04)  # ack delay after the set
+        self.assertAlmostEqual(slept[1], 0.1)  # min interval before the get
 
     async def test_stop_fails_queued_and_rejects_new(self):
         t = FakeTransport()
@@ -579,19 +730,39 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         t = FakeTransport(fail=[OSError(errno.EIO, "x")] * 10)
         w = DDCWorker(lambda: t, DDCTiming(retries=5, retry_delay_ms=5000, min_interval_ms=0))
         task = asyncio.create_task(w.submit_get(0x10))
-        await asyncio.sleep(0.1)
+        self.assertTrue(await asyncio.to_thread(t.entered.wait, 2))
         start = time.monotonic()
         await asyncio.to_thread(w.stop, 3.0)
         self.assertLess(time.monotonic() - start, 1.0)
         with self.assertRaises(WorkerStopped):
             await task
 
+    async def test_stop_interrupts_i2c_flock_backoff(self):
+        fos = FakeOS()
+        entered = threading.Event()
+
+        class BlockingFcntl(FakeFcntl):
+            def flock(self, fd, op):
+                entered.set()
+                super().flock(fd, op)
+
+        t = I2CTransport(5, lock_wait_s=10.0, os_mod=fos, fcntl_mod=BlockingFcntl(fos.log, busy=10_000))
+        w = DDCWorker(lambda: t, DDCTiming(min_interval_ms=0, retries=0, debounce_ms=0))
+        task = asyncio.create_task(w.submit_get(0x10))
+        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+        start = time.monotonic()
+        await asyncio.to_thread(w.stop, 3.0)
+        self.assertLess(time.monotonic() - start, 1.0)
+        with self.assertRaises(WorkerStopped):
+            await task
+        self.assertEqual(fos.log[-1], "close")
+
     async def test_cancelled_caller_does_not_kill_worker(self):
         t = FakeTransport()
         t.gate = threading.Event()
         w = self.worker(t)
         task = asyncio.create_task(w.submit_get(0x10))
-        await asyncio.sleep(0.05)
+        self.assertTrue(await asyncio.to_thread(t.entered.wait, 2))
         task.cancel()
         t.gate.set()
         with self.assertRaises(asyncio.CancelledError):
@@ -603,9 +774,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         t.gate = threading.Event()
         w = self.worker(t)
         first = asyncio.create_task(w.submit_set(0x10, 1))
-        await asyncio.sleep(0.05)  # first set is on the bus, blocked on the gate
+        self.assertTrue(await asyncio.to_thread(t.entered.wait, 2))  # first set is on the bus, blocked on the gate
         second = asyncio.create_task(w.submit_set(0x10, 2))
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         t.gate.set()
         await asyncio.gather(first, second)
         self.assertEqual(t.ops, [("set", 0x10, 1), ("set", 0x10, 2)])
@@ -648,6 +819,23 @@ class DisplayTests(IsolatedProfiles, unittest.IsolatedAsyncioTestCase):
         d = self.d(FakeTransport({0x10: 0}, maximum=0))
         with self.assertRaises(DDCError):
             await d.get_brightness()
+
+    async def test_zero_reply_retries_then_succeeds(self):
+        t = FakeTransport({0x10: 60}, replies=[(0, 0), (0, 0), (60, 100)])
+        d = self.d(t)
+        self.assertEqual(await d.get_brightness(), 60)
+        self.assertEqual(len(t.ops), 3)
+
+    async def test_bogus_zero_reply_rejected_even_with_profile_max(self):
+        t = FakeTransport({0x10: 0}, maximum=0)
+        d = self.d(t, DisplayProfile(name="r", ddc=FAST, brightness=VCPRange(code=0x10, min=0, max=100)))
+        with self.assertRaises(DDCError):
+            await d.get_brightness()
+        self.assertEqual(len(t.ops), 3)  # 1 + retries=2
+        # Legitimate 0% brightness (nonzero max) still works
+        d_ok = self.d(FakeTransport({0x10: 0}, maximum=100),
+                      DisplayProfile(name="r", ddc=FAST, brightness=VCPRange(code=0x10, min=0, max=100)))
+        self.assertEqual(await d_ok.get_brightness(), 0)
 
     async def test_capability_gating(self):
         full = parse_profile({"name": "f", "vcp": {"brightness": {"code": 0x10}, "input": {"values": {"DP_1": 15}},
@@ -694,9 +882,10 @@ class FactoryTests(IsolatedProfiles):
     def test_bad_selector_and_profile(self):
         with self.assertLogs("lumitron_host.displays.ddcci", "WARNING"):
             self.assertIsInstance(create_ddcci_display(cfg(monitor="nope=1"), monitors=[monitor()]), NoneDisplay)
-        with self.assertLogs("lumitron_host.displays.ddcci", "WARNING"):
+        with self.assertLogs("lumitron_host.displays.ddcci", "WARNING") as logs:
             d = create_ddcci_display(cfg(profile="missing"), monitors=[monitor()])
         self.assertEqual(d.profile.name, "Generic DDC/CI")
+        self.assertTrue(any("matching by EDID instead" in line for line in logs.output))
 
     def test_report(self):
         mons = [monitor(serial="CNK1234XYZ"), monitor(manufacturer="HPN", model="OMEN 27q", connector="card0-DP-2")]
@@ -850,6 +1039,74 @@ class DimmerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(disp.level, 30)
         await dm.restore()
         self.assertEqual(disp.level, 90)
+
+    async def test_mid_park_ddc_failure_stays_in_ddc_mode(self):
+        dm, disp, fb = self.make()
+        await dm.dim()
+        disp.fail_set = True
+        with self.assertLogs("lumitron_host.displays.ddcci", "WARNING"):
+            await dm.set_dim_percent(20)
+        self.assertEqual(fb.calls, [])
+        self.assertTrue(dm.is_dimmed)
+        self.assertFalse(dm._via_fallback)
+        disp.fail_set = False
+        await dm.restore()
+        self.assertEqual(disp.level, 70)
+        self.assertFalse(dm.is_dimmed)
+
+    async def test_set_brightness_failure_preserves_normal_pct(self):
+        dm, disp, _ = self.make()
+        await dm.get_enabled_outputs()
+        self.assertEqual(dm.normal_pct, 70)
+        disp.fail_set = True
+        with self.assertRaises(DDCError):
+            await dm.set_brightness(90)
+        self.assertEqual(dm.normal_pct, 70)
+        disp.fail_set = False
+        await dm.set_brightness(90)
+        self.assertEqual(dm.normal_pct, 90)
+
+    async def test_concurrent_set_dim_percent_preserves_normal(self):
+        t = FakeTransport({0x10: 80}, maximum=100)
+        prof = DisplayProfile(
+            name="debounced",
+            ddc=DDCTiming(min_interval_ms=0, ack_delay_ms=0, retries=0, retry_delay_ms=0, debounce_ms=50),
+            brightness=VCPRange(code=0x10, min=0, max=100),
+        )
+        disp = DDCCIDisplay(monitor(t), prof)
+        self.addAsyncCleanup(disp.close)
+        dm = DisplayBrightnessDimmer(disp, RecordingDimmer(30))
+        dm.is_dimmed = True  # live HUD preview path
+
+        await asyncio.gather(dm.set_dim_percent(25), dm.set_dim_percent(20))
+        self.assertEqual(dm.normal_pct, 80)
+        self.assertEqual(t.values[0x10], 20)
+        # Only enter-park reads back (initial read + enter-park readback = 2 gets, not 3)
+        self.assertEqual(sum(1 for op in t.ops if op[0] == "get"), 2)
+
+        await dm.restore()
+        self.assertEqual(t.values[0x10], 80)
+        self.assertFalse(dm.is_dimmed)
+
+    async def test_rapid_dim_and_restore_ends_restored(self):
+        t = FakeTransport({0x10: 75}, maximum=100)
+        prof = DisplayProfile(
+            name="debounced",
+            ddc=DDCTiming(min_interval_ms=0, ack_delay_ms=0, retries=0, retry_delay_ms=0, debounce_ms=50),
+            brightness=VCPRange(code=0x10, min=0, max=100),
+        )
+        disp = DDCCIDisplay(monitor(t), prof)
+        self.addAsyncCleanup(disp.close)
+        dm = DisplayBrightnessDimmer(disp, RecordingDimmer(30))
+
+        dim_task = asyncio.create_task(dm.dim())
+        await asyncio.sleep(0)
+        restore_task = asyncio.create_task(dm.restore())
+        await asyncio.gather(dim_task, restore_task)
+
+        self.assertFalse(dm.is_dimmed)
+        self.assertEqual(t.values[0x10], 75)
+        self.assertEqual(dm.normal_pct, 75)
 
     def test_wrap_only_for_ddc_brightness(self):
         fb = NullDimmer()

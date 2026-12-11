@@ -363,12 +363,13 @@ def resolve_profile(edid: EDIDInfo, override: str = "", user_dir: Path | None = 
     """Override > user dir > shipped > generic (see module docstring)."""
     if override.strip():
         return find_profile(override, user_dir)
-    for candidates in (user_profiles(user_dir), shipped_profiles()):
+    sources = (user_profiles(user_dir), shipped_profiles())
+    for candidates in sources:
         specific = [p for p in candidates if p.match.specificity > 0]
         hit = best_match(specific, edid)
         if hit is not None:
             return hit
-    for candidates in (user_profiles(user_dir), shipped_profiles()):
+    for candidates in sources:
         hit = best_match(candidates, edid)
         if hit is not None:
             return hit
