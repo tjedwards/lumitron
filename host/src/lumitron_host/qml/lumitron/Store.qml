@@ -32,6 +32,16 @@ QtObject {
     readonly property string updateVersion: typeof update.available === "string" ? update.available : ""
     readonly property string updateReason: String(update.reason_text || "")
     readonly property bool updateBusy: updateState === "checking" || updateState === "downloading" || updateState === "installing"
+    // The PC app's own updates (host_update.py via HostUpdateSource), from /lumitron/state.host_update
+    readonly property var hostUpdate: obj(st.host_update)
+    readonly property bool hostUpdatesOn: hostUpdate.enabled === true
+    readonly property string hostUpdateVersion: typeof hostUpdate.available === "string" ? hostUpdate.available : ""
+    readonly property string panelUpdateVersion: updateState === "available" ? updateVersion : ""
+    readonly property bool anyUpdate: hostUpdateVersion !== "" || panelUpdateVersion !== ""
+    property bool hostChecking: false
+    property bool panelChecking: false
+    property string hostUpdateMessage: ""     // "run this command" (Linux) or an error
+    property bool hostUpdateFailed: false
     readonly property bool panelOnline: Boolean(reported.online)
     readonly property bool editable: apiUp && !st.config_error
     readonly property bool clockOn: overlays.clock !== undefined ? Boolean(overlays.clock) : Boolean(obj(reported.overlays).clock)
@@ -206,6 +216,36 @@ QtObject {
         updateError = "";
         request("POST", "/lumitron/update", { "action": "install" }, function(code, body) {
             updateRequested = false;
+            if (code !== 200 || (body && body.ok === false))
+                updateError = (body && (body.message || body.error)) || errText(code, body);
+            poll();
+        });
+    }
+    function checkHostUpdate() {
+        if (hostChecking) return;
+        hostChecking = true;
+        request("POST", "/lumitron/update", { "source": "host", "action": "check" }, function(code, body) {
+            hostChecking = false;
+            if (code !== 200) failed(errText(code, body));
+            poll();
+        });
+    }
+    function installHostUpdate() {
+        hostUpdateMessage = "";
+        hostUpdateFailed = false;
+        request("POST", "/lumitron/update", { "source": "host", "action": "install" }, function(code, body) {
+            var b = obj(body);
+            hostUpdateFailed = code !== 200 || b.ok === false;
+            hostUpdateMessage = String(b.message || b.error || (hostUpdateFailed ? errText(code, body) : ""));
+            poll();
+        });
+    }
+    function checkPanelUpdate() {
+        if (panelChecking || updateBusy) return;
+        panelChecking = true;
+        updateError = "";
+        request("POST", "/lumitron/update", { "action": "check" }, function(code, body) {
+            panelChecking = false;
             if (code !== 200 || (body && body.ok === false))
                 updateError = (body && (body.message || body.error)) || errText(code, body);
             poll();

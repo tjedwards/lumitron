@@ -309,30 +309,51 @@ class HostUpdateSource:
         self._next_at = 0.0
         self._checked_channel: str | None = None
         self._info: Any = None  # host_update.UpdateInfo
+        self.last_checked: float | None = None   # wall-clock time of the last completed check
+        self.last_error: str = ""
+        self.checking = False
+        self._lock = asyncio.Lock()
 
     async def check(self, channel: str = "stable") -> UpdateInfo | None:
         if self.disabled:
             return None
         ch = self.get_channel() or "stable"
-        now = self._clock()
-        if ch == self._checked_channel and now < self._next_at:
+        if ch == self._checked_channel and self._clock() < self._next_at:
             return self._view()
-        try:
-            info = await asyncio.to_thread(self._check_fn, ch)
-        except self._hu.UpdateDisabled as e:
-            self.disabled = str(e) or "disabled"
-            logger.info("PC app update checks off: %s", self.disabled)
-            self._info = None
-            return None
-        except Exception as e:
-            logger.debug("PC app update check failed: %s", e)
-            self._next_at = now + self.retry_s
+        async with self._lock:
+            if self.disabled:
+                return None
+            if ch == self._checked_channel and self._clock() < self._next_at:
+                return self._view()
+            self.checking = True
+            try:
+                info = await asyncio.to_thread(self._check_fn, ch)
+            except self._hu.UpdateDisabled as e:
+                self.disabled = str(e) or "disabled"
+                logger.info("PC app update checks off: %s", self.disabled)
+                self._info = None
+                return None
+            except Exception as e:
+                logger.debug("PC app update check failed: %s", e)
+                self.last_error = str(e) or type(e).__name__
+                self._next_at = self._clock() + self.retry_s
+                self._checked_channel = ch
+                return self._view()
+            finally:
+                self.checking = False
+            self._info = info
+            self.last_error = ""
+            self.last_checked = time.time()
             self._checked_channel = ch
+            self._next_at = self._clock() + self.interval_s
             return self._view()
-        self._info = info
-        self._checked_channel = ch
-        self._next_at = now + self.interval_s
-        return self._view()
+
+    async def check_now(self) -> dict[str, Any]:
+        """Manual "Check now": skip the daily wait (UpdateNotifier still notifies on its next poll)."""
+        if not self.checking:
+            self._next_at = 0.0
+        await self.check()
+        return self.status()
 
     def _view(self) -> UpdateInfo | None:
         i = self._info
@@ -343,7 +364,19 @@ class HostUpdateSource:
 
     def status(self) -> dict[str, Any]:
         v = self._view()
-        out: dict[str, Any] = {"enabled": self.disabled is None, "channel": self.get_channel() or "stable"}
+        try:
+            current = self._hu.current_version() or ""
+        except Exception:
+            current = ""
+        out: dict[str, Any] = {
+            "enabled": self.disabled is None,
+            "channel": self.get_channel() or "stable",
+            "current": current,
+            "checking": self.checking,
+            "last_checked": self.last_checked,
+            "error": self.last_error,
+            "available": None,
+        }
         if self.disabled:
             out["disabled"] = self.disabled
         if v is not None:

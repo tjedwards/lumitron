@@ -48,10 +48,17 @@ ApplicationWindow {
             implicitHeight: 52
             color: Theme.bar
             SegmentedChoice {
+                id: tabs
                 anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
                 implicitHeight: 32; stretch: false
                 options: ["scenes", "settings"]; current: win.tab
                 onPicked: (v) => win.tab = v
+            }
+            Rectangle {      // red dot on Settings: a PC app or panel update is waiting (Settings > Updates)
+                visible: Store.anyUpdate
+                anchors { right: tabs.right; top: tabs.top; rightMargin: -3; topMargin: -3 }
+                width: 9; height: 9; radius: 4.5
+                color: Theme.err; border.color: Theme.bar; border.width: 1.5
             }
             Rectangle {
                 anchors { right: parent.right; rightMargin: 16; verticalCenter: parent.verticalCenter }

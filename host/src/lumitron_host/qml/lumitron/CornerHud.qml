@@ -50,6 +50,8 @@ Window {
     property string lumitronWhy: ""
     property string lumitronError: ""
     property bool lumitronBusy: false
+    // "PC app v0.6.0 · panel v0.5.2" when updates are waiting (/status .updates): red dot on the icon
+    property string updatesText: ""
     // Set once the manager opened from here: stop holding the HUD so it goes away.
     property bool dismissing: false
 
@@ -334,7 +336,8 @@ Window {
             head = "Lumitron: " + (win.lumitronSceneTitle || "unknown scene")
                 + (win.lumitronWhy ? (" (" + win.lumitronWhy + ")") : "");
         }
-        return head + " · click: scenes · right-click: screen mirror";
+        return (win.updatesText ? "Update available: " + win.updatesText + " (Settings › Updates)\n" : "")
+            + head + " · click: scenes · right-click: screen mirror";
     }
 
     function openLumitronManager() {
@@ -495,6 +498,11 @@ Window {
                         win.applyScreenState(s.screen);
                     }
                     win.applyLumitronState(s.lumitron);
+                    var up = s.updates || {};
+                    var parts = [];
+                    if (up.host) parts.push("PC app v" + up.host);
+                    if (up.panel) parts.push("panel v" + up.panel);
+                    win.updatesText = parts.join(" · ");
                 } catch (e) {}
             }
         });
@@ -763,6 +771,21 @@ Window {
                                 }
                             }
                         }
+                    }
+
+                    // Red dot on the top-left corner: a PC app or panel update is waiting
+                    Rectangle {
+                        visible: win.updatesText !== ""
+                        width: 7
+                        height: 7
+                        radius: 3.5
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.topMargin: -2
+                        anchors.leftMargin: -2
+                        color: "#F87171"
+                        border.color: "#EC111318"
+                        border.width: 1
                     }
 
                     // Active live indicator dot on the corner while screen mirror is streaming

@@ -145,6 +145,89 @@ ScrollView {
             Level { visible: Store.setting("lock_idle.action", "") === "dim"; label: "Dim to"; path: "lock_idle.level"; dflt: 0.2 }
             Hint { text: "Applied while your PC is locked or away; the panel returns to your selection automatically." }
         }
+
+        Card {
+            id: updatesCard
+            title: "Updates"
+            Layout.fillWidth: true
+            function when(t) {
+                if (typeof t !== "number" || t <= 0) return "";
+                var d = new Date(t * 1000);
+                var today = new Date().toDateString() === d.toDateString();
+                return "checked " + (today ? "today " + d.toLocaleTimeString(Qt.locale(), Locale.ShortFormat)
+                                              : d.toLocaleDateString(Qt.locale(), Locale.ShortFormat));
+            }
+            readonly property var hu: Store.hostUpdate
+            readonly property string hostLine: {
+                if (!Store.apiUp) return "Daemon offline";
+                if (!Store.hostUpdatesOn) return "Update checks start with the first signed release";
+                if (Store.hostChecking || hu.checking) return "Checking…";
+                if (Store.hostUpdateVersion) return "v" + Store.hostUpdateVersion + " available";
+                if (hu.error) return "Couldn't check: " + hu.error;
+                return hu.last_checked ? "Up to date · " + when(hu.last_checked) : "Not checked yet";
+            }
+            readonly property string panelLine: {
+                if (!Store.panelOnline) return "Panel offline";
+                if (Store.panelChecking || Store.updateState === "checking") return "Checking…";
+                if (Store.updateBusy) return Store.updateState === "downloading" ? "Downloading…" : "Installing…";
+                if (Store.updateError) return Store.updateError;
+                if (Store.panelUpdateVersion) return "v" + Store.panelUpdateVersion + " available" + (Store.updateReason ? " · " + Store.updateReason : "");
+                if (Store.updateState === "failed") return "Update failed" + (Store.updateReason ? ": " + Store.updateReason : "");
+                return Store.updateState === "unknown" ? "Not set up for updates" : "Up to date";
+            }
+
+            component UpdateRow: RowLayout {
+                property string label; property string version; property string line
+                property bool hasUpdate: false; property bool canCheck: true; property bool canUpdate: hasUpdate
+                signal check(); signal install()
+                Layout.fillWidth: true
+                spacing: 10
+                Rectangle {      // red dot: an update is waiting
+                    width: 8; height: 8; radius: 4; color: Theme.err
+                    opacity: hasUpdate ? 1 : 0
+                    Layout.alignment: Qt.AlignVCenter
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+                    Text { text: label + (version ? "  v" + version : ""); color: Theme.text; font { pixelSize: 13; weight: Font.Medium } }
+                    Text { Layout.fillWidth: true; text: line; color: hasUpdate ? Theme.accentText : Theme.dim; font.pixelSize: 11; elide: Text.ElideRight }
+                }
+                Pill { text: "Check now"; size: 11; implicitHeight: 24; flat: true; enabled: canCheck; onClicked: check() }
+                Pill { visible: canUpdate; text: "Update now"; size: 11; implicitHeight: 24; selected: true; onClicked: install() }
+            }
+
+            UpdateRow {
+                label: "PC app"
+                version: String(updatesCard.hu.current || "")
+                line: updatesCard.hostLine
+                hasUpdate: Store.hostUpdateVersion !== ""
+                canCheck: Store.apiUp && Store.hostUpdatesOn && !Store.hostChecking
+                onCheck: Store.checkHostUpdate()
+                onInstall: Store.installHostUpdate()
+            }
+            TextEdit {      // the command to run (Linux), or why the update could not start; selectable to copy
+                visible: Store.hostUpdateMessage !== ""
+                Layout.fillWidth: true; Layout.leftMargin: 18
+                text: Store.hostUpdateMessage
+                readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
+                color: Store.hostUpdateFailed ? Theme.errText : Theme.accentText
+                font { pixelSize: 11; family: "monospace" }
+            }
+            Divider {}
+            UpdateRow {
+                label: "Panel"
+                version: Store.panelOnline ? String(Store.update.current || "") : ""
+                line: updatesCard.panelLine
+                hasUpdate: Store.panelUpdateVersion !== ""
+                canCheck: Store.panelOnline && !Store.panelChecking && !Store.updateBusy && Store.updateState !== "unknown"
+                canUpdate: hasUpdate && !Store.updateBusy && !Boolean(Store.update.trial)
+                    && Store.update.reason !== "abi" && Store.update.reason !== "boot layer too old"
+                onCheck: Store.checkPanelUpdate()
+                onInstall: Store.installUpdate()
+            }
+            Hint { text: "Lumitron checks once a day and shows a notification when an update is ready." }
+        }
     }
 
     ColorPickerPopup { id: picker }

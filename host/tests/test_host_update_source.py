@@ -47,6 +47,33 @@ class HostUpdateSourceTests(unittest.TestCase):
         asyncio.run(src.check("stable"))
         self.assertEqual(calls, ["beta", "beta"])
 
+    def test_check_now_skips_the_daily_wait_and_reports_status(self):
+        calls, clock = [], Clock()
+
+        def check(ch):
+            calls.append(ch)
+            return _info() if len(calls) > 1 else None
+
+        src = HostUpdateSource(check_fn=check, clock=clock, interval_s=100)
+        asyncio.run(src.check())
+        self.assertIsNone(src.status()["available"])
+        st = asyncio.run(src.check_now())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(st["available"], "0.6.0")
+        self.assertTrue(st["enabled"])
+        self.assertFalse(st["checking"])
+        self.assertIsInstance(st["last_checked"], float)
+        self.assertEqual(st["error"], "")
+
+    def test_failed_check_reports_error(self):
+        def check(ch):
+            raise host_update.UpdateError("offline")
+
+        src = HostUpdateSource(check_fn=check, clock=Clock())
+        st = asyncio.run(src.check_now())
+        self.assertEqual(st["error"], "offline")
+        self.assertIsNone(st["available"])
+
     def test_disabled_turns_source_off(self):
         calls = []
 

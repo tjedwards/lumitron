@@ -558,6 +558,20 @@ class LGC6Daemon:
             "parked_seconds": int(now - self.parked_since) if self.parked_since is not None else 0,
         }
 
+    def _updates_summary(self) -> dict[str, str | None]:
+        """Newest available version per source, or None: drives the HUD icon's red update dot."""
+        out: dict[str, str | None] = {"panel": None, "host": None}
+        try:
+            pv = panel_update_view(getattr(self.lumitron, "panel", None))
+            if pv.get("state") == "available" and isinstance(pv.get("available"), str):
+                out["panel"] = pv["available"]
+        except Exception:
+            pass
+        hs = getattr(self, "host_updates", None)
+        if hs is not None:
+            out["host"] = hs.status().get("available")
+        return out
+
     async def _send_desktop_notification(self, title: str, body: str) -> bool:
         """True if this OS has a desktop notification channel (it never raises)."""
         try:
@@ -1331,6 +1345,7 @@ class LGC6Daemon:
                     "mouse": self.mouse_tracker.get_state(),
                     "screen": self.screen_mirror.get_state(),
                     "lumitron": self.lumitron.get_state(),
+                    "updates": self._updates_summary(),
                     "platform": self.os.name,
                     "capabilities": self.os.caps._asdict(),
                 }
@@ -1382,7 +1397,8 @@ class LGC6Daemon:
             return 405, {"error": f"{path} takes {' / '.join(routes[path])}"}
         try:
             if path == "/lumitron/state":
-                return 200, b.get_state()
+                hs = getattr(self, "host_updates", None)
+                return 200, {**b.get_state(), "host_update": hs.status() if hs is not None else {"enabled": False}}
             if path == "/lumitron/settings":
                 return await b.settings_put(data)
             if path == "/lumitron/overlay/clock":
@@ -1401,8 +1417,10 @@ class LGC6Daemon:
                     hs = getattr(self, "host_updates", None)
                     if hs is None or hs.disabled:
                         return 404, {"error": "PC app updates are off"}
+                    if action == "check":
+                        return 200, {"ok": True, "host": await hs.check_now()}
                     if action != "install":
-                        return 400, {"error": 'POST {"source": "host", "action": "install"}'}
+                        return 400, {"error": 'POST {"source": "host", "action": "check" | "install"}'}
                     res = await self.update_notifier.apply("host")
                     return (200 if res.ok else 502), res.to_dict()
                 if action not in ("check", "install", "dismiss"):
