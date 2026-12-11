@@ -59,6 +59,10 @@ jobs:
         run: python tools/bundle.py --size
       - name: mpy-cross build of the bundle
         run: python tools/build_mpy.py
+      - name: Release tools (tests + dry run with a throwaway key, RELEASING.md)
+        run: |
+          python -P ../tools/test_release.py
+          python -P ../tools/release.py dry-run --version 0.0.1 --skip-pyproject --out "$RUNNER_TEMP/release-dryrun"
 
   web:
     name: share-code preview decoder (node)

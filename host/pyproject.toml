@@ -18,6 +18,10 @@ dependencies = [
 # PySide6 QML host (lumitron_host.ui.pyside_host): the Windows UI path, opt-in on Linux.
 ui = ["PySide6-Essentials>=6.8,<7"]
 
+[dependency-groups]
+# Windows release build only (.github/workflows/release.yml): `uv sync --locked --extra ui --group packaging`.
+packaging = ["pyinstaller==6.22.3"]
+
 [project.urls]
 Homepage = "https://github.com/tjedwards/lumitron"
 Repository = "https://github.com/tjedwards/lumitron"

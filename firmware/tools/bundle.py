@@ -79,6 +79,11 @@ FROZEN_FILES = [("slotboot.py", "slotboot.py"), ("boot.py", "boot.py"), ("slot_m
 # sha256 = the pinned ESP32_GENERIC_S3 .bin; filled in by the release pipeline (wave C2) when it pins the image.
 MICROPYTHON = {"version": "1.29.0", "build": "ESP32_GENERIC_S3", "mpy": 11014, "sha256": "unpinned"}
 
+# The release signing key's public half (64 lowercase hex): tools/make_release_key.py prints it. It goes into
+# every panel's /ota_key.json at provisioning and must equal host_update.RELEASE_PUBLIC_KEY in the host (a host
+# test checks). Empty = no release key yet: tools/release.py refuses to sign a real release.
+RELEASE_PUBLIC_KEY = ""
+
 
 def _proto(root=ROOT):
     """lumitron_control.PROTO, read without importing the module."""
