@@ -2651,6 +2651,30 @@ def check_ota():
           and st["update"]["state"] == "disabled", "ota: desktop state reports version dev, updates disabled")
 
 
+def check_provision():
+    """Provisioning tool (tools/provision.py): tools/test_provision.py unittest suite."""
+    import io
+    import unittest
+
+    tools = os.path.dirname(os.path.abspath(__file__))
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import test_provision
+
+    suite = unittest.defaultTestLoader.loadTestsFromModule(test_provision)
+    out = io.StringIO()
+    saved = sys.stdout
+    sys.stdout = io.StringIO()
+    try:
+        res = unittest.TextTestRunner(stream=out, verbosity=0).run(suite)
+    finally:
+        sys.stdout = saved
+    check(res.wasSuccessful(), "provision: %d unit tests (flash, slots, release feed, ast migration, secrets): "
+          "%d failures, %d errors" % (res.testsRun, len(res.failures), len(res.errors)))
+    if not res.wasSuccessful():
+        print(out.getvalue())
+
+
 if __name__ == "__main__":
     check_status_led()
     check_config_validation()
@@ -2678,5 +2702,6 @@ if __name__ == "__main__":
     check_protocol_fixtures()
     check_bundle_allowlist()
     check_ota()
+    check_provision()
     print("\n%d failure(s)" % len(FAILS))
     sys.exit(1 if FAILS else 0)

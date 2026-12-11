@@ -363,6 +363,9 @@ Added to the per-device file (`devices.py` sanitizes them; bad values fall back 
 | `auto_update` | `"auto"` / `"notify"` / `"off"` | `"auto"` | section 6.1 |
 | `feed_url` | str | `"https://tjedwards.github.io/lumitron"` | feed base (no trailing `/`) |
 | `dev_feed` | bool | `false` | allows `http://` in `feed_url` (a local dev feed). Signature checks stay on |
+| `wifi` | `{"ssid": str, "password": str}` | fallback `local_secrets.py` | SSID 1..32 UTF-8 bytes; password `""` (open) or 8..64 UTF-8 bytes. Password is never reported in `state` or logged |
+| `tz` | `{"offset_hours": number, "us_dst": bool}` | fallback `local_secrets.py` (`-6`, `true`) | standard-time UTC offset (-12..14 in 0.25 h steps) and US DST flag |
+| `control_token` | str | fallback `local_secrets.py` (`""`) | 16..64 chars of `[A-Za-z0-9_-]` for LAN auth (`PROTOCOL.md`). Never reported in `state` or logged |
 
 `feed_url` must start with `https://`, or with `http://` when `dev_feed` is true; otherwise updates are disabled
 (`failed: insecure feed`).

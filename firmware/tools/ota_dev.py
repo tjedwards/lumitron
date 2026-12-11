@@ -222,21 +222,29 @@ def cmd_backup(args):
     dest = os.path.abspath(args.dest)
     if os.path.exists(dest) and os.listdir(dest):
         sys.exit("%s exists and is not empty" % dest)
-    os.makedirs(dest, exist_ok=True)
+    os.makedirs(dest, mode=0o700, exist_ok=True)
+    os.chmod(dest, 0o700)
     listing = board_listing(args.port)
     for path, info in sorted(listing.items()):
         local = os.path.join(dest, path.lstrip("/"))
         if info is None:
-            os.makedirs(local, exist_ok=True)
+            os.makedirs(local, mode=0o700, exist_ok=True)
+            os.chmod(local, 0o700)
             continue
-        os.makedirs(os.path.dirname(local), exist_ok=True)
+        parent = os.path.dirname(local)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        os.chmod(parent, 0o700)
         mpremote(args.port, "fs", "cp", ":" + path, local)
+        os.chmod(local, 0o600)
         with open(local, "rb") as fh:
             data = fh.read()
         if (len(data), hashlib.sha256(data).hexdigest()) != info:
             sys.exit("backup mismatch for %s" % path)
-    with open(os.path.join(dest, "MANIFEST.json"), "w") as fh:
+    manifest_path = os.path.join(dest, "MANIFEST.json")
+    fd = os.open(manifest_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
         json.dump({p: (list(v) if v else None) for p, v in listing.items()}, fh, indent=1, sort_keys=True)
+    os.chmod(manifest_path, 0o600)
     print("backed up %d files to %s (sizes + sha256 verified)" % (sum(1 for v in listing.values() if v), dest))
 
 
@@ -347,9 +355,10 @@ print(json.dumps({'mpy': getattr(sys.implementation, '_mpy', None),
 """
 
 
-def check_board(port, m, feed, files, wiped_bytes=0):
+def check_board(port, m, feed, files, wiped_bytes=0, exec_fn=None):
     """Refuse a bundle this board's MicroPython can't run, or one that doesn't fit."""
-    info = json.loads(board_exec(port, BOARD_CODE).strip().splitlines()[-1])
+    raw = exec_fn(BOARD_CODE) if exec_fn is not None else board_exec(port, BOARD_CODE)
+    info = json.loads(raw.strip().splitlines()[-1])
     mp = m.get("micropython") or {}
     if (info["mpy"], info["version"], info["build"]) != (m.get("mpy"), mp.get("version"), mp.get("build")):
         sys.exit("board runs MicroPython %s %s (mpy %s); the bundle needs %s %s (mpy %s)" % (
@@ -417,9 +426,27 @@ def cmd_usb_install(args):
     install_slot(args.port, target, feed, files, trials=3, version=m["version"])
 
 
+def redact_device_json(dev):
+    """Return a copy of device.json with wifi.password and control_token redacted."""
+    if not isinstance(dev, dict):
+        return dev
+    out = dict(dev)
+    if "wifi" in out:
+        if isinstance(out["wifi"], dict):
+            w = dict(out["wifi"])
+            if "password" in w:
+                w["password"] = "<redacted>" if w["password"] else ""
+            out["wifi"] = w
+        else:
+            out["wifi"] = "<redacted>"
+    if "control_token" in out:
+        out["control_token"] = "<redacted>" if out["control_token"] else ""
+    return out
+
+
 def cmd_status(args):
     print("slot.json:", read_board_json(args.port, "/slot.json"))
-    print("device.json:", read_board_json(args.port, "/device.json"))
+    print("device.json:", redact_device_json(read_board_json(args.port, "/device.json")))
     print(board_exec(args.port, "import os\nfor s in ('a','b'):\n    try:\n        print(s, sorted(os.listdir('/slot_'+s)))\n"
                                 "    except OSError:\n        print(s, None)\nprint('free', os.statvfs('/')[0]*os.statvfs('/')[3])\n"))
 

@@ -21,6 +21,24 @@ An LED-matrix desk panel and the PC app that drives it.
 | [`protocol/`](protocol/) | The panel <-> PC wire contract: [PROTOCOL.md](protocol/PROTOCOL.md) and golden fixtures |
 | [`docs/`](docs/) | [Roadmap](docs/roadmap.md) (OTA updates, Windows, more displays) and screenshots |
 
+## Setting up a gifted panel
+
+A gifted panel already has its firmware and release signing key installed; you only need to give it your Wi-Fi,
+timezone, and pair it with your PC once over USB:
+
+1. Plug the panel into your PC with a USB **data** cable (some cables carry power only).
+2. Open **Lumitron Manager** -> **Settings** -> **Set up panel over USB...**, pick the panel's serial port, choose
+   your 2.4 GHz Wi-Fi network and timezone, and click **Save and restart panel**.
+   - From a terminal, run `lumitron setup` instead (use `lumitron setup --list-ports` to list ports, or
+     `lumitron setup --pair-only` later without USB if LAN discovery timed out).
+3. The panel saves your Wi-Fi, timezone, and a fresh LAN token to its `device.json`, restarts, joins Wi-Fi, and pairs
+   automatically with your PC.
+
+- **Linux:** if opening `/dev/ttyACM0` fails with permission denied, add your user to the serial group
+  (`sudo usermod -aG dialout $USER`, or `uucp` on Arch), then log out and back in.
+- **Windows:** the panel appears as a `COM` port (e.g. `COM5`). When a single panel is plugged in it is selected
+  automatically; otherwise choose it in the setup dialog or pass `--port COM5`.
+
 ## Quick start (development)
 
 ```bash

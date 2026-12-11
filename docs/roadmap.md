@@ -17,7 +17,7 @@ sections below where they conflict.
 | B | Share codes (format below) | planned |
 | C | OTA design + manifest schema, release pipeline + Pages feed + Windows installer, updater code | planned |
 | D | Windows port; DDC/CI brightness-only, then monitor profiles after probing | planned |
-| D | "Set up panel" over USB + dev `tools/provision.py` | planned |
+| D | "Set up panel" over USB + dev `tools/provision.py` | in progress (wave D) |
 
 ## 0. Decisions that override later sections
 

@@ -123,6 +123,35 @@ is an accepted risk.
 4. Re-provision every panel over USB with the new key.
 5. Commit the new public key in both files and release as usual.
 
+## Provisioning a panel before gifting it
+
+Before handing a panel to a recipient, flash the pinned MicroPython build and install the signed release firmware and
+release public key over USB with `firmware/tools/provision.py`:
+
+1. **Pin the MicroPython `.bin` sha256** in `firmware/tools/bundle.py` (`MICROPYTHON["sha256"]`) and commit it (see
+   *One-time setup* step 2). If you haven't pinned it yet, `--flash --bin ... --allow-unpinned --dry-run` prints the
+   image's sha256.
+2. **Ensure `RELEASE_PUBLIC_KEY` is set** in `firmware/tools/bundle.py` (and matches `host_update.py`).
+3. **Provision over USB** from `firmware/`:
+   ```bash
+   python3 tools/provision.py --port /dev/ttyACM0 \
+       --flash --bin /path/to/ESP32_GENERIC_S3-1.29.0.bin \
+       --release-feed https://tjedwards.github.io/lumitron \
+       --channel stable --auto notify \
+       --profile 21x32 --name panel-02
+   ```
+   Pass `--blank-board` if the ESP32-S3 is unformatted / in ROM download mode (otherwise `provision.py` refuses to
+   erase flash unless a pre-flash REPL backup succeeds). Pass `--dry-run` first to inspect the plan without touching
+   the board.
+   - `provision.py` backs up any existing `device.json`, `local_secrets.py`, `slot.json`, and `ota_key.json` to
+     `~/.config/lumitron/backup/` (`0700`/`0600`), verifies the `.bin` sha256, flashes MicroPython via `esptool`,
+     downloads and verifies `<release-feed>/<channel>/firmware.json` and every `.mpy` with `RELEASE_PUBLIC_KEY`,
+     installs the slot **committed** with `ota_key.json` (`"name": "release"`), writes the frozen boot layer
+     (`main.py` last), and writes `device.json` with `dev_feed: false` and the default `feed_url`.
+   - Re-running the same command without `--flash` is idempotent (every unchanged step is skipped).
+4. **Never commit per-device data**: chip IDs, IPs, MACs, LAN tokens, Wi-Fi credentials, and the backups under
+   `~/.config/lumitron/backup/` stay off the repo.
+
 ## What runs where
 
 - Panel updates: `firmware/updater.py` reads `<channel>/firmware.json` (`protocol/OTA.md`).
