@@ -1,4 +1,4 @@
-; Inno Setup 6 script: per-user installer for the Windows app (docs/RELEASING.md).
+; Inno Setup 6 script: per-user installer for the Windows app (RELEASING.md).
 ; Built by .github/workflows/release.yml:
 ;   ISCC /DAppVersion=0.5.0-beta.2 /DAppNumVersion=0.5.0.2 /DSourceDir=..\..\dist\Lumitron /O..\..\dist lumitron.iss
 ; Output: Lumitron-Setup-<AppVersion>.exe (the name host_update.installer_url expects).
@@ -72,7 +72,9 @@ var
   i: Integer;
 begin
   i := 0;
-  while CheckForMutexes('LumitronAppMutex') and (i < 30) do
+  // Only a silent update waits: then the app has just started us and is exiting. An interactive install
+  // relies on CloseApplications instead of a blank 15 s pause.
+  while WizardSilent and CheckForMutexes('LumitronAppMutex') and (i < 30) do
   begin
     Sleep(500);
     i := i + 1;

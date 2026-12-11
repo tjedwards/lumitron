@@ -86,6 +86,18 @@ class TagTests(unittest.TestCase):
                 ("v0.3.0", "v0.4.0", "v0.5.0-beta.1", "v0.5.0-beta.2", "v0.5.0-beta.3", "v0.4.0-beta.1", "junk")]
         rels.append({"tagName": "v9.9.9", "isDraft": True})
         self.assertEqual(rl.select_tags(rels), ["v0.5.0-beta.3", "v0.5.0-beta.2", "v0.4.0", "v0.3.0"])
+        self.assertEqual(rl.select_tags([]), [])
+        rels = [{"tagName": t} for t in ("v0.3.0", "v0.4.0", "v0.5.0-beta.2", "v0.5.0")]
+        self.assertEqual(rl.select_tags(rels), ["v0.5.0", "v0.5.0-beta.2", "v0.4.0"])
+
+    def test_numversion_output(self):
+        with tempfile.NamedTemporaryFile("r", suffix=".txt") as gh, mock.patch.dict(os.environ, {"GITHUB_OUTPUT": gh.name}), \
+                mock.patch("sys.stdout", io.StringIO()):
+            rl.cmd_check_tag(mock.Mock(tag="v0.5.0", skip_pyproject=True))
+            rl.cmd_check_tag(mock.Mock(tag="v0.5.0-beta.2", skip_pyproject=True))
+            lines = gh.read().splitlines()
+        self.assertIn("numversion=0.5.0.10000", lines)
+        self.assertIn("numversion=0.5.0.2", lines)
 
 
 class MpyTests(unittest.TestCase):
@@ -261,6 +273,56 @@ class AssembleTests(unittest.TestCase):
             info.linkname = "/etc/passwd"
             tar.addfile(info)
         with self.assertRaisesRegex(rl.ReleaseError, "unexpected member"):
+            self.e.assemble()
+
+    def test_hardlink_duplicate_oversized_and_newline_members_refused(self):
+        self.e.sign("0.5.0")
+        p = self.e.bundle_path("0.5.0")
+        members = rl.read_feed_bundle(p, "0.5.0")
+
+        def write(extra):
+            with tarfile.open(p, "w:gz") as tar:
+                for name, data in members.items():
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                extra(tar)
+
+        def hardlink(tar):
+            info = tarfile.TarInfo("host-beta.json")
+            info.type = tarfile.LNKTYPE
+            info.linkname = "firmware-beta.json"
+            tar.addfile(info)
+
+        def duplicate(tar):
+            info = tarfile.TarInfo("host-beta.json")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+
+        def oversized(tar):
+            info = tarfile.TarInfo("fw/0.5.0/zzz.mpy")
+            info.size = rl.MAX_MEMBER_BYTES + 1
+            tar.addfile(info, io.BytesIO(b"\0" * info.size))
+
+        def newline(tar):
+            info = tarfile.TarInfo("host-beta.json\n")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+        for extra in (hardlink, duplicate, oversized, newline):
+            write(extra)
+            with self.subTest(extra=extra.__name__), self.assertRaisesRegex(rl.ReleaseError, "unexpected member"):
+                rl.read_feed_bundle(p, "0.5.0")
+
+    def test_no_releases_gives_preview_only_site(self):
+        os.makedirs(self.e.rel)
+        site, published = self.e.assemble()
+        self.assertEqual(published, {})
+        self.assertEqual(sorted(os.listdir(site)), [".nojekyll", "index.html", "p"])
+
+    def test_existing_out_dir_refused(self):
+        self.e.sign("0.5.0")
+        os.makedirs(os.path.join(self.e.root, "site"))
+        with self.assertRaisesRegex(rl.ReleaseError, "exists"):
             self.e.assemble()
 
     def test_missing_channel_refused(self):

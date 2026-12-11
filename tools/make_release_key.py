@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 tools/make_release_key.py -- Make the Lumitron release signing key (Ed25519). Run ONCE, by the owner, on a trusted
-machine. See docs/RELEASING.md ("One-time setup").
+machine. See RELEASING.md ("One-time setup").
 
 It prints:
   1. the private seed (64 hex) -- goes into the GitHub `release` environment secret OTA_SIGNING_KEY and an offline
@@ -14,7 +14,7 @@ It prints:
   python3 tools/make_release_key.py --public-only < seed.txt   # re-derive the public key from a seed on stdin
 
 Losing the seed means no more panel updates until every panel is re-provisioned over USB with a new key.
-Leaking it means anyone can sign updates: rotate (docs/RELEASING.md "Key compromise").
+Leaking it means anyone can sign updates: rotate (RELEASING.md "Key compromise").
 """
 
 import argparse

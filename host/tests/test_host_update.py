@@ -55,9 +55,10 @@ class FakeResp(io.BytesIO):
 class FakeOpener:
     """Maps URLs to bytes; records requests."""
 
-    def __init__(self, routes):
+    def __init__(self, routes, send_length=True):
         self.routes = routes
         self.seen = []
+        self.send_length = send_length
 
     def open(self, req, timeout=None):
         url = req.full_url if hasattr(req, "full_url") else req
@@ -65,7 +66,7 @@ class FakeOpener:
         if url not in self.routes:
             raise urllib.error.URLError("no route " + url)
         data = self.routes[url]
-        return FakeResp(data, {"Content-Length": str(len(data))})
+        return FakeResp(data, {"Content-Length": str(len(data))} if self.send_length else {})
 
 
 class FeedServer:
@@ -287,6 +288,33 @@ class ApplyTests(unittest.TestCase):
         with self.assertRaisesRegex(hu.UpdateError, "cancelled"):
             hu.download(info_for(), dest_dir=self.dir, opener=self.opener, cancel=lambda: True)
 
+    def test_chunked_oversized_and_truncated_downloads_abort(self):
+        for body, msg in ((INSTALLER + b"more", "larger"), (INSTALLER[:-5], "sha256")):
+            opener = FakeOpener({hu.installer_url("0.5.0"): body}, send_length=False)
+            with self.subTest(msg=msg), self.assertRaisesRegex(hu.UpdateError, msg):
+                hu.download(info_for(), dest_dir=self.dir, opener=opener)
+            self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_deadline(self):
+        with self.assertRaisesRegex(hu.UpdateError, "too long"):
+            hu.download(info_for(), dest_dir=self.dir, opener=self.opener, deadline_s=-1)
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    def test_symlinked_installer_never_runs(self):
+        info = info_for()
+        self.dir.mkdir(parents=True)
+        real = Path(self.tmp.name) / "real.exe"
+        real.write_bytes(INSTALLER)
+        os.symlink(real, self.dir / "Lumitron-Setup-0.5.0.exe")
+        with self.assertRaises(hu.UpdateError):
+            hu.apply(info, user_confirmed=True, dest_dir=self.dir, opener=self.opener, launch=self.launched.append)
+        self.assertEqual(self.launched, [])
+
+    def test_schedule_on_command_install_is_manual(self):
+        res = hu.schedule(info_for(kind="command"), user_confirmed=True, dest_dir=self.dir)
+        self.assertEqual(res.kind, "manual")
+        self.assertFalse(self.dir.exists())
+
     def test_installer_url_must_match_version(self):
         info = info_for()
         forged = hu.UpdateInfo(**{**info.__dict__, "url": "https://evil.example/x.exe"})
@@ -374,8 +402,24 @@ class MiscTests(unittest.TestCase):
         self.assertLess(hu.version_key("1.0.0"), hu.version_key("1.0.1-beta.1"))
 
     def test_install_command_validates(self):
-        with self.assertRaises(ValueError):
-            hu.install_command("1.0.0; rm -rf ~")
+        for bad in ("1.0.0; rm -rf ~", "1.0.0\n"):
+            with self.assertRaises(ValueError):
+                hu.install_command(bad)
+
+    def test_trailing_newlines_rejected(self):
+        self.assertIsNone(hu.normalize_version("1.0.0\n"))
+        with self.assertRaises(hu.UpdateDisabled):
+            hu._pubkey(PUB + "\n")
+        raw = feed(manifest()).rstrip(b"\n")
+        with self.assertRaises(hu.UpdateError):
+            hu.split_feed(raw[:-2] + b'\n"}')
+        m = manifest()
+        m["version"] = "0.5.0\n"
+        self.assertIn("version", hu.check_host_manifest(m))
+
+    def test_empty_current_is_not_the_installed_version(self):
+        with self.assertRaises(hu.UpdateDisabled):
+            hu.check("stable", feed_url="http://127.0.0.1:9", current="", public_key=PUB)
 
     def test_redirect_to_http_refused(self):
         h = hu._HTTPSOnlyRedirect()

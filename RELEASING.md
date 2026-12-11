@@ -31,8 +31,9 @@ Do these once, before the first tag. The workflow can't check most of them, so d
    - Don't create a repository-level secret with that name.
 4. **Tag ruleset** (Settings -> Rules -> Rulesets -> New tag ruleset): target `v*`, restrict creation, update
    and deletion to yourself (bypass list = admin only). Leave non-fast-forward blocked.
-5. **Pages**: Settings -> Pages -> Source = **GitHub Actions**. The `github-pages` environment is created on the
-   first deploy; leave its default branch/tag policy, or add `v*.*.*` and `main`.
+5. **Pages**: Settings -> Pages -> Source = **GitHub Actions**. Then Settings -> Environments -> `github-pages`
+   -> *Deployment branches and tags*: keep `main` and **add the tag rule `v*.*.*`**. The default allows only
+   `main`, which would block the deploy of every tag run.
 6. **Actions**: Settings -> Actions -> General -> Workflow permissions = *Read repository contents* (each job
    asks for what it needs). Consider "Require approval for all outside collaborators".
 

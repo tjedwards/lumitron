@@ -2,7 +2,7 @@ name: Release
 
 # Tag vX.Y.Z (stable) or vX.Y.Z-beta.N (beta) on main -> build, sign, GitHub Release, Pages feed.
 # Run by hand (workflow_dispatch) to rebuild the Pages site from the existing releases (e.g. after deleting a bad
-# one); that path signs nothing. docs/RELEASING.md has the one-time setup and the release steps.
+# one); that path signs nothing. RELEASING.md has the one-time setup and the release steps.
 #
 # Signing key: environment secret OTA_SIGNING_KEY in the `release` environment (required reviewer + tag-only
 # deployment policy). Only the `sign` job sees it, and that job runs nothing but this repo's stdlib Python.
@@ -104,6 +104,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
+          python-version: "3.12"
       - name: Install (locked, with the ui extra and PyInstaller)
         run: uv sync --locked --extra ui --group packaging
       # --no-sync: a plain `uv run` would re-sync to the default groups and drop the ui extra / PyInstaller.
@@ -113,11 +114,15 @@ jobs:
         run: uv run --no-sync pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/windows/lumitron.spec
       - name: Inno Setup (pinned)
         run: |
+          $want = "6.7.1"
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
+          $have = if (Test-Path $iscc) { (Get-Item $iscc).VersionInfo.ProductVersion } else { "" }
+          if (-not "$have".StartsWith($want)) {
             # The Chocolatey package checks the upstream installer's sha256 itself.
-            choco install innosetup --version 6.7.1 --yes --no-progress
+            choco install innosetup --version $want --force --allow-downgrade --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit 1 }
+            $have = (Get-Item $iscc).VersionInfo.ProductVersion
+            if (-not "$have".StartsWith($want)) { Write-Error "Inno Setup is $have, want $want"; exit 1 }
           }
           & $iscc /Q "/DAppVersion=$env:VERSION" "/DAppNumVersion=$env:NUMVERSION" "/DSourceDir=$PWD\dist\Lumitron" "/O$PWD\dist" packaging\windows\lumitron.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -193,7 +198,7 @@ jobs:
         run: |
           refs="$(git ls-remote "https://github.com/${GH_REPO}" "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
           sha="$(printf '%s\n' "$refs" | awk -v t="refs/tags/${TAG}^{}" '$2 == t {print $1}')"
-          [ -n "$sha" ] || sha="$(printf '%s\n' "$refs" | awk '{print $1; exit}')"
+          [ -n "$sha" ] || sha="$(printf '%s\n' "$refs" | awk -v t="refs/tags/${TAG}" '$2 == t {print $1}')"
           test "$sha" = "$GITHUB_SHA"
       - name: GitHub Release
         working-directory: ${{ runner.temp }}/out
@@ -206,7 +211,7 @@ jobs:
 
   pages:
     needs: [publish]
-    if: ${{ always() && (needs.publish.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

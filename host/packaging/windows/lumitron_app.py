@@ -1,4 +1,4 @@
-"""Entry point of the frozen Windows app (PyInstaller, `Lumitron.exe`). See docs/RELEASING.md.
+"""Entry point of the frozen Windows app (PyInstaller, `Lumitron.exe`). See RELEASING.md.
 
     Lumitron.exe                       the desktop app (today: the Manager window; the tray + daemon come with the
                                        Windows port, wave D). Holds the single-instance mutex and runs a scheduled
@@ -31,7 +31,12 @@ def _hold_app_mutex():
 def _release_mutex(handle):
     if handle:
         import ctypes
-        ctypes.WinDLL("kernel32").CloseHandle(handle)
+        from ctypes import wintypes
+
+        close = ctypes.WinDLL("kernel32").CloseHandle
+        close.argtypes = (wintypes.HANDLE,)
+        close.restype = wintypes.BOOL
+        close(handle)
 
 
 def main(argv=None):
@@ -45,6 +50,7 @@ def main(argv=None):
 
     handle, primary = _hold_app_mutex()
     if not primary:
+        _release_mutex(handle)
         return 0  # already running (wave D: raise the existing window instead)
     from lumitron_host import host_update
     try:
@@ -53,7 +59,8 @@ def main(argv=None):
     except Exception:  # noqa: BLE001 - an update problem must never stop the app from starting
         res = None
     if res is not None and res.kind == "restarting":
-        _release_mutex(handle)  # the installer waits for it, then relaunches us
+        # Exit at once. The mutex is released by the kernel when this process is gone (not before), which is
+        # what the installer waits for before it replaces files; it then relaunches us.
         return 0
     from lumitron_host.ui import pyside_host
     try:

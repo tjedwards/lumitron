@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tools/release.py -- Build, sign and publish-assemble a Lumitron release (docs/RELEASING.md).
+tools/release.py -- Build, sign and publish-assemble a Lumitron release (RELEASING.md).
 
 .github/workflows/release.yml runs these steps; `dry-run` runs the same code locally with a throwaway key, so the
 pipeline can be checked without GitHub.
@@ -47,6 +47,7 @@ SEED_ENV = "OTA_SIGNING_KEY"
 MPY_CROSS_VERSION = "v" + bundle.MICROPYTHON["version"]
 WEB_P_FILES = ("index.html", "app.js", "sharecode.js", "style.css")   # web/p/ minus its tests
 MAX_MEMBER_BYTES = 1 << 20
+MAX_MEMBERS = om.MAX_FILES + 4    # .mpy files + 2 firmware + 2 host feeds
 KEEP_PER_CHANNEL = 2          # current + previous release's fw/ dir (OTA.md 4.5 retention)
 
 
@@ -57,7 +58,8 @@ class ReleaseError(Exception):
 # --- versions / tags ------------------------------------------------------------------------------------------
 def parse_tag(tag):
     """(version, channel, prerelease) of a release tag, or raise."""
-    if not isinstance(tag, str) or not tag.startswith("v") or om.version_key(tag[1:]) is None:
+    if not isinstance(tag, str) or not tag.startswith("v") or hu.version_key(tag[1:]) is None \
+            or not om.VERSION_RE.fullmatch(tag[1:]):
         raise ReleaseError("tag must be vX.Y.Z or vX.Y.Z-beta.N, got %r" % (tag,))
     version = tag[1:]
     beta = "-beta." in version
@@ -286,7 +288,8 @@ def read_feed_bundle(path, version):
     out = {}
     with tarfile.open(path, "r:gz") as tar:
         for info in tar:
-            if not info.isfile() or not ok.match(info.name) or info.size > MAX_MEMBER_BYTES or info.name in out:
+            if (not info.isfile() or not ok.fullmatch(info.name) or info.size > MAX_MEMBER_BYTES
+                    or info.name in out or len(out) >= MAX_MEMBERS):
                 raise ReleaseError("%s: unexpected member %r" % (os.path.basename(path), info.name))
             out[info.name] = tar.extractfile(info).read()
     return out
@@ -498,7 +501,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         args.func(args)
-    except (ReleaseError, ValueError, OSError) as exc:
+    except (ReleaseError, hu.UpdateError, ValueError, OSError) as exc:
         print("release: %s" % exc, file=sys.stderr)
         return 1
     return 0

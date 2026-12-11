@@ -1,4 +1,4 @@
-"""PC companion self-update backend (docs/RELEASING.md, docs/roadmap.md section 0 "Host updates" + section 6).
+"""PC companion self-update backend (RELEASING.md, docs/roadmap.md section 0 "Host updates" + section 6).
 
 No UI here: the tray / Manager shows the notification and calls these functions on a user's click.
 
@@ -118,7 +118,7 @@ def version_key(v) -> tuple[int, int, int, int] | None:
     """Sort key: 1.2.3-beta.4 < 1.2.3. Accepts the tag form and PEP 440 (`1.2.3b4`). None if malformed."""
     if not isinstance(v, str):
         return None
-    m = VERSION_RE.match(v) or _PEP440_RE.match(v)
+    m = VERSION_RE.fullmatch(v) or _PEP440_RE.fullmatch(v)
     if not m:
         return None
     beta = int(m.group(5)) if m.group(5) else 10000
@@ -154,7 +154,7 @@ def installer_url(version: str) -> str:
 
 def install_command(version: str) -> tuple[str, ...]:
     """The pinned install command for a source (uv tool) install. `version` must already be validated."""
-    if not VERSION_RE.match(version):
+    if not VERSION_RE.fullmatch(version):
         raise ValueError("bad version %r" % version)
     return ("uv", "tool", "install", "--force", "%s @ git+%s@v%s#subdirectory=host" % (PACKAGE, REPO_URL, version))
 
@@ -174,7 +174,7 @@ def check_host_manifest(m, channel: str | None = None) -> list[str]:
     if m.get("product") != PRODUCT:
         errs.append("product")
     version = m.get("version")
-    if not isinstance(version, str) or not VERSION_RE.match(version):
+    if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
         errs.append("version")
         version = None
     if m.get("channel") not in CHANNELS:
@@ -195,7 +195,7 @@ def check_host_manifest(m, channel: str | None = None) -> list[str]:
     else:
         if version is None or win.get("url") != installer_url(version):
             errs.append("windows.url")
-        if not isinstance(win.get("sha256"), str) or not _HEX64_RE.match(win["sha256"]):
+        if not isinstance(win.get("sha256"), str) or not _HEX64_RE.fullmatch(win["sha256"]):
             errs.append("windows.sha256")
         size = win.get("size")
         if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_INSTALLER_BYTES:
@@ -212,14 +212,14 @@ def split_feed(raw: bytes) -> tuple[bytes, bytes]:
     if i < 0:
         raise UpdateError("no signature")
     sig_hex = raw[i + len(FEED_MID):-len(FEED_SUFFIX)]
-    if not _SIG_RE.match(sig_hex):
+    if not _SIG_RE.fullmatch(sig_hex):
         raise UpdateError("bad signature encoding")
     return raw[len(FEED_PREFIX):i], bytes.fromhex(sig_hex.decode("ascii"))
 
 
 def _pubkey(public_key: str | None) -> bytes:
     key = RELEASE_PUBLIC_KEY if public_key is None else public_key
-    if not isinstance(key, str) or not _HEX64_RE.match(key):
+    if not isinstance(key, str) or not _HEX64_RE.fullmatch(key):
         raise UpdateDisabled("no release key pinned in this build")
     return bytes.fromhex(key)
 
@@ -310,7 +310,7 @@ def check(channel: str = "stable", *, feed_url: str | None = None, current: str 
     if channel not in CHANNELS:
         raise ValueError("channel must be one of %s" % (CHANNELS,))
     _pubkey(public_key)
-    cur = normalize_version(current) if current else current_version()
+    cur = normalize_version(current) if current is not None else current_version()
     if cur is None:
         raise UpdateDisabled("running version unknown")
     url = "%s/%s/host.json" % ((feed_url or FEED_URL).rstrip("/"), channel)
@@ -327,7 +327,7 @@ def updates_dir() -> Path:
 
 
 def _installer_path(d: Path, version: str) -> Path:
-    if not VERSION_RE.match(version):
+    if not VERSION_RE.fullmatch(version):
         raise UpdateError("bad version")
     return d / ("Lumitron-Setup-%s.exe" % version)
 
@@ -352,7 +352,7 @@ def _hash_file(p: Path) -> tuple[str, int]:
 
 
 def _verified(p: Path, info: UpdateInfo) -> bool:
-    if not p.is_file() or _is_link(p):
+    if _is_link(p) or not p.is_file():
         return False
     digest, size = _hash_file(p)
     return size == info.size and digest == info.sha256
@@ -367,12 +367,18 @@ def download(info: UpdateInfo, *, dest_dir: Path | None = None, opener=None, pro
     if not info.url or info.url != installer_url(info.version):
         raise UpdateError("no installer for this update")
     d = Path(dest_dir) if dest_dir else updates_dir()
-    d.mkdir(parents=True, exist_ok=True)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise UpdateError("could not create %s: %s" % (d, exc)) from exc
     final = _installer_path(d, info.version)
     with _download_lock:
         if _verified(final, info):
             return final
-        fd, tmp = tempfile.mkstemp(prefix="Lumitron-Setup-", suffix=".part", dir=d)
+        try:
+            fd, tmp = tempfile.mkstemp(prefix="Lumitron-Setup-", suffix=".part", dir=d)
+        except OSError as exc:
+            raise UpdateError("could not write to %s: %s" % (d, exc)) from exc
         ok = False
         try:
             h = hashlib.sha256()
@@ -405,7 +411,10 @@ def download(info: UpdateInfo, *, dest_dir: Path | None = None, opener=None, pro
                 raise UpdateError("installer failed its sha256/size check")
             if _is_link(final):
                 raise UpdateError("refusing to replace a link")
-            os.replace(tmp, final)
+            try:
+                os.replace(tmp, final)
+            except OSError as exc:
+                raise UpdateError("could not store the installer: %s" % exc) from exc
             ok = True
         finally:
             if not ok:
@@ -430,10 +439,10 @@ def _launch_installer(path: Path, log: Path, launch=None) -> None:
 
 def _run_verified(info: UpdateInfo, d: Path, launch=None) -> ApplyResult:
     path = _installer_path(d, info.version)
-    if not _verified(path, info):  # re-hash right before running it
-        raise UpdateError("installer failed its sha256/size check")
-    _write_json(d / ATTEMPT_FILE, {"version": info.version})
     try:
+        if not _verified(path, info):  # re-hash right before running it
+            raise UpdateError("installer failed its sha256/size check")
+        _write_atomic(d / ATTEMPT_FILE, json.dumps({"version": info.version}).encode())
         _launch_installer(path, d / "install.log", launch)
     except OSError as exc:
         raise UpdateError("could not start the installer: %s" % exc) from exc
@@ -459,11 +468,22 @@ def apply(info: UpdateInfo, *, user_confirmed: bool, dest_dir: Path | None = Non
 
 
 # --- install at next start ------------------------------------------------------------------------------------
-def _write_json(p: Path, obj) -> None:
+def _write_atomic(p: Path, data: bytes) -> None:
+    """Write via a unique temp file + os.replace; never through a link."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj), encoding="utf-8")
-    os.replace(tmp, p)
+    if _is_link(p):
+        raise UpdateError("refusing to write through a link: %s" % p.name)
+    fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=p.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _unlink(p: Path) -> None:
@@ -484,9 +504,10 @@ def schedule(info: UpdateInfo, *, user_confirmed: bool, dest_dir: Path | None = 
         raise UpdateError("no signed feed to schedule")
     d = Path(dest_dir) if dest_dir else updates_dir()
     download(info, dest_dir=d, opener=opener, progress=progress, cancel=cancel)
-    tmp = d / (PENDING_FILE + ".tmp")
-    tmp.write_bytes(info.feed)
-    os.replace(tmp, d / PENDING_FILE)
+    try:
+        _write_atomic(d / PENDING_FILE, info.feed)
+    except OSError as exc:
+        raise UpdateError("could not schedule the update: %s" % exc) from exc
     return ApplyResult("scheduled", info.version, message="the update installs the next time Lumitron starts")
 
 
@@ -495,9 +516,9 @@ def pending(*, dest_dir: Path | None = None, current: str | None = None,
     """The scheduled update, re-verified (signature, newer than running, installer hash); None if none/invalid."""
     d = Path(dest_dir) if dest_dir else updates_dir()
     p = d / PENDING_FILE
-    if not p.is_file() or _is_link(p):
+    if _is_link(p) or not p.is_file():
         return None
-    cur = normalize_version(current) if current else current_version()
+    cur = normalize_version(current) if current is not None else current_version()
     if cur is None:
         return None
     try:
@@ -526,7 +547,10 @@ def apply_pending_at_startup(*, is_primary: bool, dest_dir: Path | None = None, 
         return None
     d = Path(dest_dir) if dest_dir else updates_dir()
     info = pending(dest_dir=d, current=current, public_key=public_key)
-    cancel_pending(dest_dir=d)
+    try:
+        cancel_pending(dest_dir=d)
+    except OSError:
+        return None  # can't consume the marker: don't risk an install loop
     if info is None:
         return None
     try:
@@ -544,7 +568,7 @@ def last_attempt_failed(*, dest_dir: Path | None = None, current: str | None = N
         v = json.loads(p.read_text(encoding="utf-8")).get("version")
     except (OSError, ValueError, AttributeError):
         return None
-    cur = normalize_version(current) if current else current_version()
+    cur = normalize_version(current) if current is not None else current_version()
     if version_key(v) is None or cur is None:
         return None
     if version_key(cur) >= version_key(v):
@@ -554,15 +578,12 @@ def last_attempt_failed(*, dest_dir: Path | None = None, current: str | None = N
 
 
 def prune(*, dest_dir: Path | None = None, current: str | None = None) -> None:
-    """Delete installers for versions <= the running one and stale partial downloads."""
+    """Delete installers for versions <= the running one (a scheduled one is always newer) and stale partial
+    downloads. Best effort: errors are ignored."""
     d = Path(dest_dir) if dest_dir else updates_dir()
-    cur = normalize_version(current) if current else current_version()
+    cur = normalize_version(current) if current is not None else current_version()
     if not d.is_dir() or cur is None:
         return
-    keep = None
-    info = pending(dest_dir=d, current=cur)
-    if info is not None:
-        keep = _installer_path(d, info.version).name
     for p in d.iterdir():
         if _is_link(p) or not p.is_file():
             continue
@@ -572,5 +593,5 @@ def prune(*, dest_dir: Path | None = None, current: str | None = None) -> None:
                 _unlink(p)
             continue
         m = re.match(r"^Lumitron-Setup-(.+)\.exe$", name)
-        if m and name != keep and (version_key(m.group(1)) is None or version_key(m.group(1)) <= version_key(cur)):
+        if m and (version_key(m.group(1)) is None or version_key(m.group(1)) <= version_key(cur)):
             _unlink(p)
