@@ -530,7 +530,14 @@ class NotifierActionTests(unittest.IsolatedAsyncioTestCase):
     async def test_null_and_windows_notifiers_ignore_actions(self) -> None:
         called = []
         self.assertFalse(await NullNotifier().notify("t", "b", actions=[("a", "A")], on_action=called.append))
-        win = oslayer.select("win32").notifier()
+        # Without a toast channel (windows-toasts missing / WinRT unavailable) and no tray fallback: declined.
+        # A factory that fails keeps real Windows runs from showing a toast on the desktop.
+        from lumitron_host.oslayer.windows.adapters import Win32Notifier
+
+        def no_toaster():
+            raise ImportError("windows-toasts not installed")
+
+        win = Win32Notifier(toaster_factory=no_toaster)
         self.assertFalse(await win.notify("t", "b", actions=[("a", "A")], on_action=called.append))
         self.assertEqual(called, [])
 

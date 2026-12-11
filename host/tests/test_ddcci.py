@@ -323,7 +323,10 @@ class LinuxEnumTests(unittest.TestCase):
                 (d / "status").write_text(status + "\n")
                 (d / "edid").write_bytes(edid)
                 if ddc:
-                    os.symlink(Path(tmp) / ddc, d / "ddc")
+                    try:
+                        os.symlink(Path(tmp) / ddc, d / "ddc")
+                    except OSError as e:  # Windows without Developer Mode / elevation
+                        self.skipTest(f"symlinks unavailable: {e}")
 
             conn("card1-DP-1")
             conn("card1-DP-2", status="disconnected")

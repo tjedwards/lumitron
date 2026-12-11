@@ -28,6 +28,9 @@ from .lumitron_state import (
     REPORTED_KEYS, STATE_PATH, LumitronApiMixin, load_state_cache, migrate_legacy_files, save_state_cache,
 )
 
+# Wall time spent inside one _step(), added to its `now` (tests freeze it: their clock is virtual).
+_elapsed_clock = time.monotonic
+
 logger = logging.getLogger("lumitron_host.lumitron")
 NOTIFY_SCENE = "picture"  # the panel's hidden share-code scene (protocol/PROTOCOL.md 5.2)
 
@@ -342,10 +345,10 @@ class LumitronController(LumitronApiMixin):
             self.keeper.stale()
             self._next_poll = 0.0
             return
-        t0 = time.monotonic()
+        t0 = _elapsed_clock()
         for stage in (self._maybe_push, self._maybe_refresh_catalog, self._apply_intent,
                       self._lease_preview, self._drive_switch):
-            await stage(host, now + (time.monotonic() - t0))
+            await stage(host, now + (_elapsed_clock() - t0))
             if self.suspended or self.host != host:
                 return
 
@@ -651,9 +654,9 @@ class LumitronController(LumitronApiMixin):
             self._warn_once(f"unknown selection {want}", "Lumitron has no %r scene: the selection is not played", want)
             return
         if now - self._state_at > SWITCH_FRESH_S:
-            t1 = time.monotonic()
+            t1 = _elapsed_clock()
             ok = await self._poll(host, now)
-            now += time.monotonic() - t1
+            now += _elapsed_clock() - t1
             want = self.file.selection
             if (not ok or self.host != host or self.suspended or not self.panel or self._need_resume
                     or s.busy or not s.should_start(want, self.panel.get("scene"))):

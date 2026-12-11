@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import sys
 import unittest
 from unittest import mock
 
@@ -113,6 +114,7 @@ class OverlaySelectAndUiTab(PanelCase):
         code, _ = await self.http("POST", "/lumitron/select", {"overlay": "clock", "show": True})
         self.assertEqual(code, 409)
 
+    @unittest.skipIf(sys.platform == "win32", "systemd-run launcher (Linux); Windows path: test_desktop_app")
     async def test_ui_tab_argument_passed_to_qml6(self) -> None:
         calls: list[tuple[str, ...]] = []
 

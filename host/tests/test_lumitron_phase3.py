@@ -7,6 +7,7 @@ import asyncio
 import json
 import time
 import unittest
+from unittest import mock
 
 from test_lumitron_manager import PanelCase  # fake panel + controller helpers (no tests of its own)
 
@@ -17,6 +18,11 @@ from lumitron_host.lumitron_switch import SWITCH_TIMEOUT_S, Switcher
 
 class SwitchCase(PanelCase):
     async def start(self, **panel_cfg) -> None:
+        # The test clock is virtual (self.t): keep real time spent inside _step() out of it, or a slow runner
+        # (Windows loopback UDP, coarse timers) pushes the next poll past the next tick.
+        patcher = mock.patch("lumitron_host.lumitron._elapsed_clock", lambda: 0.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         cfg = {"selection": {"scene": "forest"}, **panel_cfg}
         self.ctl = self.controller({"presence": "present"}, panel_cfg=cfg)
         self.t = await self.ready(self.ctl)

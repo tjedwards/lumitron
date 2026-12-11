@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,6 +95,7 @@ class Cli(unittest.TestCase):
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             p.parse_args(["share", "encode", "x.png", "--size", "99x2"])
 
+    @unittest.skipIf(sys.platform == "win32", "XDG .desktop handler (Linux); POSIX paths")
     def test_handler_entry(self):
         with tempfile.TemporaryDirectory() as td, mock.patch("shutil.which", return_value=None):
             msg = share_cmd.register_handler(Path(td), Path("/home/u/.local/bin/lumitron"))

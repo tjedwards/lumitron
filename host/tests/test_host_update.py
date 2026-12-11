@@ -320,7 +320,10 @@ class ApplyTests(unittest.TestCase):
         self.dir.mkdir(parents=True)
         real = Path(self.tmp.name) / "real.exe"
         real.write_bytes(INSTALLER)
-        os.symlink(real, self.dir / "Lumitron-Setup-0.5.0.exe")
+        try:
+            os.symlink(real, self.dir / "Lumitron-Setup-0.5.0.exe")
+        except OSError as e:  # Windows without Developer Mode / elevation
+            self.skipTest(f"symlinks unavailable: {e}")
         with self.assertRaises(hu.UpdateError):
             hu.apply(info, user_confirmed=True, dest_dir=self.dir, opener=self.opener, launch=self.launched.append)
         self.assertEqual(self.launched, [])
