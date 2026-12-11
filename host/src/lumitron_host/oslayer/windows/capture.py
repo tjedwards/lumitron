@@ -54,7 +54,8 @@ class Win32ScreenCapture(ScreenCapture):
         else:
             import mss
 
-            self._sct = mss.mss()
+            # mss >= 10.2 names the class MSS (mss.mss is deprecated); older releases only have mss.mss
+            self._sct = (mss.MSS if hasattr(mss, "MSS") else mss.mss)()
 
     def _grab(self) -> tuple[int, int, bytes] | None:  # worker thread
         if self._sct is None or self.region is None:
