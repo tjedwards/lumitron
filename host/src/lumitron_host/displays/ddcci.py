@@ -143,8 +143,7 @@ class DDCWorker:
             thread.join(timeout_s)
             if thread.is_alive():
                 logger.warning("DDC worker %s did not stop within %.1fs (bus transaction hung)", self._name, timeout_s)
-        if thread is None:  # never started: nothing on the bus, just fail the waiters here
-            self._fail_all(WorkerStopped("DDC worker stopped"))
+        self._fail_all(WorkerStopped("DDC worker stopped"))  # also when a hung transaction outlived the join
 
     # ---- submit (asyncio side)
 

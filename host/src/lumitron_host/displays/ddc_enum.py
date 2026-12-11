@@ -320,8 +320,8 @@ def registry_key_from_device_path(path: str) -> str | None:
 
 # DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY -> connector prefix (stable across boots, unlike \\.\DISPLAYn)
 _OUTPUT_TECH = {0: "VGA", 1: "SVIDEO", 2: "COMPOSITE", 3: "COMPONENT", 4: "DVI", 5: "HDMI", 6: "LVDS",
-                8: "D_JPN", 9: "SDI", 10: "DP", 11: "eDP", 12: "UDI", 13: "UDI", 14: "Miracast",
-                15: "Indirect", 16: "Indirect", 0x80000000: "Internal"}
+                8: "D_JPN", 9: "SDI", 10: "DP", 11: "eDP", 12: "UDI", 13: "UDI", 14: "SDTV", 15: "Miracast",
+                16: "Indirect", 17: "Indirect", 0x80000000: "Internal"}
 EDID_IDS_VALID = 0x4  # DISPLAYCONFIG_TARGET_DEVICE_NAME_FLAGS.edidIdsValid
 
 
@@ -555,7 +555,8 @@ def _windows_opener(device_path: str) -> Callable[[], VCPTransport]:  # pragma: 
         _destroy_physical([h for lst in physical.values() for h, _d in lst])
         if keep is None:
             raise OSError(errno.ENODEV, f"monitor {device_path} is no longer attached")
-        return MonitorControlTransport(WindowsVCP(keep[0], keep[1]))  # WindowsVCP.__del__ destroys the handle
+        handle = 0 if keep[0] is None else keep[0]  # c_void_p fields read 0 as None
+        return MonitorControlTransport(WindowsVCP(handle, keep[1]))  # WindowsVCP.__del__ destroys the handle
 
     return open_
 

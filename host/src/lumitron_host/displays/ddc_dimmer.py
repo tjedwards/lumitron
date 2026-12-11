@@ -12,6 +12,8 @@ The daemon installs this only for backends that set `drives_desktop_brightness` 
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
 from typing import Any
 
@@ -19,6 +21,18 @@ from ..oslayer.base import DesktopDimmer
 from .base import Capability, Display
 
 logger = logging.getLogger("lumitron_host.displays.ddcci")
+
+
+def _serialized(fn):
+    """Daemon call sites fire dim/restore/preview from concurrent tasks (HUD drags every 60 ms, /park + /unpark):
+    one transition at a time, or a half-finished park clobbers normal_pct or outlives a restore (D2-diff #1)."""
+
+    @functools.wraps(fn)
+    async def wrapper(self, *a, **kw):
+        async with self._lock:
+            return await fn(self, *a, **kw)
+
+    return wrapper
 
 
 class DisplayBrightnessDimmer(DesktopDimmer):
@@ -35,6 +49,7 @@ class DisplayBrightnessDimmer(DesktopDimmer):
         # quantise to their own VCP range). None = not parked via DDC.
         self._parked_pct: int | None = None
         self._via_fallback = False
+        self._lock = asyncio.Lock()
 
     async def _read(self) -> int | None:
         try:
@@ -79,9 +94,10 @@ class DisplayBrightnessDimmer(DesktopDimmer):
     async def _software_dim(self) -> None:
         self.fallback.dim_percent = self.dim_percent
         await self.fallback.dim()
-        self._via_fallback = True
+        self._via_fallback = self.fallback.is_dimmed
         self.is_dimmed = self.fallback.is_dimmed
 
+    @_serialized
     async def dim(self) -> None:
         if self.is_dimmed:
             return
@@ -91,11 +107,13 @@ class DisplayBrightnessDimmer(DesktopDimmer):
         else:
             await self._software_dim()
 
+    @_serialized
     async def blackout(self) -> None:
         self.blacked_out = True
         self.is_dimmed = True
         await self.fallback.blackout()
 
+    @_serialized
     async def restore(self) -> None:
         self.blacked_out = False
         if self._via_fallback or self.fallback.blacked_out or self.fallback.is_dimmed:
@@ -115,6 +133,7 @@ class DisplayBrightnessDimmer(DesktopDimmer):
                     logger.warning("DDC restore failed: %s", e)
         self.is_dimmed = False
 
+    @_serialized
     async def set_dim_percent(self, percent: int) -> None:
         """Live HUD preview: the daemon may set `is_dimmed = True` itself and then call this, without dim()."""
         self.dim_percent = max(0, min(100, int(percent)))
@@ -124,6 +143,7 @@ class DisplayBrightnessDimmer(DesktopDimmer):
         if self.is_dimmed and not await self._park():
             await self._software_dim()
 
+    @_serialized
     async def set_brightness(self, percent: int) -> None:
         """Normal (unparked) level; while parked it only takes effect on restore()."""
         pct = max(0, min(100, int(percent)))
