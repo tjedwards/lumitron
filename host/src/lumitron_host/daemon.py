@@ -1667,7 +1667,7 @@ class LGC6Daemon:
         )
 
         logger.info(
-            "LG C6 daemon running (tv=%s, pc_input=%r, idle_off=%ds, corner=%s/%s)",
+            "Lumitron daemon running (tv=%s, pc_input=%r, idle_off=%ds, corner=%s/%s)",
             self.cfg.tv.ip,
             self.cfg.tv.pc_input or "any",
             self.cfg.power.idle_screen_off_s,
@@ -1679,14 +1679,16 @@ class LGC6Daemon:
         await self.shutdown()
 
     async def shutdown(self) -> None:
+        t0 = time.monotonic()
         try:
             await self._shutdown_steps()
         finally:
             # Always: releases the OS layer (Windows: a WM_ENDSESSION handler waits for this)
             await self.os.close()
+            logger.info("Lumitron daemon stopped (shutdown took %.1f s)", time.monotonic() - t0)
 
     async def _shutdown_steps(self) -> None:
-        logger.info("Shutting down LG C6 daemon...")
+        logger.info("Shutting down the Lumitron daemon...")
         # SIGTERM can beat PrepareForShutdown (or its delay lock may be missing): make sure
         # the panel is on the USB budget before the client goes away.
         if self.lumitron.started and not self.lumitron.suspended and await self._is_system_shutting_down():

@@ -79,6 +79,7 @@ class DaemonThread:
         """Ask the daemon to shut down (thread-safe, idempotent)."""
         if self.stop_requested_at is None:
             self.stop_requested_at = time.monotonic()
+            logger.info("Quit requested: stopping the Lumitron daemon")
         loop, daemon = self.loop, self.daemon
         if loop is None or daemon is None or loop.is_closed():
             return
@@ -272,6 +273,8 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
 
     def poll() -> None:
         if dt.should_quit():
+            if not dt.finished.is_set():
+                logger.warning("The daemon did not stop within %.0f s of Quit: quitting anyway", STOP_GRACE_S)
             timer.stop()
             tray_shown.clear()
             tray.hide()
