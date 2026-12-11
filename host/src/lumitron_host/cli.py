@@ -739,6 +739,9 @@ def build_parser() -> argparse.ArgumentParser:
     from . import share_cmd
 
     share_cmd.add_parser(sub)
+    from . import setup_cmd
+
+    setup_cmd.add_parser(sub)
 
     sub.add_parser("daemon", help="Run the unified background daemon")
     sub.add_parser("test-corner", help="Run a 3-second self-test of corner dimming and sleep inhibition")
@@ -797,6 +800,10 @@ def main(argv: list[str] | None = None) -> int:
             return _run_screen(cfg, args.action, args.value)
         if args.command == "lumitron":
             return asyncio.run(_run_lumitron(cfg, args))
+        if args.command == "setup":
+            from . import setup_cmd
+
+            return setup_cmd.run(cfg, args)
         if args.command == "share":
             from . import share_cmd
 

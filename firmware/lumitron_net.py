@@ -6,7 +6,7 @@ lumitron_net.py -- Async WiFi + NTP for the coordinator and scenes (never blocks
   await net.sync_time()         # async SNTP (no blocking ntptime.settime())
   asyncio.create_task(net.maintain())   # reconnect with backoff, NTP resync every 6 h
 
-Credentials from local_secrets.py (WIFI_SSID, WIFI_PASS). On desktop Python every
+Credentials from device.json "wifi" (devices.local_settings; legacy fallback: local_secrets.py). On desktop Python every
 call succeeds immediately (the OS already has the network and the clock).
 
 Only DNS (socket.getaddrinfo) can block briefly; it runs at boot and on resync.
@@ -25,15 +25,13 @@ except ImportError:
 
 from lumitron_run import sleep_ms, ticks_add, ticks_diff, ticks_ms
 
-try:
-    import local_secrets
-    WIFI_SSID = getattr(local_secrets, "WIFI_SSID", "")
-    WIFI_PASS = getattr(local_secrets, "WIFI_PASS", "")
-    NTP_HOST = getattr(local_secrets, "NTP_HOST", "pool.ntp.org")
-except ImportError:
-    WIFI_SSID = ""
-    WIFI_PASS = ""
-    NTP_HOST = "pool.ntp.org"
+import devices
+
+_S = devices.local_settings()
+WIFI_SSID = _S["wifi_ssid"]
+WIFI_PASS = _S["wifi_pass"]
+NTP_HOST = _S["ntp_host"]
+del _S
 
 CONNECT_TIMEOUT_MS = 12000
 NTP_TIMEOUT_MS = 2000
@@ -91,7 +89,7 @@ class Net:
         if not IS_MICROPYTHON:
             return True
         if not WIFI_SSID:
-            print("[net] WIFI_SSID not set in local_secrets.py")
+            print("[net] no Wi-Fi configured (device.json \"wifi\": run Set up panel)")
             return False
         if self.wlan.isconnected():
             if not self.connected:

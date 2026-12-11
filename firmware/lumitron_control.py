@@ -7,7 +7,7 @@ UDP 5007 -- discovery, state, commands, events (JSON datagrams < 1.4 KB)
               (unicast: the PC daemon already sweeps its /24 because broadcast
               replies are dropped by ufw; PROTO stays 1 for compatibility)
   Request:    {"id": 7, "cmd": "<name>", ...args, "token": "..."}   (token only if
-              CONTROL_TOKEN is set in local_secrets.py)
+              device.json has "control_token"; legacy: local_secrets.CONTROL_TOKEN)
   Reply:      {"id": 7, "v": 1, "ok": true, ...}  or  {"id": 7, "v": 1, "ok": false, "error": "..."}
   The full contract (and the proto skew rule) is protocol/PROTOCOL.md in the repo.
 
@@ -114,11 +114,9 @@ MAX_DATAGRAMS_PER_TICK = 8   # bounded UDP drain so a flood cannot starve render
 MAX_LEASE_S = 5 * 86400      # ticks_diff is safe up to ~6.2 days
 POLL_MS = 25
 
-try:
-    import local_secrets
-    TOKEN = getattr(local_secrets, "CONTROL_TOKEN", "")
-except ImportError:
-    TOKEN = ""
+import devices
+
+TOKEN = devices.local_settings()["token"]
 
 
 def _lease(req):

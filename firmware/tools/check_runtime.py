@@ -2501,6 +2501,70 @@ def check_device_json():
           "device.json: absent -> default profile and LED defaults")
 
 
+def check_device_settings():
+    """device.json provisioning keys (wifi / tz / control_token): validation, precedence over the legacy
+    local_secrets.py per key, and secrets never printed."""
+    import io
+    import json
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="lumitron_set_")
+
+    def put(name, obj):
+        p = os.path.join(tmp, name)
+        with open(p, "w") as f:
+            json.dump(obj, f)
+        return p
+
+    tok = "Abc_def-0123456789xyz"
+    full = put("full.json", {"wifi": {"ssid": "Home", "password": "hunter2hunter2"},
+                             "tz": {"offset_hours": 5.5, "us_dst": False}, "control_token": tok})
+    bad = put("bad.json", {"wifi": {"ssid": "x" * 33, "password": "SEKRETpw1"}, "tz": {"offset_hours": 15,
+                           "us_dst": True}, "control_token": "short-SEKRETtok"})
+    legacy = types.ModuleType("local_secrets")
+    legacy.WIFI_SSID, legacy.WIFI_PASS, legacy.CONTROL_TOKEN = "Old", "oldpassword", "legacy-token"
+    legacy.TIMEZONE_OFFSET_HOURS, legacy.USE_US_DST = -5, True
+    saved_mod = sys.modules.get("local_secrets")
+    real, buf = sys.stdout, io.StringIO()
+    sys.stdout = buf
+    try:
+        sys.modules["local_secrets"] = legacy
+        s_full = devices.local_settings(full)
+        s_bad = devices.local_settings(bad)          # every key invalid -> legacy values
+        s_none = devices.local_settings(os.path.join(tmp, "nope.json"))
+        partial = devices.local_settings(put("p.json", {"tz": {"offset_hours": -8, "us_dst": True}}))
+        sys.modules["local_secrets"] = None          # import fails -> defaults
+        s_default = devices.local_settings(os.path.join(tmp, "nope.json"))
+    finally:
+        sys.stdout = real
+        if saved_mod is None:
+            sys.modules.pop("local_secrets", None)
+        else:
+            sys.modules["local_secrets"] = saved_mod
+    printed = buf.getvalue()
+    check(s_full["wifi_ssid"] == "Home" and s_full["wifi_pass"] == "hunter2hunter2" and s_full["tz_hours"] == 5.5
+          and s_full["us_dst"] is False and s_full["token"] == tok, "device.json: wifi/tz/control_token read")
+    check((s_bad["wifi_ssid"], s_bad["wifi_pass"], s_bad["tz_hours"], s_bad["token"])
+          == ("Old", "oldpassword", -5, "legacy-token"), "device.json: invalid provisioning keys -> local_secrets")
+    check(s_none["wifi_ssid"] == "Old" and s_none["token"] == "legacy-token",
+          "device.json: missing -> one-time fallback to local_secrets.py")
+    check(partial["tz_hours"] == -8 and partial["wifi_ssid"] == "Old", "device.json: precedence is per key")
+    check((s_default["wifi_ssid"], s_default["token"], s_default["tz_hours"], s_default["us_dst"])
+          == ("", "", -6, True), "device.json: no file, no local_secrets -> defaults")
+    check("SEKRET" not in printed and "ignoring bad 'wifi'" in printed,
+          "device.json: bad wifi/token values are reported by key only, never printed")
+    v = devices._valid_device_value
+    check(v("wifi", {"ssid": "a", "password": ""}) and v("wifi", {"ssid": "a", "password": "12345678"})
+          and not v("wifi", {"ssid": "a", "password": "1234567"}) and not v("wifi", {"ssid": "", "password": ""})
+          and not v("wifi", {"ssid": "a", "password": "x" * 65}) and not v("wifi", "Home"),
+          "device.json: wifi validation (open / WPA2 8..64, SSID 1..32 bytes)")
+    check(v("tz", {"offset_hours": -3.5, "us_dst": False}) and v("tz", {"offset_hours": 14, "us_dst": False})
+          and not v("tz", {"offset_hours": 1.1, "us_dst": False}) and not v("tz", {"offset_hours": True,
+          "us_dst": False}) and not v("tz", {"offset_hours": 1}), "device.json: tz validation")
+    check(v("control_token", tok) and not v("control_token", "a" * 15) and not v("control_token", "bad token!" * 2),
+          "device.json: control_token validation")
+
+
 def check_protocol_fixtures():
     """Firmware replies match the golden wire fixtures in protocol/fixtures/ (key sets, ok/error/v)."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -2610,6 +2674,7 @@ if __name__ == "__main__":
     check_clock_scene_options()
     check_tcp_1a()
     check_device_json()
+    check_device_settings()
     check_protocol_fixtures()
     check_bundle_allowlist()
     check_ota()

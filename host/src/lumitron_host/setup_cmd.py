@@ -1,0 +1,187 @@
+"""``lumitron setup``: set up a panel over USB (Wi-Fi, timezone, LAN token) and pair this PC with it.
+
+    lumitron setup                      # interactive: pick the port and network, type the Wi-Fi password
+    lumitron setup --ssid Home          # password asked with a hidden prompt (never an argument)
+    lumitron setup --keep-wifi          # only timezone + token + pairing
+    lumitron setup --pair-only          # no USB: find the already set-up panel on the LAN and check the token
+    lumitron setup --list-ports
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import sys
+from typing import Any
+
+from . import panel_setup as ps
+from . import panel_usb
+
+
+def _tz(value: str) -> float:
+    try:
+        h = float(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("an offset in hours, e.g. -6 or 5.5") from e
+    why = ps.check_tz(h, False)
+    if why:
+        raise argparse.ArgumentTypeError(why)
+    return h
+
+
+def add_parser(sub: Any) -> None:
+    p = sub.add_parser("setup", help="Set up a panel over USB (Wi-Fi, timezone) and pair this PC with it")
+    p.add_argument("--port", help="Serial port (/dev/ttyACM0, COM5); default: the one Lumitron board plugged in")
+    p.add_argument("--list-ports", action="store_true", help="List USB serial ports and exit")
+    p.add_argument("--ssid", help="Wi-Fi network name (the password is asked for, hidden)")
+    p.add_argument("--keep-wifi", action="store_true", help="Leave the panel's Wi-Fi as it is")
+    p.add_argument("--no-wifi-test", action="store_true", help="Save without first trying the network on the panel")
+    p.add_argument("--tz-offset", type=_tz, help="Standard-time UTC offset in hours (default: this PC's)")
+    dst = p.add_mutually_exclusive_group()
+    dst.add_argument("--us-dst", dest="us_dst", action="store_true", default=None,
+                     help="Follow US daylight saving rules")
+    dst.add_argument("--no-us-dst", dest="us_dst", action="store_false", help="No daylight saving")
+    p.add_argument("--pair-only", action="store_true", help="Only find the panel on the LAN and check the token")
+    p.add_argument("--timeout", type=float, default=ps.FIND_TIMEOUT_S, help=argparse.SUPPRESS)
+
+
+def _progress(step: str, state: str, detail: str) -> None:
+    if state == "running":
+        return
+    mark = {"done": "ok  ", "skipped": "--  ", "failed": "FAIL"}.get(state, state)
+    print(f"  {mark} {step:<8} {detail}", flush=True)
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    try:
+        v = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
+    except EOFError:
+        v = ""
+    return v or default
+
+
+def _choose_port(args: argparse.Namespace) -> str | None:
+    if args.port:
+        return args.port
+    ports = panel_usb.find_ports()
+    one = panel_usb.pick_port(ports)
+    if one is not None:
+        print(f"Panel port: {one.device} ({one.description})")
+        return one.device
+    if not ports:
+        print("No USB serial port found. Plug the panel into this PC with a USB data cable "
+              "(some cables only carry power) and try again.", file=sys.stderr)
+        return None
+    for i, p in enumerate(ports, 1):
+        print(f"  {i}. {p.device}  {p.description}{'  (Lumitron/ESP32)' if p.espressif else ''}")
+    pick = _ask("Which port")
+    if pick.isdigit() and 1 <= int(pick) <= len(ports):
+        return ports[int(pick) - 1].device
+    return pick or None
+
+
+def _fmt_tz(tz: tuple[float, bool]) -> str:
+    h = tz[0]
+    sign = "+" if h >= 0 else "-"
+    hh, mm = int(abs(h)), int(round((abs(h) % 1) * 60))
+    return f"UTC{sign}{hh}{f':{mm:02d}' if mm else ''}{' with US daylight saving' if tz[1] else ''}"
+
+
+def _pick_network(nets: list[dict[str, Any]], current: str) -> tuple[str, bool]:
+    """(ssid, secure)"""
+    if nets:
+        print("Networks the panel can see (2.4 GHz):")
+        for i, n in enumerate(nets, 1):
+            print(f"  {i:2}. {n['ssid']}  ({n['rssi']} dBm{'' if n['secure'] else ', open'})")
+    while True:
+        v = _ask("Network number or name", current)
+        if v.isdigit() and nets and 1 <= int(v) <= len(nets):
+            n = nets[int(v) - 1]
+            return n["ssid"], bool(n["secure"])
+        if v:
+            known = next((n for n in nets if n["ssid"] == v), None)
+            return v, bool(known["secure"]) if known else True
+
+
+def run(cfg: Any, args: argparse.Namespace) -> int:
+    from .lumitron_config import LUMITRON_CONFIG_PATH, ConfigUnreadable, load_lumitron_file
+
+    if args.list_ports:
+        ports = panel_usb.find_ports()
+        for p in ports:
+            print(f"{p.device}  {p.description}{'  (Lumitron/ESP32)' if p.espressif else ''}")
+        if not ports:
+            print("No USB serial ports.")
+        return 0
+
+    if args.pair_only:
+        pc = load_lumitron_file().pc
+        if not pc.device_id or not pc.token:
+            print("This PC has no panel pairing yet: run `lumitron setup` with the panel on USB.", file=sys.stderr)
+            return 1
+        print(f"Looking for panel {pc.device_id} on the network...")
+        host = asyncio.run(ps.pair_only(pc.device_id, pc.token, _progress, args.timeout))
+        return 0 if host else 1
+
+    port = _choose_port(args)
+    if not port:
+        return 1
+    ssid: str | None = None
+    password: str | None = None
+    try:
+        if args.keep_wifi:
+            info = ps.probe(port, scan=False)["board"]
+        else:
+            print("Asking the panel what it sees (its lights pause for a moment)...")
+            got = ps.probe(port, scan=args.ssid is None)
+            info = got["board"]
+    except panel_usb.PanelUsbError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    print(f"Panel {info.get('device_id')}: firmware {info.get('version')}, MicroPython {info.get('micropython')}"
+          f"{', Wi-Fi ' + repr(info['wifi_ssid']) if info.get('wifi_ssid') else ', no Wi-Fi yet'}")
+    if not info.get("supports_setup"):
+        print("This panel's firmware predates USB setup: let it update first.", file=sys.stderr)
+        return 1
+    if not args.keep_wifi:
+        if args.ssid is not None:
+            ssid, secure = args.ssid, True
+        else:
+            ssid, secure = _pick_network(got["networks"], str(info.get("wifi_ssid") or ""))
+        password = getpass.getpass(f"Password for {ssid!r}{' (Enter for an open network)' if not secure else ''}: ")
+        why = ps.check_wifi(ssid, password)
+        if why:
+            print(f"Error: {why}", file=sys.stderr)
+            return 1
+    tz_def = ps.default_tz()
+    if isinstance(info.get("tz"), dict) and args.tz_offset is None and args.us_dst is None:
+        tz_def = (info["tz"].get("offset_hours", tz_def[0]), bool(info["tz"].get("us_dst", tz_def[1])))
+    tz = (args.tz_offset if args.tz_offset is not None else tz_def[0],
+          args.us_dst if args.us_dst is not None else tz_def[1])
+    if args.tz_offset is None and args.us_dst is None and sys.stdin.isatty():
+        v = _ask(f"Timezone {_fmt_tz(tz)} -- Enter to keep, or an offset like -5 or 5.5")
+        if v and v != _fmt_tz(tz):
+            try:
+                tz = (_tz(v), _ask("US daylight saving? (y/n)", "y" if tz[1] else "n").lower().startswith("y"))
+            except argparse.ArgumentTypeError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 1
+
+    async def save(device_id: str, token: str) -> None:
+        try:
+            ps.save_pairing_file(LUMITRON_CONFIG_PATH, device_id, token)
+        except ConfigUnreadable as e:
+            raise ps.SetupError(f"{e}: fix lumitron.json by hand first") from e
+
+    req = ps.SetupRequest(port, ssid, password, tz, test_wifi=not args.no_wifi_test)
+    print(f"Setting up the panel ({_fmt_tz(tz)}):")
+    try:
+        res = asyncio.run(ps.run_setup(req, _progress, save, find_timeout=args.timeout))
+    except ps.SetupError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    finally:
+        req.password = None
+    print(res.message)
+    return 0 if res.paired else 1

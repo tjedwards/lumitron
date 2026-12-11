@@ -1058,6 +1058,11 @@ class LGC6Daemon:
                 status = HTTP_STATUS[400]
                 body = (json.dumps({"error": bad_body}) + "\n").encode("utf-8")
                 ctype = "application/json"
+            elif path.startswith("/lumitron/setup/"):  # "Set up panel" over USB (panel_setup.py)
+                code, payload = await self._setup_service().http(method, path, req_body, headers)
+                status = HTTP_STATUS.get(code, f"{code} Error")
+                body = (json.dumps(payload) + "\n").encode("utf-8")
+                ctype = "application/json"
             elif path.startswith("/lumitron/"):
                 code, payload = await self._lumitron_http(method, path, req_body)
                 status = HTTP_STATUS.get(code, f"{code} Error")
@@ -1357,6 +1362,15 @@ class LGC6Daemon:
                 await writer.wait_closed()
             except Exception:
                 pass
+
+    def _setup_service(self) -> Any:
+        svc = getattr(self, "_setup_svc", None)
+        if svc is None:
+            from .panel_setup import SetupService
+
+            b = self.lumitron
+            svc = self._setup_svc = SetupService(b.save_pairing, lambda: (b.pc.device_id, b.pc.token))
+        return svc
 
     # --- Lumitron HTTP API (/lumitron/*) ---
     async def _lumitron_http(self, method: str, path: str, raw: bytes) -> tuple[int, dict[str, Any]]:

@@ -11,6 +11,7 @@ requires-python = ">=3.12"
 dependencies = [
     "dbus-fast>=5.2.0; sys_platform == \"linux\"",
     "platformdirs>=4.2; sys_platform == \"win32\"",
+    "pyserial>=3.5",  # "Set up panel" over USB (panel_usb.py, imported lazily)
     "websockets>=17.4",
 ]
 
