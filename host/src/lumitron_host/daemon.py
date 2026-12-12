@@ -1083,8 +1083,10 @@ class LGC6Daemon:
                 self._wake_from_corner_standby("corner_unpark")
         if self.panel_off_by_daemon and self.panel_off_reason == "corner":
             await self._turn_panel_on("corner")
+        # Leaving the corner always lifts the dim, even onto the HUD card (it sits at the corner, so the pointer
+        # usually leaves across it): a hold only keeps the HUD open. The dim slider previews through /config.
+        await self.display_mgr.restore()
         if not self.popup_held:
-            await self.display_mgr.restore()
             self._schedule_popup_hide(1.2)
         if self.inhibitor:
             await self.inhibitor.uninhibit()
@@ -1189,6 +1191,8 @@ class LGC6Daemon:
                 # Hold and release race on separate connections: a hold overtaken by its release must not pin
                 # the dim on after the pointer has gone, so one older than the newest seen changes nothing.
                 stale = seq is not None and seq <= self._popup_hold_seq
+                logger.debug("HUD hold=%d seq=%s%s (parked=%s, dimmed=%s)", hold_val, seq, " STALE" if stale else "",
+                             self.corner_parked, self.display_mgr.is_dimmed)
                 if seq is not None and not stale:
                     self._popup_hold_seq = seq
                 if not stale:

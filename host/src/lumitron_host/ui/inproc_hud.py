@@ -22,9 +22,18 @@ logger = logging.getLogger("lumitron_host.ui")
 
 def create_hud_host(parent: Any = None) -> Any:
     """An in-process HUD host, or None if the QML does not load (the daemon then launches a process)."""
-    from PySide6.QtCore import QObject, Qt, QUrl, Signal, Slot
+    from PySide6.QtCore import QObject, QPointF, Qt, QUrl, Signal, Slot
+    from PySide6.QtGui import QCursor
     from PySide6.QtQml import QQmlComponent, QQmlEngine
     from PySide6.QtQuickControls2 import QQuickStyle
+
+    class HudCursor(QObject):
+        """``hudCursor.pos()`` in QML: the pointer's global position. Hover tracking misses the pointer leaving
+        a window it appeared under, so the HUD checks where the pointer really is (CornerHud.qml hoverCheck)."""
+
+        @Slot(result=QPointF)
+        def pos(self) -> QPointF:
+            return QPointF(QCursor.pos())
 
     class InProcessHud(QObject):
         _show_req = Signal(str, int)
@@ -34,6 +43,8 @@ def create_hud_host(parent: Any = None) -> Any:
             super().__init__(parent)
             QQuickStyle.setStyle("Basic")   # as pyside_host: native styles refuse the customised controls
             self._engine = QQmlEngine(self)
+            self._cursor = HudCursor(self)
+            self._engine.rootContext().setContextProperty("hudCursor", self._cursor)
             self._component = QQmlComponent(self._engine, QUrl.fromLocalFile(str(window_path("corner", "pyside"))),
                                             QQmlComponent.CompilationMode.PreferSynchronous, self)
             self._win: Any = None

@@ -120,7 +120,12 @@ class UnparkGrace(unittest.IsolatedAsyncioTestCase):
         d._standby_at = time.monotonic() - standby_age_s
         d._standby_watch_task = None
         d.panel_off_by_daemon = False
-        d.popup_held = True  # skip the display restore / popup path
+        d.popup_held = True  # skip the popup-hide path
+
+        async def restore():
+            return None
+
+        d.display_mgr = SimpleNamespace(restore=restore)  # unpark always lifts the dim
         d.inhibitor = None
         d._update_away_timestamp = lambda: None
         woken: list[str] = []

@@ -67,6 +67,23 @@ class ParkUnparkRace(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(d.display_mgr.is_dimmed)
 
 
+class UnparkOntoTheHud(unittest.IsolatedAsyncioTestCase):
+    async def test_unpark_over_the_card_lifts_the_dim_but_keeps_the_hud(self) -> None:
+        d = bare_daemon()
+        hides: list[float] = []
+        d._schedule_popup_hide = lambda delay_s=1.2: hides.append(delay_s)
+
+        async def show_popup() -> None:
+            return None
+
+        d._show_corner_popup = show_popup
+        await d._on_corner_park()
+        d.popup_held = True  # the pointer leaves the corner across the HUD card
+        await d._on_corner_unpark()
+        self.assertFalse(d.display_mgr.is_dimmed)
+        self.assertEqual(hides, [])  # held: the HUD stays open
+
+
 class PopupHoldOrder(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.d = bare_daemon()

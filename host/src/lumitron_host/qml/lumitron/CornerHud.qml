@@ -702,6 +702,25 @@ Window {
             }
         }
 
+        // Hover tracking can miss the pointer leaving a window that appeared under it (the HUD opens beneath
+        // the parked pointer): the HUD then keeps its hold, and the dim, after the pointer is gone. Where the
+        // host lends the pointer position (in-process HUD on Windows: hudCursor), keep `hovered` in step with it.
+        Timer {
+            id: hoverCheck
+            interval: 150
+            repeat: true
+            running: typeof hudCursor !== "undefined" && card.visible
+            onTriggered: {
+                var g = hudCursor.pos();
+                var p = card.mapFromGlobal(g.x, g.y);
+                var inside = p.x >= 0 && p.y >= 0 && p.x < card.width && p.y < card.height;
+                if (inside !== win.hovered) {
+                    win.hovered = inside;
+                    win.updateHold();
+                }
+            }
+        }
+
         NumberAnimation {
             id: fadeAnim
             target: card
