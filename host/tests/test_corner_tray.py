@@ -188,6 +188,7 @@ class Win32Uninstall(unittest.TestCase):
         self.assertIsNone(hc._thread)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "KDE/KWin (dbus_fast) is Linux only")
 class KWinScript(unittest.TestCase):
     def test_install_reloads_and_uninstall_unloads(self):
         from lumitron_host.oslayer.linux import kde

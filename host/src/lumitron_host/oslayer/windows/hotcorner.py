@@ -86,6 +86,7 @@ class Win32HotCorner(HotCorner):
         if self._notify is None:
             self._notify = http_notify(cfg.http_port)
         if self._thread is not None and self._thread.is_alive():
+            logger.info("Hot corner: now watching the %s corner", cfg.position)
             return
         self._stop = threading.Event()   # its own: an old thread still in a slow notify stays stopped
         self._thread = threading.Thread(target=self._run, args=(self._stop,), name="lumitron-hot-corner",

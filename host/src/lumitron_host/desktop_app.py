@@ -193,7 +193,8 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
     if prepare is not None:
         prepare()  # Windows: AppUserModelID for toasts, before any window exists
 
-    app = QApplication([sys.argv[0] if sys.argv else "lumitron"])
+    # reuse one left by an earlier caller (tests): a second QApplication raises
+    app = QApplication.instance() or QApplication([sys.argv[0] if sys.argv else "lumitron"])
     app.setApplicationName("Lumitron")
     app.setQuitOnLastWindowClosed(False)
 
