@@ -25,7 +25,7 @@ from typing import Any, Protocol
 logger = logging.getLogger("lumitron_host.tray")
 
 BRAND_DIR = Path(__file__).resolve().parent / "lumitron_assets" / "brand"
-# lumitron-<n>.png (tools/render_brand.sh): <= 32 px are the simplified tray drawing, larger the full logo
+# lumitron-<n>.png, rendered from brand/lumitron.svg by tools/render_brand.sh
 ICON_SIZES = (16, 22, 24, 32, 48, 64, 128, 256)
 TOOLTIP = "Lumitron"
 # config.CORNER_POSITIONS + "none", in the Settings tab's order (config.py is not imported: it pulls in oslayer)

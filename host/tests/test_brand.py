@@ -22,7 +22,7 @@ class BrandAssets(unittest.TestCase):
     def test_every_size_is_rendered(self):
         for n in tray_menu.ICON_SIZES:
             self.assertTrue((tray_menu.BRAND_DIR / f"lumitron-{n}.png").exists(), n)
-        for name in ("lumitron.svg", "lumitron-tray.svg", "lumitron.ico"):
+        for name in ("lumitron.svg", "lumitron.ico"):
             self.assertTrue((tray_menu.BRAND_DIR / name).exists(), name)
 
     def test_app_icon_holds_every_size(self):
