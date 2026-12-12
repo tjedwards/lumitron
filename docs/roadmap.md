@@ -277,8 +277,15 @@ Wave D (`oslayer/windows/`, ctypes, no pywin32):
   raise by caption + owning PID; capture adapter (`mss`, per-monitor DPI v2).
 - The app (`desktop_app.py`, `Lumitron.exe`): tray + daemon thread; quits whenever the daemon stops (tray
   Quit, "Update now", session end) and exits hard so the installer's mutex wait ends with the process.
-- Not yet: the screen-mirror worker on top of `ScreenCapture` (the Linux worker is GStreamer), the mouse scene
-  (Raw Input), the hot-corner flyout; audio and Bluetooth stay hidden.
+- Mouse scene: Raw Input on the hidden window (`rawmouse.py`); the UDP half is shared with Linux
+  (`oslayer/pointer_udp.py`).
+- Screen mirror: `oslayer/windows/screen_worker.py` runs the shared `MirrorCore` (`screen_worker.py`) over GDI grabs
+  (`mss`) of the box's neighbourhood on the primary monitor (a whole 4K grab is ~70 ms); `Lumitron.exe
+  --screen-worker` when frozen; numpy is a Windows dependency. Large boxes drop to ~15 fps: DXGI desktop duplication
+  would lift that. Single (primary) monitor only.
+- Both stream only to the paired panel (device id verified by the controller): the mouse and screen scenes' `BPONG`
+  replies carry no device id, so discovery alone also reached other PCs' panels.
+- Not yet: the hot-corner flyout; audio and Bluetooth stay hidden.
 
 ## 9. Provisioning a gifted panel
 

@@ -463,6 +463,12 @@ class LGC6Daemon:
         self.mouse_tracker.set_scope(self._mouse_scope if want else None)
         await self.mouse_tracker.set_enabled(want)
 
+    def _screen_scope(self) -> set[str] | None:
+        """The screen mirror streams to the paired panel only (none while it is lost); unpaired: LAN discovery."""
+        if not self.lumitron.pc.enabled:
+            return None
+        return self._mouse_scope()
+
     def _mouse_scope(self) -> set[str]:
         host = self.lumitron.host
         return {host} if host else set()
@@ -1663,6 +1669,7 @@ class LGC6Daemon:
 
         # Mouse streaming follows the `mouse` scene selection (the controller calls this on changes)
         self.lumitron.on_mouse_want = self._set_mouse_streaming
+        self.screen_mirror.scope = self._screen_scope
 
         # If a previous daemon died mid-selection, give Dim Inactive back
         await self.screen_mirror.restore_dim(force=True)

@@ -22,6 +22,11 @@ restore token) -> pipewiresrc -> appsink. Whole frames are mapped and cropped in
 numpy so the box can move over a static screen without waiting for damage.
 
 Wire format: Lumitron Screen Protocol v1 (see lumitron/demo_screenshot.py).
+
+``MirrorCore`` is everything but the capture and the event loop (sampling, encoding, panels, modes), so the
+Windows worker (``oslayer/windows/screen_worker.py``: GDI grabs of the box's neighbourhood, a plain thread loop)
+shares it. ``{"cmd": "scope", "hosts": [ip, ...] | null}`` limits streaming to the paired panel: a screen-scene
+``BPONG S`` carries no device id, so discovery alone also finds other PCs' panels.
 """
 
 from __future__ import annotations
@@ -34,13 +39,16 @@ import sys
 import time
 from pathlib import Path
 
-import gi
+import numpy as np
 
-gi.require_version("Gst", "1.0")
-gi.require_version("GstVideo", "1.0")
-from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
+try:  # Linux capture only: the portable MirrorCore (and the Windows worker on top of it) needs just numpy
+    import gi
 
-import numpy as np  # noqa: E402
+    gi.require_version("Gst", "1.0")
+    gi.require_version("GstVideo", "1.0")
+    from gi.repository import Gio, GLib, Gst, GstVideo
+except (ImportError, ValueError):
+    Gio = GLib = Gst = GstVideo = None
 
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -528,31 +536,30 @@ class Peer:
 # =============================================================================
 # Worker
 # =============================================================================
-class ScreenWorker:
-    def __init__(self, port: int, target: str, fps: int, send_localhost: bool, token_path: Path):
+class MirrorCore:
+    """The platform-free half of the worker. Subclasses supply the capture (``capture_start``,
+    ``_teardown_capture``, ``_pull_frame`` filling ``frame``), the loop (``_stop_loop``, ``_schedule_sweep``) and
+    LAN neighbour hints."""
+
+    def __init__(self, port: int, target: str, fps: int, send_localhost: bool,
+                 neighbour_ips=None, token_path: Path | None = None):
         self.port = port
         self.target = (target or "").strip()
         self.fps = max(5, min(60, fps))
         self.send_localhost = send_localhost
         self.token_path = token_path
-        self.loop = GLib.MainLoop()
+        self._neighbour_ips = neighbour_ips or _arp_peers
 
         # Capture state
-        self.bus: Gio.DBusConnection | None = None
-        self.session_handle: str | None = None
-        self.pipeline: Gst.Pipeline | None = None
-        self.appsink = None
-        self.pw_fd: int | None = None
         self.capture_state = "stopped"
         self.frame: np.ndarray | None = None        # (H, W, 4) uint8 view of last frame bytes
+        self.frame_origin = (0, 0)                  # where frame[0, 0] sits in stream px (Windows grabs a part)
         self.frame_rgb_idx = (2, 1, 0)
         self.frame_ts = 0.0
         self.frame_gen = 0
         self.stream_pos: tuple[float, float] | None = None    # logical px (region / monitor offset)
         self.stream_size: tuple[float, float] | None = None   # logical px
-        self._req_counter = 0
         self._geometry_reported = False
-        self._signal_ids: list[int] = []
 
         # Selection & output state
         self.rect = None                            # (x, y, w, h, sw, sh, lw, lh); physical px + logical screen size
@@ -581,6 +588,7 @@ class ScreenWorker:
             pass
         self.sock.bind(("0.0.0.0", 0))
         self.peers: dict[str, Peer] = {}
+        self.scope: set[str] | None = None          # None: LAN discovery; else only these panels (+ localhost)
         self._last_probe = 0.0
         self._last_sweep = 0.0
         self._sweep_iter = None
@@ -595,38 +603,53 @@ class ScreenWorker:
         self._stats_frames = 0
         self._stdin_buf = b""
 
-    # ------------------------------------------------------------------ main loop
-    def run(self) -> None:
-        GLib.io_add_watch(GLib.IOChannel.unix_new(sys.stdin.fileno()), GLib.PRIORITY_DEFAULT,
-                          GLib.IOCondition.IN | GLib.IOCondition.HUP, self._on_stdin)
-        GLib.io_add_watch(GLib.IOChannel.unix_new(self.sock.fileno()), GLib.PRIORITY_DEFAULT,
-                          GLib.IOCondition.IN, self._on_udp)
-        GLib.timeout_add(max(5, int(1000 / self.fps)), self._tick)
-        GLib.timeout_add(250, self._housekeeping)
-        self._probe(force=True)
-        self.loop.run()
+    # ------------------------------------------------------------------ loop / capture hooks
+    def capture_start(self) -> None:
+        raise NotImplementedError
+
+    def _teardown_capture(self) -> None:
+        raise NotImplementedError
+
+    def _pull_frame(self) -> bool:
+        raise NotImplementedError
+
+    def _stop_loop(self) -> None:
+        raise NotImplementedError
+
+    def _schedule_sweep(self, step) -> None:
+        """Call ``step()`` every ~15 ms until it returns False."""
+        raise NotImplementedError
 
     def quit(self) -> None:
         self.capture_stop()
-        self.loop.quit()
+        self._stop_loop()
 
-    def _on_stdin(self, _ch, cond) -> bool:
-        try:
-            chunk = os.read(sys.stdin.fileno(), 65536)
-        except OSError:
-            chunk = b""
-        if not chunk:
-            self.quit()
-            return False
-        self._stdin_buf += chunk
-        while b"\n" in self._stdin_buf:
-            line, self._stdin_buf = self._stdin_buf.split(b"\n", 1)
-            if line.strip():
-                try:
-                    self._handle(json.loads(line))
-                except Exception as e:  # keep the worker alive on bad input
-                    log(f"command error: {e!r}")
-        return True
+    # ------------------------------------------------------------------ commands
+    def _on_command_line(self, line: bytes) -> None:
+        if line.strip():
+            try:
+                self._handle(json.loads(line))
+            except Exception as e:  # keep the worker alive on bad input
+                log(f"command error: {e!r}")
+
+    def _allowed(self, ip: str) -> bool:
+        return self.scope is None or ip in self.scope or ip == "127.0.0.1"
+
+    def _set_scope(self, hosts) -> None:
+        scope = None if hosts is None else {str(h) for h in hosts if h}
+        if scope == self.scope:
+            return
+        self.scope = scope
+        dropped = [ip for ip in self.peers if not self._allowed(ip)]
+        for ip in dropped:
+            del self.peers[ip]
+        log(f"scope {sorted(scope) if scope is not None else 'LAN discovery'}"
+            + (f"; dropped {', '.join(dropped)}" if dropped else ""))
+        if dropped:
+            self._rendered_key = None
+            emit("peers", peers=[p.info() for p in self.peers.values()])
+        if self.capture_state != "stopped" or self.peers:
+            self._probe(force=True)
 
     def _handle(self, msg: dict) -> None:
         cmd = msg.get("cmd")
@@ -656,6 +679,8 @@ class ScreenWorker:
             self.capture_stop()
         elif cmd == "dump":
             self._dump(str(msg.get("path", "/tmp/lumitron-screen-dump.ppm")))
+        elif cmd == "scope":
+            self._set_scope(msg.get("hosts"))
         elif cmd == "quit":
             self.quit()
 
@@ -675,7 +700,8 @@ class ScreenWorker:
             return
         self._geometry_reported = True
         try:
-            self.token_path.unlink()
+            if self.token_path is not None:
+                self.token_path.unlink()
         except OSError:
             pass
         log(f"shared area {zw:.0f}x{zh:.0f} != screen {lw:.0f}x{lh:.0f} with no position; need a full-screen share")
@@ -713,6 +739,367 @@ class ScreenWorker:
         elif mode in ("preview", "stream", "idle"):
             self.mode = mode
         self._rendered_key = None
+
+
+    # ------------------------------------------------------------------ capture
+    def _capture_failed(self, why: str) -> None:
+        log(f"capture failed: {why}")
+        self._teardown_capture()
+        emit("capture", state="failed", error=why)
+
+    def capture_stop(self) -> None:
+        was = self.capture_state
+        self._teardown_capture()
+        if was != "stopped":
+            emit("capture", state="stopped")
+
+    def _fw(self) -> int:
+        return 0 if self.frame is None else int(self.frame.shape[1])
+
+    def _fh(self) -> int:
+        return 0 if self.frame is None else int(self.frame.shape[0])
+
+
+    # ------------------------------------------------------------------ frames
+    def _render_outputs(self) -> bool:
+        """Resample the current rect for each distinct panel size. Returns True if anything changed."""
+        if self.frame is None or self.rect is None:
+            return False
+        key = (self.frame_gen, self.params_gen, tuple(sorted({(p.cols, p.rows) for p in self.peers.values()})))
+        if key == self._rendered_key:
+            return False
+        self._rendered_key = key
+        fw, fh = self._fw(), self._fh()
+        x, y, w, h, sw, sh, lw, lh = self.rect
+        if lw > 0 and lh > 0 and sw > 0 and sh > 0 and self.stream_size:
+            # Overlay physical px -> desktop logical px -> stream px (handles region/window shares)
+            px, py = self.stream_pos or (0.0, 0.0)
+            zw, zh = self.stream_size
+            kx = (lw / sw) * (fw / zw)
+            ky = (lh / sh) * (fh / zh)
+            x, y = (x * lw / sw - px) * (fw / zw), (y * lh / sh - py) * (fh / zh)
+            w, h = w * kx, h * ky
+        else:
+            sx = fw / sw if sw > 0 else 1.0
+            sy = fh / sh if sh > 0 else 1.0
+            x, y, w, h = x * sx, y * sy, w * sx, h * sy
+        changed = False
+        grid = self._update_grid(x, y, w, h) if self.sampler in PIXEL_SAMPLERS else None
+        sizes = {(p.cols, p.rows) for p in self.peers.values() if p.alive}
+        for cols, rows in sizes:
+            cx, cy, cw, ch = cover_rect(x, y, w, h, cols, rows)
+            iw = max(1, int(round(cw)))
+            ih = max(1, int(round(ch)))
+            ix = int(round(cx))
+            iy = int(round(cy))
+            if (ix, iy, iw, ih) != self.last_crop or self._log_next_crop:
+                if self._log_next_crop:
+                    log(f"crop after mode change ({self.mode}): {(ix, iy, iw, ih)} was {self.last_crop}")
+                    self._log_next_crop = False
+                self.last_crop = (ix, iy, iw, ih)
+            if grid is not None:
+                img = sample_pixel_grid(self._crop_padded, cx, cy, cw, ch, cols, rows, grid,
+                                        outline=self.sampler == "outline")
+            else:
+                img = sample_region(self._crop_padded(ix, iy, iw, ih), cols, rows, self.sampler)
+            out = apply_contrast(img, self.contrast).tobytes()
+            if self.outputs.get((cols, rows)) != out:
+                self.outputs[(cols, rows)] = out
+                changed = True
+        return changed
+
+    def _update_grid(self, x: float, y: float, w: float, h: float):
+        """
+        Detect the pixel-art grid around the box (stream px). Re-run when the box moves to
+        new content, or at most twice a second for changing frames. Small pitch jitter keeps
+        the previous pitch so the selector's snapping doesn't wobble.
+        """
+        now = time.monotonic()
+        key = (int((x + w / 2) // 16), int((y + h / 2) // 16), int(w // 16))
+        if key == self._grid_key and now - self._grid_t < 0.5:
+            return self.grid
+        if key == self._grid_key and self.frame_gen == self._grid_frame:
+            return self.grid
+        self._grid_key, self._grid_t, self._grid_frame = key, now, self.frame_gen
+        fw, fh = self._fw(), self._fh()
+        side_w = int(min(fw, max(GRID_WINDOW, min(GRID_WINDOW_MAX, w * 1.25))))
+        side_h = int(min(fh, max(GRID_WINDOW, min(GRID_WINDOW_MAX, h * 1.25))))
+        wx = int(max(0, min(fw - side_w, x + w / 2 - side_w / 2)))
+        wy = int(max(0, min(fh - side_h, y + h / 2 - side_h / 2)))
+        g = detect_grid(self._crop_padded(wx, wy, side_w, side_h))
+        if g is None:
+            self.grid = None
+        else:
+            p = g[0]
+            if self.grid is not None and abs(p - self.grid[0]) / self.grid[0] < 0.015:
+                p = self.grid[0]
+            self.grid = (p, (g[1] + wx) % p, (g[2] + wy) % p, g[3])
+        sent = None if self.grid is None else tuple(round(float(v), n) for v, n in zip(self.grid[:3], (3, 2, 2)))
+        if sent != self._grid_sent:
+            self._grid_sent = sent
+            if self.grid is None:
+                emit("grid", pitch=0)
+            else:
+                emit("grid", pitch=sent[0], phase=[sent[1], sent[2]], score=round(float(self.grid[3]), 2))
+        return self.grid
+
+    def _dump(self, path: str) -> None:
+        if self.frame is None:
+            log("dump: no frame yet")
+            return
+        img = np.ascontiguousarray(self.frame[..., list(self.frame_rgb_idx)])
+        if self.last_crop is not None:
+            ix, iy, iw, ih = self.last_crop
+            fh, fw = img.shape[:2]
+            for (x0, y0, x1, y1) in ((ix - 3, iy - 3, ix + iw + 3, iy - 2), (ix - 3, iy + ih + 2, ix + iw + 3, iy + ih + 3),
+                                     (ix - 3, iy - 3, ix - 2, iy + ih + 3), (ix + iw + 2, iy - 3, ix + iw + 3, iy + ih + 3)):
+                img[max(0, y0):max(0, min(fh, y1)), max(0, x0):max(0, min(fw, x1))] = (255, 0, 255)
+        with open(path, "wb") as f:
+            f.write(b"P6 %d %d 255\n" % (img.shape[1], img.shape[0]))
+            f.write(img.tobytes())
+        log(f"dump: wrote {path} crop={self.last_crop} mode={self.mode}")
+
+    def _crop_padded(self, ix: int, iy: int, iw: int, ih: int) -> np.ndarray:
+        """RGB crop of the current frame; anything outside the shared area is black."""
+        ox, oy = self.frame_origin
+        ix, iy = ix - ox, iy - oy                  # into frame coordinates
+        fh, fw = self.frame.shape[:2]
+        chans = list(self.frame_rgb_idx)
+        x0, y0 = max(0, ix), max(0, iy)
+        x1, y1 = min(fw, ix + iw), min(fh, iy + ih)
+        if x0 == ix and y0 == iy and x1 == ix + iw and y1 == iy + ih:
+            return self.frame[iy:iy + ih, ix:ix + iw][..., chans]
+        out = np.zeros((ih, iw, 3), dtype=np.uint8)
+        if x1 > x0 and y1 > y0:
+            out[y0 - iy:y1 - iy, x0 - ix:x1 - ix] = self.frame[y0:y1, x0:x1][..., chans]
+        return out
+
+    def _send(self, peer: Peer, pkts: list[bytes]) -> None:
+        if not pkts:
+            return
+        for p in pkts:
+            try:
+                self.sock.sendto(p, (peer.ip, self.port))
+                self.pkts += 1
+                self.bytes += len(p)
+            except OSError:
+                pass
+        peer.seq = (peer.seq + 1) & 255
+        self.frames_sent += 1
+
+    def _push_live(self, now: float) -> None:
+        for p in self.peers.values():
+            if not p.alive:
+                continue
+            out = self.outputs.get((p.cols, p.rows))
+            if out is None:
+                continue
+            if p.need_full:
+                self._send(p, encode(None, out, p.cols, p.rows, p.seq, force_full=True))
+                p.need_full = False
+                p.prev = out
+                p.settled = True
+                continue
+            pkts = encode(p.prev, out, p.cols, p.rows, p.seq)
+            if pkts:
+                self._send(p, pkts)
+                p.prev = out
+                p.settled = False
+                p.last_change = now
+            elif not p.settled and now - p.last_change >= SETTLE_S:
+                # Settle refresh: one full frame repairs any band lost while things were moving
+                self._send(p, encode(None, out, p.cols, p.rows, p.seq, force_full=True))
+                p.settled = True
+
+    def _tick(self) -> bool:
+        now = time.monotonic()
+        if self.capture_state == "started":
+            self._pull_frame()
+
+        if self.mode in ("preview", "stream"):
+            self._render_outputs()
+            self._push_live(now)
+        elif self.mode == "still" and self.still_resends:
+            if now >= self.still_resends[0]:
+                self.still_resends.pop(0)
+                for p in self.peers.values():
+                    if p.alive and p.prev is not None:
+                        self._send(p, encode(None, p.prev, p.cols, p.rows, p.seq, force_full=True))
+                if not self.still_resends:
+                    self.mode = "idle"
+                    emit("still_done")
+
+        # Held image keeper: a rebooted / returning panel gets the last image back
+        if self.mode in ("idle", "still"):
+            for p in self.peers.values():
+                if p.alive and p.need_full and p.prev is not None:
+                    self._send(p, encode(None, p.prev, p.cols, p.rows, p.seq, force_full=True))
+                    p.need_full = False
+        return True
+
+
+    # ------------------------------------------------------------------ discovery
+    def _on_udp(self, _ch=None, _cond=None) -> bool:
+        changed = False
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(256)
+            except (BlockingIOError, OSError):
+                break
+            parts = data.split()
+            if len(parts) < 5 or parts[0] != b"BPONG" or parts[1] != b"S":
+                continue
+            try:
+                cols, rows, boot = int(parts[2]), int(parts[3]), int(parts[4])
+            except ValueError:
+                continue
+            if not (1 <= cols <= 64 and 1 <= rows <= 64):
+                continue
+            ip = addr[0]
+            if not self._allowed(ip):
+                continue
+            p = self.peers.get(ip)
+            if p is None:
+                p = self.peers[ip] = Peer(ip, cols, rows, boot)
+                log(f"panel discovered: {ip} {cols}x{rows}")
+                changed = True
+            else:
+                if p.boot != boot or not p.alive or (p.cols, p.rows) != (cols, rows):
+                    if (p.cols, p.rows) != (cols, rows):
+                        p.prev = None
+                    p.cols, p.rows, p.boot = cols, rows, boot
+                    p.need_full = True
+                    changed = True
+                    log(f"panel {ip} rebooted/returned; resending image")
+                p.alive = True
+                p.last_seen = time.monotonic()
+            if changed:
+                self._rendered_key = None
+        if changed:
+            emit("peers", peers=[p.info() for p in self.peers.values()])
+        return True
+
+    def _wants_discovery(self) -> bool:
+        return self.capture_state != "stopped" or any(p.prev is not None for p in self.peers.values())
+
+    def _probe(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_probe < PROBE_INTERVAL_S:
+            return
+        self._last_probe = now
+        scoped = self.scope is not None
+        cands = set(self.scope) if scoped else set(self._neighbour_ips())
+        auto = (not self.target) or self.target == "auto" or self.target.endswith(".255")
+        if not auto:
+            cands.add(self.target)
+        if self.send_localhost:
+            cands.add("127.0.0.1")
+        cands.update(ip for ip in self.peers if self._allowed(ip))
+        for ip in cands:
+            try:
+                self.sock.sendto(b"BPING\n", (ip, self.port))
+            except OSError:
+                pass
+        if (auto and not scoped and not any(p.alive and p.ip != "127.0.0.1" for p in self.peers.values())
+                and now - self._last_sweep >= SWEEP_INTERVAL_S and self._sweep_iter is None
+                and self.capture_state != "stopped"):
+            self._last_sweep = now
+            self._start_sweep(cands)
+
+    def _start_sweep(self, skip: set[str]) -> None:
+        local = _local_ipv4()
+        parts = local.split(".")
+        if len(parts) != 4 or local.startswith("127."):
+            return
+        prefix = ".".join(parts[:3]) + "."
+        ips = [f"{prefix}{i}" for i in range(1, 255) if f"{prefix}{i}" not in skip and f"{prefix}{i}" != local]
+        self._sweep_iter = iter([ips[i:i + 32] for i in range(0, len(ips), 32)])
+
+        def _step():
+            batch = next(self._sweep_iter, None) if self._sweep_iter is not None else None
+            if batch is None:
+                self._sweep_iter = None
+                return False
+            for ip in batch:
+                try:
+                    self.sock.sendto(b"BPING\n", (ip, self.port))
+                except OSError:
+                    pass
+            return True
+
+        self._schedule_sweep(_step)
+
+    def _housekeeping(self) -> bool:
+        now = time.monotonic()
+        if self._wants_discovery():
+            self._probe()
+        pruned = False
+        for p in self.peers.values():
+            if p.alive and now - p.last_seen > PEER_TTL_S:
+                p.alive = False
+                pruned = True
+                log(f"panel {p.ip} went quiet")
+        if pruned:
+            emit("peers", peers=[p.info() for p in self.peers.values()])
+        dt = now - self._stats_t
+        if dt >= 1.0:
+            emit("stats", mode=self.mode, capture=self.capture_state, sampler=self.sampler, contrast=self.contrast,
+                 fps=round((self.frames_sent - self._stats_frames) / dt, 1),
+                 pps=round((self.pkts - self._stats_pkts) / dt, 1),
+                 kbps=round((self.bytes - self._stats_bytes) * 8 / 1000 / dt, 1),
+                 frame=[self._fw(), self._fh()], crop=self.last_crop, rect=self.rect)
+            self._stats_t = now
+            self._stats_pkts = self.pkts
+            self._stats_bytes = self.bytes
+            self._stats_frames = self.frames_sent
+        return True
+
+
+class ScreenWorker(MirrorCore):
+    """Linux: xdg-desktop-portal ScreenCast -> PipeWire -> GStreamer appsink, on a GLib main loop."""
+
+    def __init__(self, port: int, target: str, fps: int, send_localhost: bool, token_path: Path):
+        super().__init__(port, target, fps, send_localhost, neighbour_ips=_arp_peers, token_path=token_path)
+        self.loop = GLib.MainLoop()
+        self.bus: Gio.DBusConnection | None = None
+        self.session_handle: str | None = None
+        self.pipeline: Gst.Pipeline | None = None
+        self.appsink = None
+        self.pw_fd: int | None = None
+        self._req_counter = 0
+        self._signal_ids: list[int] = []
+
+    # ------------------------------------------------------------------ main loop
+    def run(self) -> None:
+        GLib.io_add_watch(GLib.IOChannel.unix_new(sys.stdin.fileno()), GLib.PRIORITY_DEFAULT,
+                          GLib.IOCondition.IN | GLib.IOCondition.HUP, self._on_stdin)
+        GLib.io_add_watch(GLib.IOChannel.unix_new(self.sock.fileno()), GLib.PRIORITY_DEFAULT,
+                          GLib.IOCondition.IN, self._on_udp)
+        GLib.timeout_add(max(5, int(1000 / self.fps)), self._tick)
+        GLib.timeout_add(250, self._housekeeping)
+        self._probe(force=True)
+        self.loop.run()
+
+    def _stop_loop(self) -> None:
+        self.loop.quit()
+
+    def _schedule_sweep(self, step) -> None:
+        GLib.timeout_add(15, step)
+
+    def _on_stdin(self, _ch, cond) -> bool:
+        try:
+            chunk = os.read(sys.stdin.fileno(), 65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self.quit()
+            return False
+        self._stdin_buf += chunk
+        while b"\n" in self._stdin_buf:
+            line, self._stdin_buf = self._stdin_buf.split(b"\n", 1)
+            self._on_command_line(line)
+        return True
+
 
     # ------------------------------------------------------------------ portal
     def _sender_path_part(self) -> str:
@@ -877,17 +1264,6 @@ class ScreenWorker:
         err, dbg = msg.parse_error()
         self._capture_failed(f"gstreamer: {err.message}")
 
-    def _capture_failed(self, why: str) -> None:
-        log(f"capture failed: {why}")
-        self._teardown_capture()
-        emit("capture", state="failed", error=why)
-
-    def capture_stop(self) -> None:
-        was = self.capture_state
-        self._teardown_capture()
-        if was != "stopped":
-            emit("capture", state="stopped")
-
     def _teardown_capture(self) -> None:
         if self.pipeline is not None:
             try:
@@ -912,11 +1288,6 @@ class ScreenWorker:
         self.capture_state = "stopped"
         self.frame = None
 
-    def _fw(self) -> int:
-        return 0 if self.frame is None else int(self.frame.shape[1])
-
-    def _fh(self) -> int:
-        return 0 if self.frame is None else int(self.frame.shape[0])
 
     # ------------------------------------------------------------------ frames
     def _pull_frame(self) -> bool:
@@ -950,293 +1321,6 @@ class ScreenWorker:
         self.frame_gen += 1
         if first:
             emit("capture", state="frame", width=w, height=h, format=fmt)
-        return True
-
-    def _render_outputs(self) -> bool:
-        """Resample the current rect for each distinct panel size. Returns True if anything changed."""
-        if self.frame is None or self.rect is None:
-            return False
-        key = (self.frame_gen, self.params_gen, tuple(sorted({(p.cols, p.rows) for p in self.peers.values()})))
-        if key == self._rendered_key:
-            return False
-        self._rendered_key = key
-        fh, fw = self.frame.shape[:2]
-        x, y, w, h, sw, sh, lw, lh = self.rect
-        if lw > 0 and lh > 0 and sw > 0 and sh > 0 and self.stream_size:
-            # Overlay physical px -> desktop logical px -> stream px (handles region/window shares)
-            px, py = self.stream_pos or (0.0, 0.0)
-            zw, zh = self.stream_size
-            kx = (lw / sw) * (fw / zw)
-            ky = (lh / sh) * (fh / zh)
-            x, y = (x * lw / sw - px) * (fw / zw), (y * lh / sh - py) * (fh / zh)
-            w, h = w * kx, h * ky
-        else:
-            sx = fw / sw if sw > 0 else 1.0
-            sy = fh / sh if sh > 0 else 1.0
-            x, y, w, h = x * sx, y * sy, w * sx, h * sy
-        changed = False
-        grid = self._update_grid(x, y, w, h) if self.sampler in PIXEL_SAMPLERS else None
-        sizes = {(p.cols, p.rows) for p in self.peers.values() if p.alive}
-        for cols, rows in sizes:
-            cx, cy, cw, ch = cover_rect(x, y, w, h, cols, rows)
-            iw = max(1, int(round(cw)))
-            ih = max(1, int(round(ch)))
-            ix = int(round(cx))
-            iy = int(round(cy))
-            if (ix, iy, iw, ih) != self.last_crop or self._log_next_crop:
-                if self._log_next_crop:
-                    log(f"crop after mode change ({self.mode}): {(ix, iy, iw, ih)} was {self.last_crop}")
-                    self._log_next_crop = False
-                self.last_crop = (ix, iy, iw, ih)
-            if grid is not None:
-                img = sample_pixel_grid(self._crop_padded, cx, cy, cw, ch, cols, rows, grid,
-                                        outline=self.sampler == "outline")
-            else:
-                img = sample_region(self._crop_padded(ix, iy, iw, ih), cols, rows, self.sampler)
-            out = apply_contrast(img, self.contrast).tobytes()
-            if self.outputs.get((cols, rows)) != out:
-                self.outputs[(cols, rows)] = out
-                changed = True
-        return changed
-
-    def _update_grid(self, x: float, y: float, w: float, h: float):
-        """
-        Detect the pixel-art grid around the box (stream px). Re-run when the box moves to
-        new content, or at most twice a second for changing frames. Small pitch jitter keeps
-        the previous pitch so the selector's snapping doesn't wobble.
-        """
-        now = time.monotonic()
-        key = (int((x + w / 2) // 16), int((y + h / 2) // 16), int(w // 16))
-        if key == self._grid_key and now - self._grid_t < 0.5:
-            return self.grid
-        if key == self._grid_key and self.frame_gen == self._grid_frame:
-            return self.grid
-        self._grid_key, self._grid_t, self._grid_frame = key, now, self.frame_gen
-        fh, fw = self.frame.shape[:2]
-        side_w = int(min(fw, max(GRID_WINDOW, min(GRID_WINDOW_MAX, w * 1.25))))
-        side_h = int(min(fh, max(GRID_WINDOW, min(GRID_WINDOW_MAX, h * 1.25))))
-        wx = int(max(0, min(fw - side_w, x + w / 2 - side_w / 2)))
-        wy = int(max(0, min(fh - side_h, y + h / 2 - side_h / 2)))
-        g = detect_grid(self._crop_padded(wx, wy, side_w, side_h))
-        if g is None:
-            self.grid = None
-        else:
-            p = g[0]
-            if self.grid is not None and abs(p - self.grid[0]) / self.grid[0] < 0.015:
-                p = self.grid[0]
-            self.grid = (p, (g[1] + wx) % p, (g[2] + wy) % p, g[3])
-        sent = None if self.grid is None else tuple(round(float(v), n) for v, n in zip(self.grid[:3], (3, 2, 2)))
-        if sent != self._grid_sent:
-            self._grid_sent = sent
-            if self.grid is None:
-                emit("grid", pitch=0)
-            else:
-                emit("grid", pitch=sent[0], phase=[sent[1], sent[2]], score=round(float(self.grid[3]), 2))
-        return self.grid
-
-    def _dump(self, path: str) -> None:
-        if self.frame is None:
-            log("dump: no frame yet")
-            return
-        img = np.ascontiguousarray(self.frame[..., list(self.frame_rgb_idx)])
-        if self.last_crop is not None:
-            ix, iy, iw, ih = self.last_crop
-            fh, fw = img.shape[:2]
-            for (x0, y0, x1, y1) in ((ix - 3, iy - 3, ix + iw + 3, iy - 2), (ix - 3, iy + ih + 2, ix + iw + 3, iy + ih + 3),
-                                     (ix - 3, iy - 3, ix - 2, iy + ih + 3), (ix + iw + 2, iy - 3, ix + iw + 3, iy + ih + 3)):
-                img[max(0, y0):max(0, min(fh, y1)), max(0, x0):max(0, min(fw, x1))] = (255, 0, 255)
-        with open(path, "wb") as f:
-            f.write(b"P6 %d %d 255\n" % (img.shape[1], img.shape[0]))
-            f.write(img.tobytes())
-        log(f"dump: wrote {path} crop={self.last_crop} mode={self.mode}")
-
-    def _crop_padded(self, ix: int, iy: int, iw: int, ih: int) -> np.ndarray:
-        """RGB crop of the current frame; anything outside the shared area is black."""
-        fh, fw = self.frame.shape[:2]
-        chans = list(self.frame_rgb_idx)
-        x0, y0 = max(0, ix), max(0, iy)
-        x1, y1 = min(fw, ix + iw), min(fh, iy + ih)
-        if x0 == ix and y0 == iy and x1 == ix + iw and y1 == iy + ih:
-            return self.frame[iy:iy + ih, ix:ix + iw][..., chans]
-        out = np.zeros((ih, iw, 3), dtype=np.uint8)
-        if x1 > x0 and y1 > y0:
-            out[y0 - iy:y1 - iy, x0 - ix:x1 - ix] = self.frame[y0:y1, x0:x1][..., chans]
-        return out
-
-    def _send(self, peer: Peer, pkts: list[bytes]) -> None:
-        if not pkts:
-            return
-        for p in pkts:
-            try:
-                self.sock.sendto(p, (peer.ip, self.port))
-                self.pkts += 1
-                self.bytes += len(p)
-            except OSError:
-                pass
-        peer.seq = (peer.seq + 1) & 255
-        self.frames_sent += 1
-
-    def _push_live(self, now: float) -> None:
-        for p in self.peers.values():
-            if not p.alive:
-                continue
-            out = self.outputs.get((p.cols, p.rows))
-            if out is None:
-                continue
-            if p.need_full:
-                self._send(p, encode(None, out, p.cols, p.rows, p.seq, force_full=True))
-                p.need_full = False
-                p.prev = out
-                p.settled = True
-                continue
-            pkts = encode(p.prev, out, p.cols, p.rows, p.seq)
-            if pkts:
-                self._send(p, pkts)
-                p.prev = out
-                p.settled = False
-                p.last_change = now
-            elif not p.settled and now - p.last_change >= SETTLE_S:
-                # Settle refresh: one full frame repairs any band lost while things were moving
-                self._send(p, encode(None, out, p.cols, p.rows, p.seq, force_full=True))
-                p.settled = True
-
-    def _tick(self) -> bool:
-        now = time.monotonic()
-        if self.capture_state == "started":
-            self._pull_frame()
-
-        if self.mode in ("preview", "stream"):
-            self._render_outputs()
-            self._push_live(now)
-        elif self.mode == "still" and self.still_resends:
-            if now >= self.still_resends[0]:
-                self.still_resends.pop(0)
-                for p in self.peers.values():
-                    if p.alive and p.prev is not None:
-                        self._send(p, encode(None, p.prev, p.cols, p.rows, p.seq, force_full=True))
-                if not self.still_resends:
-                    self.mode = "idle"
-                    emit("still_done")
-
-        # Held image keeper: a rebooted / returning panel gets the last image back
-        if self.mode in ("idle", "still"):
-            for p in self.peers.values():
-                if p.alive and p.need_full and p.prev is not None:
-                    self._send(p, encode(None, p.prev, p.cols, p.rows, p.seq, force_full=True))
-                    p.need_full = False
-        return True
-
-    # ------------------------------------------------------------------ discovery
-    def _on_udp(self, _ch, _cond) -> bool:
-        changed = False
-        while True:
-            try:
-                data, addr = self.sock.recvfrom(256)
-            except (BlockingIOError, OSError):
-                break
-            parts = data.split()
-            if len(parts) < 5 or parts[0] != b"BPONG" or parts[1] != b"S":
-                continue
-            try:
-                cols, rows, boot = int(parts[2]), int(parts[3]), int(parts[4])
-            except ValueError:
-                continue
-            if not (1 <= cols <= 64 and 1 <= rows <= 64):
-                continue
-            ip = addr[0]
-            p = self.peers.get(ip)
-            if p is None:
-                p = self.peers[ip] = Peer(ip, cols, rows, boot)
-                log(f"panel discovered: {ip} {cols}x{rows}")
-                changed = True
-            else:
-                if p.boot != boot or not p.alive or (p.cols, p.rows) != (cols, rows):
-                    if (p.cols, p.rows) != (cols, rows):
-                        p.prev = None
-                    p.cols, p.rows, p.boot = cols, rows, boot
-                    p.need_full = True
-                    changed = True
-                    log(f"panel {ip} rebooted/returned; resending image")
-                p.alive = True
-                p.last_seen = time.monotonic()
-            if changed:
-                self._rendered_key = None
-        if changed:
-            emit("peers", peers=[p.info() for p in self.peers.values()])
-        return True
-
-    def _wants_discovery(self) -> bool:
-        return self.capture_state != "stopped" or any(p.prev is not None for p in self.peers.values())
-
-    def _probe(self, force: bool = False) -> None:
-        now = time.monotonic()
-        if not force and now - self._last_probe < PROBE_INTERVAL_S:
-            return
-        self._last_probe = now
-        cands = set(_arp_peers())
-        auto = (not self.target) or self.target == "auto" or self.target.endswith(".255")
-        if not auto:
-            cands.add(self.target)
-        if self.send_localhost:
-            cands.add("127.0.0.1")
-        cands.update(self.peers.keys())
-        for ip in cands:
-            try:
-                self.sock.sendto(b"BPING\n", (ip, self.port))
-            except OSError:
-                pass
-        if (auto and not any(p.alive and p.ip != "127.0.0.1" for p in self.peers.values())
-                and now - self._last_sweep >= SWEEP_INTERVAL_S and self._sweep_iter is None
-                and self.capture_state != "stopped"):
-            self._last_sweep = now
-            self._start_sweep(cands)
-
-    def _start_sweep(self, skip: set[str]) -> None:
-        local = _local_ipv4()
-        parts = local.split(".")
-        if len(parts) != 4 or local.startswith("127."):
-            return
-        prefix = ".".join(parts[:3]) + "."
-        ips = [f"{prefix}{i}" for i in range(1, 255) if f"{prefix}{i}" not in skip and f"{prefix}{i}" != local]
-        self._sweep_iter = iter([ips[i:i + 32] for i in range(0, len(ips), 32)])
-
-        def _step():
-            batch = next(self._sweep_iter, None) if self._sweep_iter is not None else None
-            if batch is None:
-                self._sweep_iter = None
-                return False
-            for ip in batch:
-                try:
-                    self.sock.sendto(b"BPING\n", (ip, self.port))
-                except OSError:
-                    pass
-            return True
-
-        GLib.timeout_add(15, _step)
-
-    def _housekeeping(self) -> bool:
-        now = time.monotonic()
-        if self._wants_discovery():
-            self._probe()
-        pruned = False
-        for p in self.peers.values():
-            if p.alive and now - p.last_seen > PEER_TTL_S:
-                p.alive = False
-                pruned = True
-                log(f"panel {p.ip} went quiet")
-        if pruned:
-            emit("peers", peers=[p.info() for p in self.peers.values()])
-        dt = now - self._stats_t
-        if dt >= 1.0:
-            emit("stats", mode=self.mode, capture=self.capture_state, sampler=self.sampler, contrast=self.contrast,
-                 fps=round((self.frames_sent - self._stats_frames) / dt, 1),
-                 pps=round((self.pkts - self._stats_pkts) / dt, 1),
-                 kbps=round((self.bytes - self._stats_bytes) * 8 / 1000 / dt, 1),
-                 frame=[self._fw(), self._fh()], crop=self.last_crop, rect=self.rect)
-            self._stats_t = now
-            self._stats_pkts = self.pkts
-            self._stats_bytes = self.bytes
-            self._stats_frames = self.frames_sent
         return True
 
 

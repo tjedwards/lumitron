@@ -5,6 +5,7 @@
                                        else starts. A second start raises the Manager of the running one instead.
     Lumitron.exe --ui-host <window> .. a QML window (lumitron_host.ui.pyside_host): `python -m` is not available
                                        in a frozen app
+    Lumitron.exe --screen-worker ..    the screen-mirror worker (lumitron_host.oslayer.windows.screen_worker)
     Lumitron.exe <cli args>            the `lumitron` CLI (never installs updates)
 """
 
@@ -86,6 +87,9 @@ def main(argv=None):
     if len(argv) > 1 and argv[1] == "--ui-host":
         from lumitron_host.ui import pyside_host
         return pyside_host.main([argv[0], *argv[2:]])
+    if len(argv) > 1 and argv[1] == "--screen-worker":
+        from lumitron_host.oslayer.windows import screen_worker
+        return screen_worker.main(argv[2:])
     if len(argv) > 1 and argv[1:] != ["--debug"]:
         from lumitron_host.cli import main as cli_main
         return cli_main(argv[1:])

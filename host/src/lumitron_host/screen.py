@@ -5,8 +5,10 @@ States:
   selecting  fullscreen QML overlay is up; the panel previews the box live
   streaming  overlay gone; the locked rectangle keeps streaming (deltas only)
 
-The heavy lifting (portal/PipeWire capture, resampling, UDP) happens in
-``screen_worker.py`` under the system python3, which has PyGObject + numpy.
+The heavy lifting (capture, resampling, UDP) happens in a worker process speaking JSON lines:
+``screen_worker.py`` under the system python3 on Linux (portal/PipeWire; PyGObject + numpy), and
+``oslayer/windows/screen_worker.py`` on Windows (GDI grabs; the app's own interpreter, or
+``Lumitron.exe --screen-worker`` when frozen).
 """
 
 from __future__ import annotations
@@ -119,13 +121,25 @@ class ScreenMirror:
         self.stats: dict[str, Any] = {}
         self.grid: dict[str, Any] | None = None     # detected pixel-art grid (stream px), Pixel art mode
         self._dims = DEFAULT_DIMS
+        # Panels to stream to: None = LAN discovery, else these IPs (the daemon: the paired panel)
+        self.scope: Callable[[], set[str] | None] | None = None
+        self._scope_sent: object = None
 
     # ------------------------------------------------------------------ worker
+    @staticmethod
+    def _worker_argv(python: str) -> list[str]:
+        if sys.platform == "win32":
+            if getattr(sys, "frozen", False):   # PyInstaller app: no `-m`; Lumitron.exe dispatches it
+                return [sys.executable, "--screen-worker"]
+            return [sys.executable, "-m", "lumitron_host.oslayer.windows.screen_worker"]
+        return [python, str(WORKER_PATH)]
+
     async def _ensure_worker(self) -> None:
         if self._worker is not None and self._worker.returncode is None:
             return
+        self._scope_sent = None   # a new worker starts with LAN discovery
         args = [
-            self.cfg.python, str(WORKER_PATH),
+            *self._worker_argv(self.cfg.python),
             "--port", str(self.cfg.udp_port),
             "--target", self.cfg.target_host,
             "--fps", str(self.cfg.fps),
@@ -134,15 +148,17 @@ class ScreenMirror:
         if not self.cfg.send_localhost:
             args.append("--no-localhost")
         env = dict(os.environ)
-        env.pop("PYTHONHOME", None)
-        env.pop("PYTHONPATH", None)
-        env.pop("VIRTUAL_ENV", None)
+        if sys.platform != "win32":  # the system python3 must not pick up our venv (Windows runs our own)
+            env.pop("PYTHONHOME", None)
+            env.pop("PYTHONPATH", None)
+            env.pop("VIRTUAL_ENV", None)
         self._worker = await asyncio.create_subprocess_exec(
             *args,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            **ui.spawn_kwargs(),
         )
         self._worker_reader = asyncio.create_task(self._read_worker(self._worker))
         asyncio.create_task(self._drain_stderr(self._worker))
@@ -185,6 +201,7 @@ class ScreenMirror:
             elif kind == "peers":
                 self.peers = ev.get("peers", [])
                 self._update_dims()
+                await self._push_scope()
             elif kind == "stats":
                 self.stats = {k: v for k, v in ev.items() if k != "ev"}
             elif kind == "grid":
@@ -212,6 +229,21 @@ class ScreenMirror:
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    async def _push_scope(self) -> None:
+        """Tell the worker which panels it may stream to, when that changed (the paired panel's IP can)."""
+        hosts = None
+        if self.scope is not None:
+            try:
+                got = self.scope()
+            except Exception as e:  # noqa: BLE001 - no panel rather than every panel
+                logger.debug("screen scope failed: %s", e)
+                got = set()
+            hosts = None if got is None else sorted(got)
+        if hosts == self._scope_sent:
+            return
+        self._scope_sent = hosts
+        await self._send({"cmd": "scope", "hosts": hosts})
+
     def _update_dims(self) -> None:
         alive = [p for p in self.peers if p.get("alive")]
         remote = [p for p in alive if p.get("ip") != "127.0.0.1"] or alive
@@ -232,7 +264,7 @@ class ScreenMirror:
     # ------------------------------------------------------------------ Dim Inactive
     async def _suspend_dim(self) -> None:
         """Unload KWin's Dim Inactive effect so the preview shows true brightness while selecting."""
-        if not self.cfg.undim_while_selecting or self._dim_suspended:
+        if not self.cfg.undim_while_selecting or self._dim_suspended or not sys.platform.startswith("linux"):
             return
         try:
             if await self._kwin("/Effects", "org.kde.kwin.Effects.isEffectLoaded", DIM_EFFECT) != "true":
@@ -262,7 +294,11 @@ class ScreenMirror:
 
     # ------------------------------------------------------------------ KWin capture exclusion
     async def _ensure_capture_exclusion(self) -> None:
-        """Load the KWin exclusion script once per KWin session (versioned path dodges KWin's QML cache)."""
+        """Load the KWin exclusion script once per KWin session (versioned path dodges KWin's QML cache).
+        Windows: the overlay excludes itself (``SetWindowDisplayAffinity`` in ``ui/pyside_host.py``)."""
+        if not sys.platform.startswith("linux"):
+            return
+
         async def _qdbus(*args: str) -> str:
             return await self._kwin("/Scripting", *args)
 
@@ -290,6 +326,7 @@ class ScreenMirror:
             *ui.qml_argv("overlay"),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
+            **ui.spawn_kwargs(),
         )
         proc = self._overlay
         self._overlay_watch = asyncio.create_task(self._watch_overlay(proc))
@@ -350,15 +387,14 @@ class ScreenMirror:
             if not self.cfg.enabled:
                 self.error = "screen mirror disabled in config"
                 return self.get_state()
-            if not sys.platform.startswith("linux"):
-                # The capture worker is GStreamer/PipeWire; the Windows worker over oslayer ScreenCapture is not
-                # written yet (roadmap section 8).
+            if not (sys.platform.startswith("linux") or sys.platform == "win32"):
                 self.error = "the screen mirror is not supported on this OS yet"
                 return self.get_state()
             self.error = ""
             self._reselect_from_stream = self.state == "streaming"
             prev_state = self.state
             await self._ensure_worker()
+            await self._push_scope()
 
             if self.capture_state != "started":
                 self.state = "starting"
@@ -423,6 +459,7 @@ class ScreenMirror:
         if self.state != "selecting":
             return self.get_state()
         logger.info("Screen commit %s with rect %s", kind, self.rect)
+        await self._push_scope()
         if self.rect is not None:
             await self._send({"cmd": "rect", **self.rect})
             self.committed_rect = dict(self.rect)

@@ -335,12 +335,12 @@ class DaemonWindowsWiring(unittest.IsolatedAsyncioTestCase):
 
 
 class ScreenMirrorGuard(unittest.IsolatedAsyncioTestCase):
-    async def test_not_supported_off_linux(self):
+    async def test_not_supported_off_linux_and_windows(self):
         from lumitron_host.config import ScreenConfig
         from lumitron_host.screen import ScreenMirror
 
         m = ScreenMirror(ScreenConfig(), on_select_start=None, notify=None)
-        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(m, "_ensure_worker") as worker:
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(m, "_ensure_worker") as worker:
             state = await m.select()
         worker.assert_not_called()
         self.assertIn("not supported", m.error)
