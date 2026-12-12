@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from ..base import (
     Autostart,
     Capabilities,
+    DesktopDimmer,
     DisplayStateEvents,
     HotCorner,
     IdleMonitor,
@@ -77,7 +78,7 @@ class WindowsLayer(NullLayer):
         autostart=True,
         audio=False,
         bluetooth=False,
-        desktop_dim=False,
+        desktop_dim=True,     # Magnification colour effect (dimmer.py)
         hot_corner=True,      # pointer polling thread -> the daemon's /park, /unpark (hotcorner.py)
         notifications=True,
         window_activate=True,
@@ -96,6 +97,7 @@ class WindowsLayer(NullLayer):
         self._console_handler: Any = None
         self._notifier: Win32Notifier | None = None
         self._hot_corner: Any = None
+        self._dimmer: Any = None
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -118,6 +120,9 @@ class WindowsLayer(NullLayer):
         hot, self._hot_corner = self._hot_corner, None
         if hot is not None:
             await asyncio.to_thread(hot.stop)
+        dimmer, self._dimmer = self._dimmer, None
+        if dimmer is not None:
+            await asyncio.to_thread(dimmer.close)
         await asyncio.to_thread(self.window.stop)
         handler, self._console_handler = self._console_handler, None
         if handler is not None:
@@ -250,6 +255,13 @@ class WindowsLayer(NullLayer):
 
             self._hot_corner = Win32HotCorner()
         return self._hot_corner
+
+    def display_dimmer(self, dim_percent: int = 30) -> DesktopDimmer:
+        if self._dimmer is None:
+            from .dimmer import Win32Dimmer
+
+            self._dimmer = Win32Dimmer(dim_percent, state_file=self._paths.state_dir / "brightness.json")
+        return self._dimmer
 
     def notifier(self) -> Notifier:
         if self._notifier is None:

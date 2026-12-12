@@ -36,7 +36,7 @@ def _serialized(fn):
 
 
 class DisplayBrightnessDimmer(DesktopDimmer):
-    supported = True  # /status `capabilities.desktop_dim` (Windows' OS dimmer alone has none)
+    supported = True  # /status `capabilities.desktop_dim`
 
     def __init__(self, display: Display, fallback: DesktopDimmer) -> None:
         self.display = display

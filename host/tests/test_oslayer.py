@@ -78,11 +78,7 @@ class WindowsLayerHiddenFeatures(unittest.IsolatedAsyncioTestCase):
     async def test_hidden_features_report_unsupported(self):
         self.assertEqual(await self.win.audio().list_sinks(), ([], ""))
         self.assertFalse((await self.win.bluetooth().get_state())["available"])
-        dim = self.win.display_dimmer(40)
-        self.assertEqual((dim.dim_percent, dim.is_dimmed, dim.blacked_out, dim.normal_pct), (40, False, False, None))
-        await dim.dim()
-        await dim.restore()
-        self.assertEqual(await dim.get_enabled_outputs(), [])
+        # Corner dimming is supported now (Magnification colour effect): see test_win_dimmer.py.
 
     async def test_hidden_mutations_raise_not_implemented(self):
         with self.assertRaises(NotImplementedError):
