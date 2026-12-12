@@ -493,6 +493,8 @@ def provision(
         raise ProvisionError("--name must be a non-empty string")
     if args.sense_pin is not None and _sense_pin(args.sense_pin) is False:
         raise ProvisionError("--sense-pin must be a GPIO number (0..48) or 'none'")
+    if args.usb_ma is not None and not 100 <= args.usb_ma <= 3000:
+        raise ProvisionError("--usb-ma must be 100..3000 (total mA the USB port may supply)")
     if args.profile is not None and args.profile not in devices.PANEL_PROFILES:
         raise ProvisionError("unknown --profile %r (valid: %s)" % (args.profile, ", ".join(sorted(devices.PANEL_PROFILES))))
     if args.feed is not None and not devices._valid_device_value("feed_url", args.feed):
@@ -748,13 +750,16 @@ def provision(
         dev["name"] = args.name
     if args.profile is not None:
         dev["profile"] = args.profile
-    if args.sense_pin is not None:
+    if args.sense_pin is not None or args.usb_ma is not None:
         power = dict(dev.get("power") or {})
-        pin = _sense_pin(args.sense_pin)
-        if pin is None:
-            power.pop("sense_pin", None)
-        else:
-            power["sense_pin"] = pin
+        if args.sense_pin is not None:
+            pin = _sense_pin(args.sense_pin)
+            if pin is None:
+                power.pop("sense_pin", None)
+            else:
+                power["sense_pin"] = pin
+        if args.usb_ma is not None:
+            power["usb_total_ma"] = args.usb_ma
         if power:
             dev["power"] = power
         else:
@@ -873,6 +878,8 @@ def build_parser():
     ap.add_argument("--name", help="Panel name in device.json")
     ap.add_argument("--sense-pin", metavar="GPIO|none",
                     help="Main +5V (Molex) sense pin for USB fallback boards, e.g. 4; 'none' removes it")
+    ap.add_argument("--usb-ma", type=int, metavar="MA",
+                    help="Total current the USB port may supply on fallback (default 900; USB 2 = 500)")
     ap.add_argument("--profile", help="Panel profile (%s)" % ", ".join(sorted(devices.PANEL_PROFILES)))
     wifi_grp = ap.add_mutually_exclusive_group()
     wifi_grp.add_argument("--ssid", help="Wi-Fi SSID (password prompted via getpass)")
