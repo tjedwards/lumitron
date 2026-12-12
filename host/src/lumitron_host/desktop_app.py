@@ -20,7 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .tray_menu import TrayMenu, create_tray, qt_classes
+from .tray_menu import TrayMenu, app_icon, create_tray, qt_classes
 
 logger = logging.getLogger("lumitron_host.desktop_app")
 
@@ -196,6 +196,7 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
     # reuse one left by an earlier caller (tests): a second QApplication raises
     app = QApplication.instance() or QApplication([sys.argv[0] if sys.argv else "lumitron"])
     app.setApplicationName("Lumitron")
+    app.setWindowIcon(app_icon(qt_classes()))  # the Manager / HUD windows and toasts
     app.setQuitOnLastWindowClosed(False)
 
     # The daemon gets the same (cached) notifier: wire the balloon fallback before it can notify anything

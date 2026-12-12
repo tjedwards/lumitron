@@ -24,7 +24,9 @@ from typing import Any, Protocol
 
 logger = logging.getLogger("lumitron_host.tray")
 
-TRAY_ICON = Path(__file__).resolve().parent / "lumitron_assets" / "screen.png"
+BRAND_DIR = Path(__file__).resolve().parent / "lumitron_assets" / "brand"
+# lumitron-<n>.png (tools/render_brand.sh): <= 32 px are the simplified tray drawing, larger the full logo
+ICON_SIZES = (16, 22, 24, 32, 48, 64, 128, 256)
 TOOLTIP = "Lumitron"
 # config.CORNER_POSITIONS + "none", in the Settings tab's order (config.py is not imported: it pulls in oslayer)
 CORNER_CHOICES = (("top-left", "Top-left"), ("top-right", "Top-right"), ("bottom-left", "Bottom-left"),
@@ -163,9 +165,22 @@ def render_menu(model: TrayMenu, qt: Any) -> Any:
     return menu
 
 
+def app_icon(qt: Any) -> Any:
+    """The Lumitron logo as a QIcon holding every rendered size, so each tray / window size gets its own drawing."""
+    files = [f for f in (BRAND_DIR / f"lumitron-{n}.png" for n in ICON_SIZES) if f.exists()]
+    if not files:
+        return qt.QIcon()
+    icon = qt.QIcon(str(files[0]))
+    add = getattr(icon, "addFile", None)
+    if add is not None:
+        for f in files[1:]:
+            add(str(f))
+    return icon
+
+
 def create_tray(app: Any, model: TrayMenu, qt: Any) -> tuple[Any, Any]:
     """The tray icon with ``model``'s menu; a left click (or double click) opens the Manager. Not shown yet."""
-    tray = qt.QSystemTrayIcon(qt.QIcon(str(TRAY_ICON)) if TRAY_ICON.exists() else qt.QIcon(), app)
+    tray = qt.QSystemTrayIcon(app_icon(qt), app)
     tray.setToolTip(TOOLTIP)
     menu = render_menu(model, qt)
     tray.setContextMenu(menu)

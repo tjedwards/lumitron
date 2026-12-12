@@ -1,3 +1,5 @@
+<p align="center"><img src="host/src/lumitron_host/lumitron_assets/brand/lumitron.svg" alt="Lumitron logo" width="140"></p>
+
 # Lumitron
 
 An LED-matrix desk panel and the PC app that drives it.

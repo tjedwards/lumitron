@@ -35,6 +35,36 @@ APPLICATIONS_DIR = Path.home() / ".local" / "share" / "applications"
 LUMITRON_DESKTOP = "lumitron.desktop"
 
 
+ICONS_DIR = Path.home() / ".local" / "share" / "icons" / "hicolor"
+
+
+def _install_icons(brand_dir: Path, icons_dir: Path) -> list[Path]:
+    """Put the Lumitron logo in the user's hicolor icon theme (``Icon=lumitron`` in the launchers)."""
+    import shutil
+
+    done = []
+    for src in sorted(brand_dir.glob("lumitron-*.png")):
+        size = src.stem.split("-", 1)[1]
+        if not size.isdigit():
+            continue
+        dst = icons_dir / f"{size}x{size}" / "apps" / "lumitron.png"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        done.append(dst)
+    svg = brand_dir / "lumitron.svg"
+    if svg.exists():
+        dst = icons_dir / "scalable" / "apps" / "lumitron.svg"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(svg, dst)
+        done.append(dst)
+    if done:  # KDE / GTK pick up new theme files only after the cache timestamp moves
+        try:
+            icons_dir.touch()
+        except OSError:
+            pass
+    return done
+
+
 def _install_desktop_entry(src: Path, dst_dir: Path, exe: Path) -> Path:
     """Install the Lumitron launcher with an absolute Exec path (desktop entries do not
     expand ~ or $HOME, and ~/.local/bin is not always on the session PATH)."""
@@ -652,6 +682,10 @@ def _run_install(cfg: AppConfig, start_now: bool = True) -> int:
     # 3. Install systemd user service
     unit_dst = autostart.install_unit()  # Linux-only step (SystemdUserAutostart); enable() reloads + enables
     print(f"Installed systemd unit: {unit_dst}")
+
+    # 3a. The logo in the hicolor icon theme (launchers say Icon=lumitron)
+    icons = _install_icons(Path(__file__).resolve().parent / "lumitron_assets" / "brand", ICONS_DIR)
+    print(f"Installed {len(icons)} icon files under {ICONS_DIR}")
 
     # 3b. Lumitron Manager launcher (app menu entry; bind a KDE global shortcut to it)
     desktop_src = PROJECT_ROOT / LUMITRON_DESKTOP

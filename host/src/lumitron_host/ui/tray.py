@@ -21,7 +21,7 @@ import sys
 import time
 from collections.abc import Sequence
 
-from ..tray_menu import HttpTrayActions, TrayMenu, create_tray, qt_classes
+from ..tray_menu import HttpTrayActions, TrayMenu, app_icon, create_tray, qt_classes
 
 logger = logging.getLogger("lumitron_host.tray")
 
@@ -48,6 +48,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     app = QApplication([sys.argv[0] if sys.argv else "lumitron-tray"])
     app.setApplicationName("Lumitron")
+    app.setWindowIcon(app_icon(qt))
     app.setDesktopFileName("lumitron")
     app.setQuitOnLastWindowClosed(False)
 

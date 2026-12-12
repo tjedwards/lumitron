@@ -4,6 +4,7 @@
 # -*- mode: python -*-
 
 import os
+from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
@@ -37,6 +38,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="Lumitron",
+    icon=str(Path(SPECPATH).parents[1] / "src" / "lumitron_host" / "lumitron_assets" / "brand" / "lumitron.ico"),
     console=False,
     upx=False,
 )

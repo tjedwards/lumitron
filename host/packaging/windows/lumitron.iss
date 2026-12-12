@@ -28,6 +28,7 @@ AppPublisherURL=https://github.com/tjedwards/lumitron
 AppUpdatesURL=https://github.com/tjedwards/lumitron/releases
 VersionInfoVersion={#AppNumVersion}
 PrivilegesRequired=lowest
+SetupIconFile=..\..\src\lumitron_host\lumitron_assets\brand\lumitron.ico
 ; {userpf} = %LOCALAPPDATA%\Programs in a per-user install.
 DefaultDirName={userpf}\Lumitron
 DisableDirPage=yes
