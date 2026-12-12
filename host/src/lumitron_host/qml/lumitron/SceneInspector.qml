@@ -2,8 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Right-hand inspector for the clicked scene (header, mirror control, brightness / HDR over
-// the global level) or the clock overlay (its options).
+// Right-hand inspector for the clicked scene (header, mirror control, brightness / HDR relative
+// to the global level) or the clock overlay (its options).
 Card {
     id: insp
     readonly property var entry: Store.inspected || ({})
@@ -73,9 +73,8 @@ Card {
             }
         }
 
-        Repeater {       // per-scene brightness / HDR over the global level
-            model: [{ "key": "brightness", "label": "Brightness", "global": "brightness.standard" },
-                    { "key": "hdr", "label": "HDR", "global": "brightness.hdr" }]
+        Repeater {       // per-scene brightness / HDR, relative to the global level (panel: scene x global)
+            model: [{ "key": "brightness", "label": "Brightness" }, { "key": "hdr", "label": "HDR" }]
             BrightnessSlider {
                 required property var modelData
                 readonly property string key: modelData.key
@@ -84,7 +83,7 @@ Card {
                 Layout.fillWidth: true
                 label: modelData.label; syncKey: insp.entry.name + ":" + key
                 value: insp.has(key) ? Number(insp.sceneOverride[key]) : globalValue
-                globalValue: Number(Store.setting(modelData.global, 1.0))
+                globalValue: 1.0     // relative: no override = 100 % of the global level
                 isOverride: insp.has(key)
                 onCommitted: (val) => Store.setOverride(insp.entry.name, key, val)
                 onResetToGlobal: Store.setOverride(insp.entry.name, key, null)
@@ -101,7 +100,7 @@ Card {
                 onClicked: Store.setOverride(insp.entry.name, "clock", null)
             }
         }
-        Hint { visible: !insp.isOverlay; text: "Tick marks show the global level from Settings. Changes save automatically." }
+        Hint { visible: !insp.isOverlay; text: "Relative to the global brightness in Settings: 100 % follows it, lower dims this scene further. Changes save automatically." }
         Item { visible: !insp.isOverlay; Layout.fillHeight: true }
 
         ScrollView {     // the clock options scroll when the window is short

@@ -338,7 +338,8 @@ class Overlay:
     original bytes (restored after the frame is sent, so scenes that do not rewrite every
     pixel never see overlay ghosts) and the exact change in output current (counted by the
     ACL before transmitting). Overlay colors should go through out.ov_rgb(color, scale) so
-    they follow the coordinator's fades, the master dim and the current limiter.
+    they follow the global brightness, the coordinator's fades, the master dim and the
+    current limiter.
     Set `name` so the coordinator / PC can address it (and scenes can hide it).
     """
 
@@ -367,8 +368,9 @@ class Output:
         self.fb = bytearray(self.n * 3)
         self.lut = bytearray(256)
         self.brightness = brightness  # scene's nominal peak for source white (max_brightness under coord)
-        self.rel = 1.0                # relative standard brightness 0..1 (config global / per-scene)
-        self.hdr_rel = 1.0            # relative HDR peak 0..1 (config global / per-scene)
+        self.rel = 1.0                # effective standard brightness 0..1 (per-scene x global)
+        self.hdr_rel = 1.0            # effective HDR peak 0..1 (per-scene x global)
+        self.ov_master = 1.0          # global standard brightness 0..1: master for overlay peaks
         self.exposure = 1.0           # scene/theme exposure
         self.level = 1.0              # coordinator scene fade (0..1)
         self.dim = 1.0                # master dim from the PC / schedule (0..1), survives scenes
@@ -452,7 +454,9 @@ class Output:
         return ov.visible and getattr(ov, "name", None) not in self.scene_hidden
 
     def _ov_signature(self):
-        return tuple(self._ov_shown(ov) for ov in self.overlays)
+        # ov_master is part of it: a global change must re-present overlays even when the
+        # scene scale (lut_key) stays the same (blank scene, held frames, rel x global unchanged)
+        return tuple(self._ov_shown(ov) for ov in self.overlays) + (int(self.ov_master * 4000),)
 
     def needs_refresh(self):
         """True when a re-present would change the output: fade/dim level, overlay content or
@@ -472,18 +476,29 @@ class Output:
 
     # --- Overlay helpers (used by Overlay.draw) --------------------------------------
     def ov_rgb(self, color, scale, gamma=LED_GAMMA):
-        """PWM (r, g, b) for an overlay color at its own peak `scale`, times the fade level,
-        master dim and ACL (no LUT allocation: three lookups in the cached curve)."""
+        """PWM (r, g, b) for an overlay color at its own peak `scale`, times the global
+        brightness (ov_master), fade level, master dim and ACL (no LUT allocation: three
+        lookups in the cached curve).
+
+        A channel the overlay lights without the global dimmer keeps at least PWM 1 (the
+        make_lut shadow lift, gated by the same LIFT_MIN_PEAK on the undimmed peak), so a
+        low global brightness dims the clock instead of dropping channels (no hue shift or
+        vanishing digits); fades and the ACL still reach black. Global 0 is black."""
         s = scale * self.level * self.dim
         if s > MAX_LUT_SCALE:
             s = MAX_LUT_SCALE
         elif s < 0.0:
             s = 0.0
-        peak = 255.0 * s * self.acl
+        full = 255.0 * s * self.acl
+        m = self.ov_master
+        peak = full * (m if m < 1.0 else 1.0) if m > 0.0 else 0.0
+        lift = peak > 0.0 and full >= LIFT_MIN_PEAK
         c = _curve(gamma)
         out = []
         for v in color:
             o = int(peak * c[v] + 0.5)
+            if o == 0 and lift and int(full * c[v] + 0.5) >= 1:
+                o = 1
             out.append(255 if o > 255 else o)
         return out[0], out[1], out[2]
 

@@ -169,6 +169,14 @@ The PC's `~/.config/lumitron/lumitron.json` is the source of truth; the host pus
 }
 ```
 
+Brightness: `brightness.standard` / `brightness.hdr` are a master dimmer. A scene's `scenes.<name>.brightness` /
+`.hdr` is relative to them: the panel shows `per-scene x global` (`null` or absent = 1.0, i.e. just the global level).
+The clock's own `brightness` (its digit peak) is also multiplied by `brightness.standard`; its box/shadow `opacity`
+darkens the scene's output and is not scaled again. Firmware before this rule used a per-scene value *instead of* the
+global one, and the clock ignored the global value. Keys and types are unchanged, so this stays under `proto` 1: the
+host computes nothing from it, and a mismatched pair only differs in brightness while the global value is below
+100 %: overridden scenes and overlays (clock, orientation preview, picture badge) look brighter on older firmware.
+
 Removed keys still found in old files (`playlist`, `shuffle`, `schedule`, `brightness_curve`, `usb_scene`, `dim_cap`,
 config-level `dim`) are dropped by the host's push compiler and ignored (logged once) by the firmware. The LED power
 budget is per board and lives in `device.json` on the panel, not in this document.

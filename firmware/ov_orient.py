@@ -6,7 +6,8 @@ Shown during UDP `preview` while adjusting orientation (`invert_x`, `invert_y`).
     over darkened legibility boxes, plus a bright corner marker at logical (0, 0).
   - 11x16 panels (cols < 20): just the corner marker at logical (0, 0).
 
-Draws through Output.ov_set / Output.ov_dim, so it follows Output.idxb, fades, dim, and ACL.
+Draws through Output.ov_set / Output.ov_dim, so it follows Output.idxb, the global brightness
+(Output.ov_rgb), fades, dim, and ACL.
 """
 
 from lumitron_out import Overlay

@@ -71,7 +71,7 @@ ColumnLayout {
         Layout.fillWidth: true; text: "Show clock overlay"; checked: Store.clockOn
         onToggled: (next) => Store.setClock(next)
     }
-    Hint { text: "Draws the time on top of any scene, including Blank." }
+    Hint { text: "Draws the time on top of any scene, including Blank. Dims with the global brightness." }
     Hint {
         visible: Store.panelOnline && Store.reported.time_valid === false && Store.clockOn
         color: "#FBBF24"; text: "Waiting for the panel to sync its clock over Wi-Fi."

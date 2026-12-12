@@ -24,6 +24,8 @@ top-level "overlays": {"clock": {...}}); all keys optional, defaults = original 
               shadow = darken the 1-px orthogonal outline around lit pixels (no corners)
   legibility  legacy alias for "blocking" ("none" | "box")
   opacity     how much box/shadow darken the scene, % (0..100)           default 70
+              (relative to the scene's own output, which already includes the
+              global brightness, so it needs no extra scaling)
   box_pct     legacy: how much of the scene shows through (= 100 - opacity), used
               when "opacity" is absent
   format      "12h" | "24h"                                              default "12h"
@@ -31,7 +33,10 @@ top-level "overlays": {"clock": {...}}); all keys optional, defaults = original 
   period_s    periodic: show every period_s seconds (1..86400)           default 300
   show_s      ... for show_s seconds (0..86400)                          default 20
   fade_ms     fade in/out time (1..60000)                                default 600
-  brightness  peak for the digits (0..0.98)                              default 0.10
+  brightness  peak for the digits (0..0.98), relative to the global      default 0.10
+              brightness.standard (effective = brightness x global, see
+              Output.ov_rgb; a lit channel keeps at least PWM 1, global 0
+              blanks it)
 
 Invalid values passed to ClockOverlay.__init__ fall back to defaults (a bad file on
 flash must never break the panel); validate_settings() strictly checks types and enums

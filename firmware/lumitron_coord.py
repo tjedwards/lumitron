@@ -84,8 +84,10 @@ DEFAULTS = {
     "selection": None,       # None -> legacy playlist first valid entry, else scenes.DEFAULT_SCENE
     "brightness": {"standard": DEFAULT_BRIGHTNESS_STANDARD, "hdr": DEFAULT_BRIGHTNESS_HDR},
     "scenes": {},            # per-scene overrides: {<name>: {"brightness": 0..1|null, "hdr": 0..1|null,
-                             #   "clock": {...clock options}|null}}; a scene's clock options replace
-                             #   the global ones (show/hide stays global, see _clock_options)
+                             #   "clock": {...clock options}|null}}; brightness/hdr are relative to
+                             #   the global ones (effective = scene x global, null = 1.0, see
+                             #   _scene_brightness); a scene's clock options replace the global
+                             #   ones (show/hide stays global, see _clock_options)
     "orientation": {"invert_x": False, "invert_y": False},
     "fade_ms": 800,
     "wifi": True,
@@ -602,21 +604,25 @@ class Coordinator:
         }
 
     def _scene_brightness(self, name):
-        """Return (rel, hdr_rel) for scene `name` (per-scene override else global)."""
+        """Return the effective (rel, hdr_rel) for scene `name`.
+
+        The global `brightness.standard` / `brightness.hdr` is a master dimmer: a scene's own
+        `scenes.<name>.brightness` / `.hdr` is relative to it (null/absent = 1.0, i.e. 100 % of
+        global), so effective = per-scene x global. At global 1.0 a per-scene value applies
+        as-is, exactly as before the master dimmer."""
         ov = self.scene_brightness.get(name)
         rel = ov.get("brightness") if isinstance(ov, dict) else None
-        if rel is None:
-            rel = self.brightness_standard
         hdr = ov.get("hdr") if isinstance(ov, dict) else None
-        if hdr is None:
-            hdr = self.brightness_hdr
-        return rel, hdr
+        rel = 1.0 if rel is None else rel
+        hdr = 1.0 if hdr is None else hdr
+        return rel * self.brightness_standard, hdr * self.brightness_hdr
 
     def _sync_output_brightness(self, name=None):
         sc = name if name is not None else (self.current or self.selection)
         rel, hdr = self._scene_brightness(sc)
         self.out.rel = rel
         self.out.hdr_rel = hdr
+        self.out.ov_master = self.brightness_standard  # overlays (clock, ...) follow global only
 
     def apply_pushed_config(self, obj, source_path=None):
         """Apply a validated config pushed over TCP. Brightness/dim/overlays/LED apply live

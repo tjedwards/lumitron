@@ -1275,11 +1275,12 @@ def check_brightness_model():
           "brightness: %d malformed brightness/scenes configs rejected" % len(bad_cfgs))
 
     c._apply_config(good_cfg)
-    check(c._scene_brightness("forest") == (0.8, 0.7)
-          and c._scene_brightness("desert") == (0.6, 0.4)
-          and c._scene_brightness("fire") == (0.25, 0.7)
-          and c._scene_brightness("matrix") == (0.6, 0.7),
-          "brightness: per-scene override beats global, null/absent falls back to global")
+    near = lambda a, b: abs(a[0] - b[0]) < 1e-9 and abs(a[1] - b[1]) < 1e-9
+    check(near(c._scene_brightness("forest"), (0.8 * 0.6, 0.7))
+          and near(c._scene_brightness("desert"), (0.6, 0.4 * 0.7))
+          and near(c._scene_brightness("fire"), (0.25 * 0.6, 0.7))
+          and near(c._scene_brightness("matrix"), (0.6, 0.7)),
+          "brightness: per-scene value is relative to global (x global), null/absent = global")
 
     # 3. Live update via apply_pushed_config does NOT restart the running scene
     c.current = "forest"
@@ -1289,7 +1290,7 @@ def check_brightness_model():
     updated["brightness"] = {"standard": 0.5, "hdr": 0.3}
     updated["scenes"] = {"forest": {"brightness": 0.9, "hdr": 0.2}}
     c.apply_pushed_config(updated)
-    check(abs(c.out.rel - 0.9) < 1e-9 and abs(c.out.hdr_rel - 0.2) < 1e-9 and c.switch_to is None,
+    check(abs(c.out.rel - 0.45) < 1e-9 and abs(c.out.hdr_rel - 0.06) < 1e-9 and c.switch_to is None,
           "brightness: live config push updates out.rel/out.hdr_rel without restarting scene")
 
     # 4. Coordinated scene does not overwrite max_brightness with module set_brightness()
@@ -1344,6 +1345,123 @@ def check_brightness_model():
     check(ma_full_hdr > ma_no_hdr,
           "brightness: parallax HDR scales with out.hdr_rel (hdr=0: %.1f vs hdr=1: %.1f mA-frames)"
           % (ma_no_hdr, ma_full_hdr))
+
+
+def check_global_master():
+    """Global brightness is a master dimmer: effective = per-scene x global for scenes, and
+    overlay peaks (the clock) x global standard; global 1.0 changes nothing."""
+    import lumitron_out
+    import ov_clock
+
+    # 1. Coordinator: per-scene override x global (null = 1.0); out.ov_master = global standard
+    cfg = {
+        "brightness": {"standard": 0.5, "hdr": 0.4},
+        "scenes": {"forest": {"brightness": 0.8, "hdr": 0.5}, "desert": {"brightness": None}},
+    }
+    c = _coord_1a(cfg)
+    rf, hf = c._scene_brightness("forest")
+    rd, hd = c._scene_brightness("desert")
+    check(abs(rf - 0.4) < 1e-9 and abs(hf - 0.2) < 1e-9 and abs(rd - 0.5) < 1e-9 and abs(hd - 0.4) < 1e-9,
+          "master: per-scene x global (forest %.2f/%.2f, null -> global %.2f/%.2f)" % (rf, hf, rd, hd))
+    c._sync_output_brightness("forest")
+    check(abs(c.out.rel - 0.4) < 1e-9 and abs(c.out.hdr_rel - 0.2) < 1e-9 and abs(c.out.ov_master - 0.5) < 1e-9,
+          "master: output gets rel 0.4, hdr_rel 0.2 and overlay master 0.5")
+    cfg["brightness"] = {"standard": 1.0, "hdr": 1.0}
+    c = _coord_1a(cfg)
+    c._sync_output_brightness("forest")
+    check(c._scene_brightness("forest") == (0.8, 0.5) and c._scene_brightness("matrix") == (1.0, 1.0)
+          and c.out.ov_master == 1.0,
+          "master: global 1.0 leaves per-scene values unchanged (0.8/0.5, unset 1.0/1.0)")
+
+    # 2. Output.ov_rgb: master 1.0 = legacy formula; lower master dims; lit channels never vanish
+    lumitron_run._NP = None
+    os.environ["LUMITRON_RAIL"] = "main"
+    dcfg = devices.get_device_config("21x31")
+    out = lumitron_out.Output(dcfg, devices.build_index_table(dcfg), lumitron_run.get_np(dcfg, "mst"),
+                              Power(dcfg), brightness=0.30)
+    curve = lumitron_out._curve(lumitron_out.LED_GAMMA)
+    color = (255, 196, 140)
+
+    def legacy(col, scale):
+        peak = 255.0 * min(scale * out.level * out.dim, lumitron_out.MAX_LUT_SCALE) * out.acl
+        return tuple(min(255, int(peak * curve[v] + 0.5)) for v in col)
+
+    cols = (color, (255, 255, 255), (40, 30, 255), (24, 200, 9), (0, 0, 0))
+    check(all(out.ov_rgb(col, sc) == legacy(col, sc) for col in cols for sc in (0.02, 0.10, 0.5, 0.98)),
+          "master: ov_master 1.0 matches the pre-master overlay colors bit for bit")
+    full = out.ov_rgb((255, 255, 255), 0.5)
+    out.ov_master = 0.5
+    half = out.ov_rgb((255, 255, 255), 0.5)
+    check(all(abs(h - (f * 0.5)) <= 1 for h, f in zip(half, full)),
+          "master: ov_master 0.5 halves an overlay color (%s -> %s)" % (full, half))
+    ok = True
+    for m in (0.3, 0.1, 0.03, 0.01, 0.001):
+        out.ov_master = m
+        got = out.ov_rgb(color, 0.10)
+        ok = ok and all(g >= 1 for g in got)
+    out.ov_master = 0.01
+    dark = out.ov_rgb((60, 200, 9), 0.10)   # 60 lights at full global; 9 is under the black point
+    check(ok and dark[0] >= 1 and dark[1] >= 1 and dark[2] == 0,
+          "master: at low global every lit clock channel keeps PWM >= 1 (no hue loss), black stays black")
+    out.ov_master = 0.0
+    check(out.ov_rgb(color, 0.10) == (0, 0, 0), "master: global 0 blanks overlays")
+    out.ov_master = 0.01
+    out.level = 0.01   # end of a fade: below LIFT_MIN_PEAK, so the lift lets go and it reaches black
+    check(out.ov_rgb(color, 0.10) == (0, 0, 0), "master: fades still reach black at low global")
+    out.level = 1.0
+
+    # 3. Clock digits scale with global; box darkening (relative to the scene) is unchanged;
+    #    a low-global frame is stable (no flicker between identical frames)
+    t_tuple = (2026, 12, 12, 10, 8, 0, 5, 346)
+
+    def render(master):
+        lumitron_run._NP = None
+        np = lumitron_run.get_np(dcfg, "mstc")
+        o = lumitron_out.Output(dcfg, devices.build_index_table(dcfg), np, Power(dcfg), brightness=0.30)
+        o.ov_master = master
+        o.power.led_budget_ma = lambda: 1e9   # no ACL: compare the box itself, not the limiter
+        fb = o.fb
+        for i in range(len(fb)):
+            fb[i] = (i * 37 + 19) & 255
+        ov = ov_clock.ClockOverlay(dcfg, {"layout": "stack", "anchor": "tr", "blocking": "box"})
+        o.overlays.append(ov)
+        saved_v, saved_l = lumitron_time.time_valid, lumitron_time.local_time
+        lumitron_time.time_valid = lambda: True
+        lumitron_time.local_time = lambda tz_hours=None, use_dst=None: t_tuple
+        cap = []
+        orig_w = np.write
+        np.write = lambda: (cap.append(bytes(o.nb)), orig_w())
+        try:
+            o.present()
+            o.present()
+        finally:
+            lumitron_time.time_valid, lumitron_time.local_time = saved_v, saved_l
+        return cap, ov, o
+
+    def px(frame, o, p):
+        b = o.idxb[p]
+        return frame[b + o.ro], frame[b + o.go], frame[b + o.bo]
+
+    f1, ov1, o1 = render(1.0)
+    f5, ov5, o5 = render(0.5)
+    fl, ovl, ol = render(0.02)
+    d1 = px(f1[0], o1, ov1._hours[0])
+    d5 = px(f5[0], o5, ov5._hours[0])
+    dl = px(fl[0], ol, ovl._hours[0])
+    check(d1 == o1.ov_rgb(ov1.col_hours, ov1.scale) and all(abs(b - a * 0.5) <= 1 for a, b in zip(d1, d5)),
+          "master: clock digits at global 50%% are half of 100%% (%s -> %s)" % (d1, d5))
+    check(all(v >= 1 for v in dl) and fl[0] == fl[1],
+          "master: clock at global 2%% keeps every channel lit %s and repeats identically" % (dl,))
+    check(ov1._block and all(px(f1[0], o1, p) == px(f5[0], o5, p) for p in ov1._block),
+          "master: box darkening is unchanged by global (%d box px)" % len(ov1._block))
+    lumitron_run._NP = None
+    o5 = lumitron_out.Output(dcfg, devices.build_index_table(dcfg), lumitron_run.get_np(dcfg, "mstr"),
+                             Power(dcfg), brightness=0.0)   # blank scene: scale() stays 0
+    o5.power.led_budget_ma = lambda: 1e9
+    o5.present()
+    before = o5.needs_refresh()
+    o5.ov_master = 0.25   # scene scale unchanged: the overlays must still re-present
+    check(not before and o5.needs_refresh(), "master: a global change alone makes needs_refresh() true")
 
 
 def check_blank_scene():
@@ -2820,6 +2938,7 @@ if __name__ == "__main__":
     check_time()
     check_scene_catalog()
     check_brightness_model()
+    check_global_master()
     check_blank_scene()
     check_picture()
     check_dim_and_state()

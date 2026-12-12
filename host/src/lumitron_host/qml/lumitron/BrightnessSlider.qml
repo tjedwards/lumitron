@@ -1,8 +1,9 @@
 import QtQuick
 import QtQuick.Layouts
 
-// 0-100 % slider. With a globalValue (>= 0) it shows the global level as a tick, plus a
-// "Use global" pill while overridden. Commits on release, or 160 ms after keyboard/wheel steps.
+// 0-100 % slider. With a globalValue (>= 0) it shows the level used without an override as a tick
+// (100 % for per-scene sliders, which are relative to the global level), plus a "Use global" pill
+// while overridden. Commits on release, or 160 ms after keyboard/wheel steps.
 ColumnLayout {
     id: root
     property string label: ""
