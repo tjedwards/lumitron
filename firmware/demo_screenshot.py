@@ -22,8 +22,9 @@ Screen Protocol v1 (UDP port 5006):
               - flags bit1 FULL -> band belongs to a full-frame refresh
               Bands are <= ~1.4 KB so they never IP-fragment; only changed rows
               are sent, and nothing at all is sent while the image is static.
-  The panel also displays after draining the socket, so a lost END band only
-  delays a frame instead of stalling it.
+  Each poll drains the whole socket queue and displays once, so when presenting
+  is slower than the stream the panel skips to the newest frame instead of
+  falling behind; a lost END band only delays a frame instead of stalling it.
 
 Event driven: the scene presents only when a frame completes, or when the
 coordinator's fade/dim or an overlay needs a refresh -- otherwise it just polls
@@ -56,6 +57,7 @@ REFRESH_MS = 40          # re-present cadence while a fade or overlay needs it
 
 FLAG_END = 1
 FLAG_FULL = 2
+MAX_DRAIN = 64           # datagrams per poll at most (a 64x64 full frame is ~9 bands)
 
 if hasattr(os, "environ"):
     _env_b = os.environ.get("LUMITRON_BRIGHTNESS")
@@ -100,11 +102,13 @@ class ScreenReceiver:
         fb = self.fb
         got = False
         end = False
-        while True:
+        drained = 0
+        while drained < MAX_DRAIN:  # a flood never starves presenting
             try:
                 data, addr = sock.recvfrom(1536)
             except OSError:
                 break
+            drained += 1
             n_data = len(data)
             if n_data < 5:
                 continue
@@ -127,7 +131,9 @@ class ScreenReceiver:
                 if data[2] & FLAG_END:
                     end = True
                     self.frames += 1
-                    break  # show this frame now; later bands stay queued for the next poll
+                    # Keep draining: when presenting is slower than the stream, the newer frames
+                    # already queued overwrite this one in fb and only the newest is shown. Stopping
+                    # here left them queued, so the panel fell further behind every frame.
             elif tag == 66 and data.startswith(b"BPING"):  # ord('B')
                 try:
                     sock.sendto(self.pong, addr)
