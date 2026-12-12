@@ -39,7 +39,7 @@ VT_LPWSTR = 31
 
 
 class GUID(ctypes.Structure):
-    _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort),
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort),
                 ("Data4", ctypes.c_ubyte * 8)]
 
     @classmethod
