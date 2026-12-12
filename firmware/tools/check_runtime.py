@@ -518,6 +518,57 @@ def check_power_fast_drop():
     power.poll()
     check(power.rail == "usb", "main is not trusted again before MAIN_CONFIRM_MS")
 
+    # Flap guard: the pin reads high without Molex (USB back-feeding the sense node) until the
+    # higher budget sags it. Each drop right after a confirm makes main wait 4x longer.
+    import lumitron_power as lp
+    real_ticks = lp.ticks_ms
+    t = [100000]
+    lp.ticks_ms = lambda: t[0]
+    try:
+        p = Power(cfg)
+        p._pin = pin
+        p.set_rail("usb", "sense")
+        pin.v = 1
+        p.poll()
+        t[0] += lp.MAIN_CONFIRM_MS
+        p.poll()
+        check(p.rail == "main", "flap: main confirmed after 1 s")
+        t[0] += 50
+        pin.v = 0
+        p._on_fall(pin)
+        check(p.rail == "usb" and p.flaps == 1 and p.confirm_ms == 4000, "flap: drop right after confirm -> 4 s")
+        pin.v = 1
+        p.poll()
+        t[0] += 2000
+        p.poll()
+        check(p.rail == "usb", "flap: 2 s high is no longer enough")
+        t[0] += 2000
+        p.poll()
+        check(p.rail == "main", "flap: main after the longer confirm")
+        t[0] += 100
+        pin.v = 0
+        p.poll()
+        check(p.confirm_ms == 16000, "flap: a second flap -> 16 s")
+        pin.v = 1
+        p.poll()
+        t[0] += 16000
+        p.poll()
+        t[0] += lp.STABLE_MS
+        p.poll()
+        check(p.rail == "main" and p.confirm_ms == lp.MAIN_CONFIRM_MS, "flap: forgiven after main holds a minute")
+        t[0] += 10
+        pin.v = 0
+        p.poll()
+        check(p.flaps == 2 and p.confirm_ms == lp.MAIN_CONFIRM_MS, "a real unplug long after confirm is not a flap")
+        p.confirm_ms = lp.CONFIRM_MAX_MS // 2
+        pin.v = 1
+        p.set_rail("main", "sense")
+        p._main_at = t[0]
+        p.drop()
+        check(p.confirm_ms == lp.CONFIRM_MAX_MS, "flap: confirm time is capped")
+    finally:
+        lp.ticks_ms = real_ticks
+
 
 def check_coordinator():
     """Selection plays forever, crash containment, and module unloading in headless runs."""

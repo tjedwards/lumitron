@@ -53,6 +53,9 @@ RAIL_USB = "usb"
 
 LED_QUIESCENT_MA = 0.6     # per LED, all channels off
 MAIN_CONFIRM_MS = 1000     # main rail must be present this long before the budget rises
+FLAP_MS = 5000             # a drop this soon after the sense pin confirmed main = a flap
+CONFIRM_MAX_MS = 300000    # each flap multiplies the confirm time by 4, up to this
+STABLE_MS = 60000          # main held this long after a confirm resets the confirm time
 MIN_LED_BUDGET_MA = 0.0
 
 
@@ -74,6 +77,9 @@ class Power:
         self._hold_usb = False   # PC said "usb" while the main rail still reads present
         self.on_drop = None      # callback() right after the main rail drops (fast current protection)
         self.drops = 0           # main -> USB drops seen by the sense pin
+        self.flaps = 0           # drops right after a main confirm (sense not trustworthy)
+        self.confirm_ms = MAIN_CONFIRM_MS
+        self._main_at = None     # ticks when the sense pin last confirmed main
         pin_no = p.get("sense_pin")
         if IS_MICROPYTHON and pin_no is not None:
             try:
@@ -127,6 +133,15 @@ class Power:
         self._hold_usb = False  # the switch happened; a later rise re-confirms main
         if self.rail == RAIL_USB:
             return
+        at = self._main_at
+        self._main_at = None
+        if at is not None and ticks_diff(ticks_ms(), at) < FLAP_MS:
+            # The pin read high while main was absent (e.g. USB back-feeding the sense node
+            # until the extra LED load sagged it): trust it far less next time.
+            self.flaps += 1
+            c = self.confirm_ms * 4
+            self.confirm_ms = CONFIRM_MAX_MS if c > CONFIRM_MAX_MS else c
+            print("[power] sense flapped (%d): main must now hold %d s" % (self.flaps, self.confirm_ms // 1000))
         self.drops += 1
         self.set_rail(RAIL_USB, "sense")
         cb = self.on_drop
@@ -146,8 +161,12 @@ class Power:
             if self._main_since is None:
                 self._main_since = now
             if (self.rail != RAIL_MAIN and not self._hold_usb
-                    and ticks_diff(now, self._main_since) >= MAIN_CONFIRM_MS):
+                    and ticks_diff(now, self._main_since) >= self.confirm_ms):
                 self.set_rail(RAIL_MAIN, "sense")
+                self._main_at = now
+            elif (self._main_at is not None and self.confirm_ms != MAIN_CONFIRM_MS
+                    and ticks_diff(now, self._main_at) >= STABLE_MS):
+                self.confirm_ms = MAIN_CONFIRM_MS  # main held: the flap is forgiven
         else:
             self.drop()
         return self.rail

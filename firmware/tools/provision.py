@@ -230,6 +230,8 @@ def _format_device_summary(dev):
     for k in ("name", "profile", "channel", "auto_update"):
         if k in dev:
             parts.append("%s=%s" % (k, dev[k]))
+    if isinstance(dev.get("power"), dict) and dev["power"]:
+        parts.append("power={%s}" % ", ".join("%s: %s" % kv for kv in sorted(dev["power"].items())))
     if "feed_url" in dev:
         parts.append("feed=%s" % dev["feed_url"])
     if dev.get("dev_feed"):
