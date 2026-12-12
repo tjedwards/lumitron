@@ -80,7 +80,7 @@ ScrollView {
             spacing: 14
             Level { label: "Brightness"; path: "brightness.standard"; dflt: 1.0 }
             Level { label: "HDR"; path: "brightness.hdr"; dflt: 1.0 }
-            Hint { text: "Baseline levels for all scenes. Per-scene overrides can be adjusted in the Scenes tab." }
+            Hint { text: "Master level for every scene and the clock. Per-scene levels in the Scenes tab are relative to this (100 % = this level)." }
         }
 
         Card {
