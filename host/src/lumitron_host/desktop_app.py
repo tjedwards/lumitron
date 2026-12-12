@@ -178,6 +178,17 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
         logger.error("The Lumitron daemon did not start: %s", dt.error)
         return 1
 
+    # Corner HUD in this process: shows at once on park (a new UI process takes ~1 s to appear)
+    try:
+        from .ui.inproc_hud import create_hud_host
+
+        hud = create_hud_host(app)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Corner HUD: in-process host unavailable: %s", e)
+        hud = None
+    if hud is not None and dt.daemon is not None:
+        dt.daemon.popup_host = hud
+
     tray = QSystemTrayIcon(QIcon(str(TRAY_ICON)) if TRAY_ICON.exists() else QIcon(), app)
     tray.setToolTip("Lumitron")
     menu = QMenu()

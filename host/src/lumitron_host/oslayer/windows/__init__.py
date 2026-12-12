@@ -4,8 +4,8 @@ One hidden top-level window and its message thread (``msgwindow.MessageWindow``)
 display-state notifications, the shutdown block reason and ``SetThreadExecutionState``. The window starts in
 ``start()`` (or lazily, for the CLI's keep-awake) and stops in ``close()``.
 
-Hidden on Windows by design (roadmap section 0): audio output switching, Bluetooth, and the hot corner (tray +
-Manager first). The mouse scene reads Raw Input on the same window (``rawmouse.py``). Desktop dimming belongs to the displays work
+Hidden on Windows by design (roadmap section 0): audio output switching and Bluetooth. The mouse scene reads Raw
+Input on the same window (``rawmouse.py``); the hot corner polls the pointer on a thread (``hotcorner.py``). Desktop dimming belongs to the displays work
 (DDC/CI). Every Windows-only import (``ctypes.WinDLL``, ``winreg``, ``mss``, ``windows_toasts``) is lazy, so this
 package imports on Linux.
 """
@@ -23,6 +23,7 @@ from ..base import (
     Autostart,
     Capabilities,
     DisplayStateEvents,
+    HotCorner,
     IdleMonitor,
     KeepAwake,
     NoArgHandler,
@@ -77,7 +78,7 @@ class WindowsLayer(NullLayer):
         audio=False,
         bluetooth=False,
         desktop_dim=False,
-        hot_corner=False,
+        hot_corner=True,      # pointer polling thread -> the daemon's /park, /unpark (hotcorner.py)
         notifications=True,
         window_activate=True,
         screen_capture=True,
@@ -94,6 +95,7 @@ class WindowsLayer(NullLayer):
         self._closed = threading.Event()
         self._console_handler: Any = None
         self._notifier: Win32Notifier | None = None
+        self._hot_corner: Any = None
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -113,6 +115,9 @@ class WindowsLayer(NullLayer):
 
     async def close(self) -> None:
         self._closed.set()  # first: a WM_ENDSESSION handler waiting for us must return before the window can close
+        hot, self._hot_corner = self._hot_corner, None
+        if hot is not None:
+            await asyncio.to_thread(hot.stop)
         await asyncio.to_thread(self.window.stop)
         handler, self._console_handler = self._console_handler, None
         if handler is not None:
@@ -238,6 +243,13 @@ class WindowsLayer(NullLayer):
         from .adapters import wait_for_pointer_activity
 
         return await wait_for_pointer_activity(min_travel)
+
+    def hot_corner(self) -> HotCorner:
+        if self._hot_corner is None:
+            from .hotcorner import Win32HotCorner
+
+            self._hot_corner = Win32HotCorner()
+        return self._hot_corner
 
     def notifier(self) -> Notifier:
         if self._notifier is None:

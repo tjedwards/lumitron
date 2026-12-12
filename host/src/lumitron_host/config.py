@@ -62,6 +62,15 @@ class PowerConfig:
     pointer_wake_grace_s: float = 5.0
 
 
+CORNER_POSITIONS = ("bottom-left", "bottom-right", "top-left", "top-right")
+
+
+def corner_position(value: object) -> str:
+    """A ``[corner] position`` value, normalised; anything else is the default (bottom-left)."""
+    text = str(value or "").strip().lower().replace("_", "-").replace(" ", "-")
+    return text if text in CORNER_POSITIONS else CORNER_POSITIONS[0]
+
+
 @dataclass
 class CornerConfig:
     enabled: bool = True
@@ -77,6 +86,9 @@ class CornerConfig:
     standby_wake_grace_s: float = 1.0
     corner_width_px: int = 4
     corner_height_px: int = 4
+    # Which screen corner parks (and where the HUD opens): bottom-left | bottom-right | top-left | top-right.
+    # On Windows 11 the centred taskbar's Widgets button sits bottom-left and opens on hover.
+    position: str = "bottom-left"
     http_port: int = 49152
     inhibit_sleep: bool = True
     inhibit_screensaver: bool = True
@@ -208,6 +220,7 @@ class AppConfig:
                 standby_wake_grace_s=float(c.get("standby_wake_grace_s", cfg.corner.standby_wake_grace_s)),
                 corner_width_px=int(c.get("corner_width_px", cfg.corner.corner_width_px)),
                 corner_height_px=int(c.get("corner_height_px", cfg.corner.corner_height_px)),
+                position=corner_position(c.get("position", cfg.corner.position)),
                 http_port=int(c.get("http_port", cfg.corner.http_port)),
                 inhibit_sleep=bool(c.get("inhibit_sleep", cfg.corner.inhibit_sleep)),
                 inhibit_screensaver=bool(c.get("inhibit_screensaver", cfg.corner.inhibit_screensaver)),
@@ -334,12 +347,12 @@ wake_on_pointer_when_off = {b(self.power.wake_on_pointer_when_off)}
 pointer_wake_grace_s = {self.power.pointer_wake_grace_s}
 
 [corner]
-# Lower-left corner keep-awake & dim
+# Corner keep-awake & dim (park the pointer in the corner)
 enabled = {b(self.corner.enabled)}
 # "dim" = KDE compositor dimming + keep PC awake (suppresses TV idle blanking too)
 # "screen_off" = TV OLED panel completely off + keep PC awake
 action = "{self.corner.action}"
-# Show minimalist dark-mode HUD pill in bottom-left corner when parked
+# Show minimalist dark-mode HUD pill in that corner when parked
 show_popup = {b(self.corner.show_popup)}
 park_delay_ms = {self.corner.park_delay_ms}
 # Brightness while parked: absolute 0-100 on KDE's brightness scale (HUD left handle)
@@ -348,6 +361,8 @@ dim_percent = {self.corner.dim_percent}
 standby_wake_grace_s = {self.corner.standby_wake_grace_s}
 corner_width_px = {self.corner.corner_width_px}
 corner_height_px = {self.corner.corner_height_px}
+# bottom-left | bottom-right | top-left | top-right
+position = "{self.corner.position}"
 http_port = {self.corner.http_port}
 inhibit_sleep = {b(self.corner.inhibit_sleep)}
 inhibit_screensaver = {b(self.corner.inhibit_screensaver)}

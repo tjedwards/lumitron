@@ -410,7 +410,7 @@ class PowerInhibitor:
 
 
 def install_kwin_corner_script(cfg: CornerConfig, disable_legacy: bool = True) -> None:
-    """Install/update the native KWin declarative script for lower-left corner parking."""
+    """Install/update the native KWin declarative script for corner parking ([corner] position)."""
     KWIN_SCRIPT_DIR.mkdir(parents=True, exist_ok=True)
     (KWIN_SCRIPT_DIR / "contents" / "ui").mkdir(parents=True, exist_ok=True)
 
@@ -434,6 +434,8 @@ Item {{
 
     property int cornerWidth: {cfg.corner_width_px}
     property int cornerHeight: {cfg.corner_height_px}
+    property bool cornerTop: {"true" if cfg.position.startswith("top") else "false"}
+    property bool cornerRight: {"true" if cfg.position.endswith("right") else "false"}
     property int parkDelay: {cfg.park_delay_ms}
     property int httpPort: {cfg.http_port}
     property bool isParked: false
@@ -464,6 +466,12 @@ Item {{
         }}
     }}
 
+    function inRect(cp, x, y, w, h) {{
+        var inX = root.cornerRight ? cp.x >= x + w - root.cornerWidth : cp.x <= x + root.cornerWidth;
+        var inY = root.cornerTop ? cp.y <= y + root.cornerHeight : cp.y >= y + h - root.cornerHeight;
+        return inX && inY;
+    }}
+
     function checkCursor() {{
         var cp = Workspace.cursorPos;
         var inCorner = false;
@@ -472,13 +480,13 @@ Item {{
         if (outs && outs.length > 0) {{
             for (var i = 0; i < outs.length; ++i) {{
                 var g = outs[i].geometry;
-                if (cp.x <= g.x + root.cornerWidth && cp.y >= g.y + g.height - root.cornerHeight) {{
+                if (root.inRect(cp, g.x, g.y, g.width, g.height)) {{
                     inCorner = true;
                     break;
                 }}
             }}
         }} else {{
-            if (cp.x <= root.cornerWidth && cp.y >= Workspace.workspaceHeight - root.cornerHeight) {{
+            if (root.inRect(cp, 0, 0, Workspace.workspaceWidth, Workspace.workspaceHeight)) {{
                 inCorner = true;
             }}
         }}

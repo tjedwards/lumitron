@@ -81,6 +81,7 @@ RI_MOUSE_WHEEL = 0x0400
 WHEEL_DELTA = 120
 SM_CXSCREEN, SM_CYSCREEN = 0, 1
 SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
+MONITOR_DEFAULTTONEAREST = 2
 
 # --- process creation (DETACHED_PROCESS and CREATE_NO_WINDOW are mutually exclusive)
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -138,6 +139,14 @@ class POINT(ctypes.Structure):
 class MIB_IPNETROW(ctypes.Structure):
     _fields_ = [("dwIndex", ctypes.c_uint32), ("dwPhysAddrLen", ctypes.c_uint32), ("bPhysAddr", ctypes.c_ubyte * 8),
                 ("dwAddr", ctypes.c_uint32), ("dwType", ctypes.c_uint32)]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", ctypes.c_uint32)]
 
 
 class RAWINPUTDEVICE(ctypes.Structure):
@@ -253,6 +262,8 @@ def _build() -> Any:  # pragma: no cover - Windows only
     proto(user32.GetLastInputInfo, w.BOOL, ctypes.POINTER(LASTINPUTINFO))
     proto(user32.GetSystemMetrics, ctypes.c_int, ctypes.c_int)
     proto(user32.GetCursorPos, w.BOOL, ctypes.POINTER(POINT))
+    proto(user32.MonitorFromPoint, w.HMONITOR, POINT, w.DWORD)
+    proto(user32.GetMonitorInfoW, w.BOOL, w.HMONITOR, ctypes.POINTER(MONITORINFO))
     proto(user32.RegisterRawInputDevices, w.BOOL, ctypes.POINTER(RAWINPUTDEVICE), w.UINT, w.UINT)
     proto(user32.GetRawInputData, w.UINT, w.HANDLE, w.UINT, w.LPVOID, ctypes.POINTER(w.UINT), w.UINT)
     proto(user32.GetRawInputDeviceList, w.UINT, ctypes.POINTER(RAWINPUTDEVICELIST), ctypes.POINTER(w.UINT), w.UINT)

@@ -62,8 +62,8 @@ class Selection(unittest.TestCase):
         win = oslayer.select("win32").caps
         self.assertTrue(win.power_events and win.screen_lock and win.idle and win.display_state and win.keep_awake)
         self.assertTrue(win.autostart and win.notifications and win.window_activate and win.screen_capture)
-        self.assertTrue(win.pointer)
-        self.assertFalse(win.audio or win.bluetooth or win.hot_corner or win.delay_inhibit)
+        self.assertTrue(win.pointer and win.hot_corner)
+        self.assertFalse(win.audio or win.bluetooth or win.delay_inhibit)
         self.assertFalse(linux.screen_capture)  # Linux captures in screen_worker.py
         self.assertEqual(set(linux._asdict()), set(base.Capabilities._fields))
 

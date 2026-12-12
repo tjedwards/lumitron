@@ -136,6 +136,9 @@ class LGC6Daemon:
         self._update_task: asyncio.Task[None] | None = None
         self._tv_conn_task: asyncio.Task[None] | None = None
         self._popup_proc: asyncio.subprocess.Process | None = None
+        # The tray app's in-process HUD (ui/inproc_hud.py: show(corner, port) / hide(), thread-safe); None: a process
+        self.popup_host: Any = None
+        self._popup_inproc = False
         self._popup_stderr_task: asyncio.Task[None] | None = None
         self._popup_hide_task: asyncio.Task[None] | None = None
         self._tv_lock = asyncio.Lock()
@@ -696,13 +699,23 @@ class LGC6Daemon:
             self._popup_hide_task = None
         if self._popup_proc is not None and self._popup_proc.returncode is None:
             return
+        host = self.popup_host
+        if host is not None:
+            if not self._popup_inproc:
+                try:
+                    self._popup_inproc = bool(host.show(self.cfg.corner.position, self.cfg.corner.http_port))
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("In-process corner HUD failed: %s", e)
+            if self._popup_inproc:
+                return
         try:
             if not ui.window_path("corner").exists():
                 return
             self._popup_proc = await asyncio.create_subprocess_exec(
-                *ui.qml_argv("corner"),
+                *ui.qml_argv("corner", [f"--corner={self.cfg.corner.position}"]),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
+                **ui.spawn_kwargs(),
             )
             self._popup_stderr_task = asyncio.create_task(_drain_stderr(self._popup_proc, "corner HUD"))
             logger.debug("Launched corner HUD popup (pid=%s)", self._popup_proc.pid)
@@ -713,6 +726,12 @@ class LGC6Daemon:
         if self._popup_hide_task and not self._popup_hide_task.done():
             self._popup_hide_task.cancel()
             self._popup_hide_task = None
+        if self._popup_inproc:
+            self._popup_inproc = False
+            try:
+                self.popup_host.hide()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("In-process corner HUD hide failed: %s", e)
         proc = self._popup_proc
         self._popup_proc = None
         if proc is not None and proc.returncode is None:
@@ -1120,6 +1139,17 @@ class LGC6Daemon:
                 code, payload = await self._lumitron_http(method, path, req_body)
                 status = HTTP_STATUS.get(code, f"{code} Error")
                 body = (json.dumps(payload) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif path == "/quit":
+                # Same as the tray's Quit (clean shutdown). POST + a custom header: a web page cannot send that
+                # cross-site without a CORS preflight, which this server never grants.
+                if method != "POST" or headers.get("x-lumitron") != "quit":
+                    status = HTTP_STATUS[403]
+                    body = (json.dumps({"error": "POST with header X-Lumitron: quit"}) + "\n").encode("utf-8")
+                else:
+                    logger.info("Quit requested over the local HTTP port")
+                    asyncio.get_running_loop().call_later(0.1, self._stop_event.set)
+                    body = (json.dumps({"ok": True}) + "\n").encode("utf-8")
                 ctype = "application/json"
             elif path == "/park":
                 asyncio.create_task(self._on_corner_park())

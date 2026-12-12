@@ -2,12 +2,17 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Corner Park HUD (shared body). Launched through a wrapper that places it in the bottom-left
-// corner: ../../corner_popup.qml (KDE layer-shell) or ../plain/corner_popup.qml (PySide6 host).
+// Corner Park HUD (shared body). Launched through a wrapper that places it in the parking corner
+// (`--corner=bottom-left|bottom-right|top-left|top-right`, [corner] position):
+// ../../corner_popup.qml (KDE layer-shell) or ../plain/corner_popup.qml (PySide6 host).
 Window {
     id: win
 
     property int daemonPort: parsePortArg(Qt.application.arguments, 49152)
+    // Set as an initial property by the tray app's in-process HUD (ui/inproc_hud.py); else from argv.
+    property string corner: parseCornerArg(Qt.application.arguments)
+    readonly property bool cornerTop: corner.indexOf("top") === 0
+    readonly property bool cornerRight: corner.indexOf("right") > 0
     property bool expanded: false
     property bool hovered: false
     property int dimPercent: 30
@@ -116,6 +121,18 @@ Window {
 
     ListModel {
         id: quickSinksModel
+    }
+
+    function parseCornerArg(args) {
+        var ok = ["bottom-left", "bottom-right", "top-left", "top-right"];
+        for (var i = 0; i < args.length; i++) {
+            var a = String(args[i]);
+            var raw = "";
+            if (a === "--corner" && i + 1 < args.length) raw = String(args[i + 1]);
+            else if (a.indexOf("--corner=") === 0) raw = a.substring(9);
+            if (ok.indexOf(raw) >= 0) return raw;
+        }
+        return "bottom-left";
     }
 
     function parsePortArg(args, dflt) {
@@ -318,26 +335,26 @@ Window {
         win.lumitronWhy = b.why || "";
     }
 
+    // Two short lines: what the panel shows, then what the clicks do.
     function lumitronTooltip() {
         var head;
         if (win.lumitronError) {
-            head = "Lumitron: " + win.lumitronError;
+            head = win.lumitronError;
         } else if (win.screenError) {
-            head = "Lumitron mirror: " + win.screenError;
+            head = "Mirror: " + win.screenError;
         } else if (win.screenState === "streaming") {
-            head = win.screenPaused ? "Lumitron: Mirror paused (locked)" : "Lumitron: Mirroring live";
+            head = win.screenPaused ? "Mirror paused" : "Mirroring";
         } else if (win.screenState === "selecting") {
-            head = "Lumitron: Selecting mirror region…";
+            head = "Picking a region…";
         } else if (win.screenState === "starting") {
-            head = "Lumitron: Starting screen mirror…";
+            head = "Starting mirror…";
         } else if (!win.lumitronHasPanel) {
-            return "Lumitron: no panel found yet · click: scenes";
+            return "No panel found\nClick: scenes";
         } else {
-            head = "Lumitron: " + (win.lumitronSceneTitle || "unknown scene")
-                + (win.lumitronWhy ? (" (" + win.lumitronWhy + ")") : "");
+            head = win.lumitronSceneTitle || "Unknown scene";
         }
-        return (win.updatesText ? "Update available: " + win.updatesText + " (Settings › Updates)\n" : "")
-            + head + " · click: scenes · right-click: screen mirror";
+        return (win.updatesText ? "Update " + win.updatesText + "\n" : "")
+            + head + "\nClick: scenes · Right-click: mirror";
     }
 
     function openLumitronManager() {
@@ -635,11 +652,12 @@ Window {
         }
     }
 
-    // Invisible bottom-left corner click target: left-click while parked -> TV Standby (wakes on leave).
-    // Cover the full 14px left & bottom margin strips outside `card` so dynamic height/width updates
-    // (e.g. when quick audio pills load) never strand a stationary corner pointer in dead space.
-    MouseArea {
-        anchors.left: parent.left
+    // Invisible corner click target: left-click while parked -> TV Standby (wakes on leave).
+    // Cover the full 14px margin strips along the corner's two screen edges outside `card` so dynamic
+    // height/width updates (e.g. when quick audio pills load) never strand a stationary corner pointer
+    // in dead space.
+    MouseArea {      // the vertical screen edge (left, or right)
+        x: win.cornerRight ? parent.width - width : 0
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: 14
@@ -647,10 +665,10 @@ Window {
         onClicked: win.httpGet("/corner-standby", null)
     }
 
-    MouseArea {
+    MouseArea {      // the horizontal screen edge (bottom, or top)
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.bottom: parent.bottom
+        y: win.cornerTop ? 0 : parent.height - height
         height: 14
         acceptedButtons: Qt.LeftButton
         onClicked: win.httpGet("/corner-standby", null)
@@ -659,8 +677,10 @@ Window {
     Rectangle {
         id: card
         anchors.fill: parent
-        anchors.leftMargin: 14
-        anchors.bottomMargin: 14
+        anchors.leftMargin: win.cornerRight ? 0 : 14
+        anchors.rightMargin: win.cornerRight ? 14 : 0
+        anchors.bottomMargin: win.cornerTop ? 0 : 14
+        anchors.topMargin: win.cornerTop ? 14 : 0
         radius: 13
         color: "#EC111318"
         border.color: "#28FFFFFF"
@@ -825,9 +845,7 @@ Window {
                         }
                     }
 
-                    ToolTip.visible: lumitronArea.containsMouse
-                    ToolTip.delay: 400
-                    ToolTip.text: win.lumitronTooltip()
+                    HudTip { target: lumitronBtn; below: win.cornerTop; shown: lumitronArea.containsMouse; text: win.lumitronTooltip() }
                 }
 
                 Rectangle {
@@ -879,13 +897,11 @@ Window {
                         onClicked: win.toggleBluetooth()
                     }
 
-                    ToolTip.visible: btArea.containsMouse
-                    ToolTip.delay: 400
-                    ToolTip.text: win.btEnabled
-                        ? (win.btConnectedCount > 0
-                            ? ("Bluetooth On (" + win.btConnectedCount + " connected)")
-                            : "Bluetooth On")
-                        : "Bluetooth Off"
+                    HudTip {
+                        target: btBtn; below: win.cornerTop; shown: btArea.containsMouse
+                        text: !win.btEnabled ? "Bluetooth off"
+                            : win.btConnectedCount > 0 ? "Bluetooth on · " + win.btConnectedCount + " connected" : "Bluetooth on"
+                    }
                 }
 
                 Rectangle {
@@ -956,9 +972,7 @@ Window {
                             onClicked: win.toggleAudioMute()
                         }
 
-                        ToolTip.visible: audioMuteArea.containsMouse
-                        ToolTip.delay: 400
-                        ToolTip.text: win.defaultSinkMuted ? "Unmute audio output" : "Mute audio output"
+                        HudTip { target: audioMuteBtn; below: win.cornerTop; shown: audioMuteArea.containsMouse; text: win.defaultSinkMuted ? "Unmute" : "Mute" }
                     }
 
                     Flow {
@@ -1555,9 +1569,7 @@ Window {
                                                 onClicked: win.selectAudioSink(sinkName)
                                             }
 
-                                            ToolTip.visible: devArea.containsMouse && devLabel.truncated
-                                            ToolTip.delay: 400
-                                            ToolTip.text: description
+                                            HudTip { target: devArea.parent; below: win.cornerTop; shown: devArea.containsMouse && devLabel.truncated; text: description }
                                         }
 
                                         // Custom short name input

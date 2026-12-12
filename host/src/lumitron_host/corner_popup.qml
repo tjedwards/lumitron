@@ -8,10 +8,13 @@ import "qml/lumitron"
 CornerHud {
     id: hud
 
-    LayerShell.Window.anchors: LayerShell.Window.AnchorBottom | LayerShell.Window.AnchorLeft
+    LayerShell.Window.anchors: (hud.cornerTop ? LayerShell.Window.AnchorTop : LayerShell.Window.AnchorBottom)
+        | (hud.cornerRight ? LayerShell.Window.AnchorRight : LayerShell.Window.AnchorLeft)
     LayerShell.Window.layer: LayerShell.Window.LayerOverlay
     LayerShell.Window.exclusionZone: -1
     LayerShell.Window.margins.left: 0
+    LayerShell.Window.margins.right: 0
+    LayerShell.Window.margins.top: 0
     LayerShell.Window.margins.bottom: 0
     LayerShell.Window.keyboardInteractivity: hud.expanded
         ? LayerShell.Window.KeyboardInteractivityOnDemand
