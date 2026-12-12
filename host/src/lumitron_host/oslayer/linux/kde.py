@@ -419,7 +419,7 @@ def install_kwin_corner_script(cfg: CornerConfig, disable_legacy: bool = True) -
         "KPlugin": {
             "Id": KWIN_SCRIPT_ID,
             "Name": "LG C6 Corner Dim & Keep-Awake",
-            "Description": "Notifies lumitron daemon when cursor is parked in the lower-left corner",
+            "Description": "Notifies the lumitron daemon when the cursor is parked in the configured screen corner",
             "Authors": [{"Name": "Tim J Edwards"}],
         },
         "X-Plasma-API": "declarativescript",
@@ -522,11 +522,33 @@ Item {{
                 ["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "corner-dim-inhibitEnabled", "false"],
                 check=False,
             )
-        subprocess.run(
-            ["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", f"{KWIN_SCRIPT_ID}Enabled", "true"],
-            check=True,
-        )
-        subprocess.run(["qdbus6", "org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure"], check=False)
-        logger.info("KWin script '%s' installed and reloaded", KWIN_SCRIPT_ID)
+        _set_kwin_corner_script(True)
+        logger.info("KWin script '%s' installed and reloaded (%s corner)", KWIN_SCRIPT_ID, cfg.position)
     except Exception as e:
         logger.warning("Failed enabling KWin script: %s", e)
+
+
+def _set_kwin_corner_script(enabled: bool) -> None:
+    """Enable or disable the corner script in kwinrc and make KWin act on it now. A loaded script keeps running
+    the QML it was loaded with, so it is unloaded first; reconfigure and Scripting.start then load it again
+    (the new corner) if enabled."""
+    subprocess.run(
+        ["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", f"{KWIN_SCRIPT_ID}Enabled",
+         "true" if enabled else "false"],
+        check=True,
+    )
+    subprocess.run(["qdbus6", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", KWIN_SCRIPT_ID],
+                   check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["qdbus6", "org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure"], check=False)
+    if enabled:  # what the KWin Scripts settings page does after a save: load enabled scripts not loaded yet
+        subprocess.run(["qdbus6", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"],
+                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def uninstall_kwin_corner_script() -> None:
+    """Corner "None": disable and unload the corner script (its files stay for the next install)."""
+    try:
+        _set_kwin_corner_script(False)
+        logger.info("KWin script '%s' disabled", KWIN_SCRIPT_ID)
+    except Exception as e:
+        logger.warning("Failed disabling KWin script: %s", e)

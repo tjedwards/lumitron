@@ -246,7 +246,11 @@ class HotCorner(ABC):
     """Tells the daemon when the pointer parks in / leaves the corner (KWin script on Linux)."""
 
     @abstractmethod
-    def install(self, cfg: CornerConfig, disable_legacy: bool = True) -> None: ...
+    def install(self, cfg: CornerConfig, disable_legacy: bool = True) -> None:
+        """Watch ``cfg.position``. Called again after a position change: it must pick up the new corner."""
+
+    def uninstall(self) -> None:
+        """Stop watching (the Settings tab's corner "None"). A later ``install()`` starts again."""
 
 
 class Autostart(ABC):

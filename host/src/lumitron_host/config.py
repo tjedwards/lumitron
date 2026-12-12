@@ -63,12 +63,28 @@ class PowerConfig:
 
 
 CORNER_POSITIONS = ("bottom-left", "bottom-right", "top-left", "top-right")
+CORNER_NONE = "none"  # the UI's "None": no hot corner at all, stored as [corner] enabled = false
+
+
+def _corner_text(value: object) -> str:
+    return str(value or "").strip().lower().replace("_", "-").replace(" ", "-")
 
 
 def corner_position(value: object) -> str:
     """A ``[corner] position`` value, normalised; anything else is the default (bottom-left)."""
-    text = str(value or "").strip().lower().replace("_", "-").replace(" ", "-")
+    text = _corner_text(value)
     return text if text in CORNER_POSITIONS else CORNER_POSITIONS[0]
+
+
+def corner_choice(value: object) -> str | None:
+    """A corner picked in the UI: one of ``CORNER_POSITIONS`` or ``"none"`` (also "off" / "disabled");
+    None if it is neither."""
+    text = _corner_text(value)
+    if text in CORNER_POSITIONS:
+        return text
+    if text in (CORNER_NONE, "off", "disabled"):
+        return CORNER_NONE
+    return None
 
 
 @dataclass
@@ -88,11 +104,27 @@ class CornerConfig:
     corner_height_px: int = 4
     # Which screen corner parks (and where the HUD opens): bottom-left | bottom-right | top-left | top-right.
     # On Windows 11 the centred taskbar's Widgets button sits bottom-left and opens on hover.
+    # Off (enabled = false) there is no corner to park in, so no dim/keep-awake and no HUD; position is kept
+    # for when it is turned back on. The Settings tab's "None" sets enabled = false.
     position: str = "bottom-left"
     http_port: int = 49152
     inhibit_sleep: bool = True
     inhibit_screensaver: bool = True
     inhibit_systemd: bool = True
+
+    @property
+    def choice(self) -> str:
+        """The Settings tab's corner value: the position when enabled, else ``"none"``."""
+        return self.position if self.enabled else CORNER_NONE
+
+    def set_choice(self, choice: str) -> bool:
+        """Apply a ``corner_choice()`` value; True if anything changed."""
+        if choice == CORNER_NONE:
+            changed, self.enabled = self.enabled, False
+            return changed
+        changed = (not self.enabled) or self.position != choice
+        self.enabled, self.position = True, choice
+        return changed
 
 
 @dataclass
@@ -211,8 +243,10 @@ class AppConfig:
 
         if isinstance(raw.get("corner"), dict):
             c = raw["corner"]
+            # Hand-written `position = "none"` (or "off") means the same as enabled = false
+            pos_none = corner_choice(c.get("position")) == CORNER_NONE
             cfg.corner = CornerConfig(
-                enabled=bool(c.get("enabled", cfg.corner.enabled)),
+                enabled=bool(c.get("enabled", cfg.corner.enabled)) and not pos_none,
                 action=str(c.get("action", cfg.corner.action)),
                 show_popup=bool(c.get("show_popup", cfg.corner.show_popup)),
                 park_delay_ms=int(c.get("park_delay_ms", cfg.corner.park_delay_ms)),
@@ -348,6 +382,8 @@ pointer_wake_grace_s = {self.power.pointer_wake_grace_s}
 
 [corner]
 # Corner keep-awake & dim (park the pointer in the corner)
+# false = no hot corner at all: no park, no dim, no HUD (Settings > Corner > None). The tray icon still opens
+# the manager. `position` below is kept for when it is turned back on.
 enabled = {b(self.corner.enabled)}
 # "dim" = KDE compositor dimming + keep PC awake (suppresses TV idle blanking too)
 # "screen_off" = TV OLED panel completely off + keep PC awake
@@ -361,7 +397,7 @@ dim_percent = {self.corner.dim_percent}
 standby_wake_grace_s = {self.corner.standby_wake_grace_s}
 corner_width_px = {self.corner.corner_width_px}
 corner_height_px = {self.corner.corner_height_px}
-# bottom-left | bottom-right | top-left | top-right
+# bottom-left | bottom-right | top-left | top-right ("none" is read as enabled = false)
 position = "{self.corner.position}"
 http_port = {self.corner.http_port}
 inhibit_sleep = {b(self.corner.inhibit_sleep)}

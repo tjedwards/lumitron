@@ -87,8 +87,9 @@ class Win32HotCorner(HotCorner):
             self._notify = http_notify(cfg.http_port)
         if self._thread is not None and self._thread.is_alive():
             return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="lumitron-hot-corner", daemon=True)
+        self._stop = threading.Event()   # its own: an old thread still in a slow notify stays stopped
+        self._thread = threading.Thread(target=self._run, args=(self._stop,), name="lumitron-hot-corner",
+                                        daemon=True)
         self._thread.start()
         logger.info("Hot corner: watching the %s corner (%dx%d px, %d ms)", cfg.position,
                     cfg.corner_width_px, cfg.corner_height_px, cfg.park_delay_ms)
@@ -98,6 +99,13 @@ class Win32HotCorner(HotCorner):
         thread, self._thread = self._thread, None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
+
+    def uninstall(self) -> None:
+        """Corner "None": stop polling; a park in progress is forgotten (the daemon unparks itself)."""
+        self.stop()
+        self.parked = False
+        self._since = None
+        logger.info("Hot corner: off")
 
     def poll(self) -> None:
         """One sample: start or finish the park delay, or unpark."""
@@ -128,6 +136,6 @@ class Win32HotCorner(HotCorner):
                 self.parked = False
                 self._notify("unpark")
 
-    def _run(self) -> None:
-        while not self._stop.wait(POLL_S):
+    def _run(self, stop: threading.Event) -> None:
+        while not stop.wait(POLL_S):
             self.poll()

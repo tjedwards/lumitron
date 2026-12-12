@@ -98,3 +98,48 @@ def spawn_kwargs() -> dict[str, object]:
 def systemd_unit_argv(unit: str, window: str, args: Sequence[str] = (), host: str | None = None) -> list[str]:
     """Linux only: run ``window`` as a transient user unit (single instance, outlives the caller)."""
     return ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", *qml_argv(window, args, host)]
+
+
+# --- Linux tray icon (lumitron_host.ui.tray): one PySide6 process per user session, started by the daemon ---
+
+TRAY_UNIT = "lumitron-tray"
+
+
+def _has_pyside(python: str) -> bool:
+    import subprocess
+
+    try:
+        res = subprocess.run([python, "-c", "import PySide6.QtWidgets"], check=False, capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0
+
+
+def pyside_python(fallback: str | None = None, probe=_has_pyside) -> str | None:
+    """An interpreter that can import PySide6: this one (the ``ui`` extra), else ``fallback`` (the system python3,
+    ``[screen] python``, which distributions ship PySide6 for), else None."""
+    import importlib.util
+
+    if importlib.util.find_spec("PySide6") is not None:
+        return sys.executable
+    if fallback and fallback != sys.executable and probe(fallback):
+        return fallback
+    return None
+
+
+def tray_argv(python: str, port: int) -> list[str]:
+    """The tray process. Under another interpreter than ours (the system python3) this package's directory is
+    appended to ``sys.path``, not prepended with PYTHONPATH: it may be a venv's site-packages, whose compiled
+    modules must not shadow that Python's own (the tray imports only the standard library and PySide6)."""
+    args = ["--port", str(int(port))]
+    if python == sys.executable:
+        return [python, "-m", "lumitron_host.ui.tray", *args]
+    boot = (f"import runpy, sys; sys.path.append({str(PKG_DIR.parent)!r}); "
+            "sys.argv[0] = 'lumitron-tray'; runpy.run_module('lumitron_host.ui.tray', run_name='__main__')")
+    return [python, "-c", boot, *args]
+
+
+def tray_unit_argv(python: str, port: int) -> list[str]:
+    """``tray_argv`` as the transient user unit ``lumitron-tray``: systemd refuses a second one, so there is
+    never more than one icon in the session, and it outlives a daemon restart."""
+    return ["systemd-run", "--user", "--collect", "--quiet", f"--unit={TRAY_UNIT}", *tray_argv(python, port)]

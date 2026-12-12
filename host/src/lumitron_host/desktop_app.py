@@ -20,11 +20,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .tray_menu import TrayMenu, create_tray, qt_classes
+
 logger = logging.getLogger("lumitron_host.desktop_app")
 
 STOP_GRACE_S = 10.0  # a stop request that hasn't finished the daemon by then quits the app anyway
 POLL_MS = 250
-TRAY_ICON = Path(__file__).resolve().parent / "lumitron_assets" / "screen.png"
 
 
 class DaemonThread:
@@ -120,6 +121,32 @@ class DaemonThread:
         self._thread.join(timeout)
 
 
+class InProcessTrayActions:
+    """``tray_menu.TrayActions`` for the daemon in this process: calls go onto its loop with ``dt.submit``."""
+
+    def __init__(self, dt: DaemonThread, layer: Any):
+        self.dt = dt
+        self.layer = layer
+
+    def open_manager(self) -> None:
+        allow = getattr(self.layer, "allow_foreground", None)
+        if allow is not None:
+            allow()  # this click gives us the foreground right; pass it on to the Manager process
+        self.dt.submit(lambda: self.dt.daemon._open_lumitron_ui())
+
+    def corner(self) -> str | None:
+        daemon = self.dt.daemon
+        if daemon is None or self.dt.finished.is_set():
+            return None
+        return daemon.cfg.corner.choice
+
+    def set_corner(self, choice: str) -> None:
+        self.dt.submit(lambda: self.dt.daemon.set_corner_choice(choice))
+
+    def quit(self) -> None:
+        self.dt.request_stop()
+
+
 def setup_logging(log_dir: Path, debug: bool = False) -> None:
     """A rotating log file (the windowed exe has no console)."""
     from logging.handlers import RotatingFileHandler
@@ -157,8 +184,7 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
     setup_logging(layer.paths.log_dir, debug="--debug" in (argv or []))
     try:
         from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
-        from PySide6.QtGui import QAction, QIcon
-        from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+        from PySide6.QtWidgets import QApplication, QSystemTrayIcon
     except ImportError as e:
         logger.error("PySide6 is not installed (%s); install the ui extra", e)
         return 2
@@ -189,51 +215,9 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
     if hud is not None and dt.daemon is not None:
         dt.daemon.popup_host = hud
 
-    tray = QSystemTrayIcon(QIcon(str(TRAY_ICON)) if TRAY_ICON.exists() else QIcon(), app)
-    tray.setToolTip("Lumitron")
-    menu = QMenu()
-
-    def open_manager() -> None:
-        allow = getattr(layer, "allow_foreground", None)
-        if allow is not None:
-            allow()  # this click gives us the foreground right; pass it on to the Manager process
-        dt.submit(lambda: dt.daemon._open_lumitron_ui())
-
-    act_open = QAction("Open Lumitron", menu)
-    act_open.triggered.connect(open_manager)
-    menu.addAction(act_open)
-
-    autostart = layer.autostart()
-    if layer.caps.autostart:
-        act_login = QAction("Start at login", menu)
-        act_login.setCheckable(True)
-        act_login.setChecked(autostart.is_enabled())
-
-        def toggle_login(on: bool) -> None:
-            try:
-                if on:
-                    autostart.enable(start_now=False)
-                else:
-                    autostart.disable()
-            except Exception as e:  # noqa: BLE001
-                logger.warning("Start at login: %s", e)
-            was = act_login.blockSignals(True)
-            try:
-                act_login.setChecked(autostart.is_enabled())
-            finally:
-                act_login.blockSignals(was)
-
-        act_login.triggered.connect(toggle_login)
-        menu.addAction(act_login)
-
-    menu.addSeparator()
-    act_quit = QAction("Quit Lumitron", menu)
-    act_quit.triggered.connect(dt.request_stop)
-    menu.addAction(act_quit)
-    tray.setContextMenu(menu)
-    tray.activated.connect(
-        lambda reason: open_manager() if reason in (QSystemTrayIcon.ActivationReason.Trigger,
-                                                     QSystemTrayIcon.ActivationReason.DoubleClick) else None)
+    actions = InProcessTrayActions(dt, layer)
+    model = TrayMenu(actions, autostart=layer.autostart() if layer.caps.autostart else None)
+    tray, menu = create_tray(app, model, qt_classes())
 
     # Balloon fallback for notifications (no toast channel): clicking the message runs the first action.
     # balloon() is called on the daemon thread; the queued slot updates pending_click and shows on the GUI thread.
