@@ -306,4 +306,27 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
         tray.hide()
         dt.request_stop()
         dt.join(dt.remaining_grace())
+        _shutdown_qt(app, dt, timer, menu)
     return 1 if (dt.error is not None and rc == 0) else rc
+
+
+def _shutdown_qt(app: Any, dt: DaemonThread, *parentless: Any) -> None:
+    """Take Qt down before returning. Closures (``poll`` and the timer that calls it) keep the QApplication alive
+    past ``run()``, and Qt then tore it down inside ExitProcess, in no set order: an access violation in
+    pyside6.abi3.dll on most quits. Order: detach the in-process HUD from the daemon (its thread may still be
+    finishing), delete the parentless objects (a QWidget must not outlive the QApplication), then the
+    application with its children (tray, HUD, bridge)."""
+    import shiboken6
+
+    if dt.daemon is not None:
+        dt.daemon.popup_host = None
+    for obj in parentless:
+        try:
+            if shiboken6.isValid(obj):
+                shiboken6.delete(obj)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Qt shutdown: %s", e)
+    try:
+        app.shutdown()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Qt shutdown failed: %s", e)

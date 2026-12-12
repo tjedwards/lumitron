@@ -50,6 +50,15 @@ if ($Rebuild) {
 }
 
 if (-not $NoStart) {
-    Start-Process $exe
-    Write-Host "Started $exe"
+    # Through Explorer, not Start-Process: a child of this shell inherits its job object, and a tool that runs
+    # this script in a job (Claude's shells and terminal tabs) kills the app with the job, without a log line.
+    Start-Process explorer.exe -ArgumentList "`"$exe`""
+    $deadline = (Get-Date).AddSeconds(20)
+    do {
+        Start-Sleep -Milliseconds 250
+        $listener = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+    } until ($listener -or (Get-Date) -gt $deadline)
+    if (-not $listener) { throw "Started $exe, but nothing listens on 127.0.0.1:$Port after 20 s" }
+    Write-Host "Started $exe (pid $($listener.OwningProcess))"
 }
