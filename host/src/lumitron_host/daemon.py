@@ -159,6 +159,7 @@ class LGC6Daemon:
         # Live presence & state
         self.corner_parked = False
         self.popup_held = False
+        self._popup_hold_seq = -1.0  # newest /popup-hold seq seen: a stale one arriving late is ignored
         self._unpark_pending = False
         self.screen_locked = False
         self.idle_active = False
@@ -822,6 +823,17 @@ class LGC6Daemon:
                     changed = True
             except ValueError:
                 pass
+        if "keep_awake" in query:
+            want = query["keep_awake"][0].lower() in ("1", "true", "yes", "on")
+            c = self.cfg.corner
+            if want != (c.inhibit_sleep or c.inhibit_screensaver):
+                c.inhibit_sleep = c.inhibit_screensaver = c.inhibit_systemd = want
+                changed = True
+                logger.info("Keep awake while parked: %s", "on" if want else "off")
+                if self.corner_parked and self.inhibitor:  # parked now: apply at once, not at the next park
+                    await self.inhibitor.uninhibit()
+                    if want:
+                        await self.inhibitor.inhibit()
         if "screen_dismiss_hud" in query:
             raw_d = query["screen_dismiss_hud"][0].lower()
             want = raw_d in ("1", "true", "yes", "on")
@@ -838,6 +850,7 @@ class LGC6Daemon:
             "idle_screen_off_s": self.cfg.power.idle_screen_off_s,
             "show_popup": self.cfg.corner.show_popup,
             "screen_dismiss_hud": self.cfg.screen.dismiss_hud_on_select,
+            "keep_awake": self.cfg.corner.inhibit_sleep or self.cfg.corner.inhibit_screensaver,
         }
 
     async def _get_audio_state(self) -> dict[str, Any]:
@@ -913,6 +926,10 @@ class LGC6Daemon:
             await self.display_mgr.get_enabled_outputs()  # first park since start: learn normal
         # HUD first: its dim readout counts down while the dim lands, instead of after it.
         await self._show_corner_popup()
+        if not self.corner_parked:
+            # Left the corner while the HUD came up: that unpark's restore ran on an undimmed screen, so dimming
+            # now would stick with nothing left to lift it.
+            return
         await self.display_mgr.dim()
 
     async def _on_corner_standby(self) -> None:
@@ -1165,13 +1182,22 @@ class LGC6Daemon:
                 ctype = "text/plain"
             elif path == "/popup-hold":
                 hold_val = query.get("hold", ["0"])[0] in ("1", "true", "yes")
-                self.popup_held = hold_val
-                if hold_val:
-                    if self._popup_hide_task and not self._popup_hide_task.done():
-                        self._popup_hide_task.cancel()
-                        self._popup_hide_task = None
-                else:
-                    if not self.corner_parked:
+                try:
+                    seq = float(query["seq"][0]) if "seq" in query else None
+                except ValueError:
+                    seq = None
+                # Hold and release race on separate connections: a hold overtaken by its release must not pin
+                # the dim on after the pointer has gone, so one older than the newest seen changes nothing.
+                stale = seq is not None and seq <= self._popup_hold_seq
+                if seq is not None and not stale:
+                    self._popup_hold_seq = seq
+                if not stale:
+                    self.popup_held = hold_val
+                    if hold_val:
+                        if self._popup_hide_task and not self._popup_hide_task.done():
+                            self._popup_hide_task.cancel()
+                            self._popup_hide_task = None
+                    elif not self.corner_parked:
                         asyncio.create_task(self.display_mgr.restore())
                         self._schedule_popup_hide(0.25)
                 body = b"OK\n"

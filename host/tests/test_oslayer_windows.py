@@ -410,6 +410,21 @@ class IdleAndKeepAwake(Win32Case):
         self.assertEqual(calls, [adapters.Win32KeepAwake.FLAGS, win32.ES_CONTINUOUS])
         self.assertEqual(self.win.calls, 2)
 
+    async def test_keep_awake_follows_the_corner_settings(self):
+        from lumitron_host.config import CornerConfig
+
+        cfg = CornerConfig()
+        ka = adapters.Win32KeepAwake(self.win, cfg)
+        self.assertEqual(ka.flags(), adapters.Win32KeepAwake.FLAGS)
+        cfg.inhibit_screensaver = False
+        self.assertEqual(ka.flags(), win32.ES_CONTINUOUS | win32.ES_SYSTEM_REQUIRED)
+        cfg.inhibit_sleep, cfg.inhibit_screensaver = False, True
+        self.assertEqual(ka.flags(), win32.ES_CONTINUOUS | win32.ES_DISPLAY_REQUIRED)
+        cfg.inhibit_screensaver = False  # switched off: inhibit holds nothing
+        await ka.inhibit()
+        self.assertFalse(ka.active)
+        self.assertEqual(self.api.kernel32.SetThreadExecutionState.call_args_list, [])
+
 
 class NotifierTests(unittest.IsolatedAsyncioTestCase):
     async def test_toast_with_actions_runs_async_callback_on_the_loop(self):
@@ -715,7 +730,10 @@ class LayerLifecycle(Win32Case):
 
         with self.assertLogs("lumitron_host.oslayer.windows", "ERROR") as logs:
             adapters._schedule(loop, boom)
-            await asyncio.sleep(0.02)
+            for _ in range(100):  # the error is logged from a future's done callback: wait for it, up to 1 s
+                await asyncio.sleep(0.01)
+                if logs.output:
+                    break
         self.assertIn("callback boom", "\n".join(logs.output))
 
         # Loop-close race: run_coroutine_threadsafe raises RuntimeError -> coroutine must be closed

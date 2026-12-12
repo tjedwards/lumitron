@@ -453,14 +453,29 @@ class Win32IdleMonitor(IdleMonitor):
 
 class Win32KeepAwake(KeepAwake):
     """``SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)`` to inhibit and
-    ``SetThreadExecutionState(ES_CONTINUOUS)`` to release, on the window thread (the state is per-thread)."""
+    ``SetThreadExecutionState(ES_CONTINUOUS)`` to release, on the window thread (the state is per-thread).
+
+    ``[corner] inhibit_sleep`` keeps ``ES_SYSTEM_REQUIRED`` (no sleep), ``inhibit_screensaver`` keeps
+    ``ES_DISPLAY_REQUIRED`` (no display off / screen saver); both off = nothing is held. Read at each inhibit, so
+    the HUD's "Keep awake while parked" switch applies from the next park on."""
 
     supported = True
     FLAGS = win32.ES_CONTINUOUS | win32.ES_SYSTEM_REQUIRED | win32.ES_DISPLAY_REQUIRED
 
-    def __init__(self, window: MessageWindow):
+    def __init__(self, window: MessageWindow, corner_cfg: Any = None):
         self.window = window
+        self.cfg = corner_cfg
         self.active = False
+
+    def flags(self) -> int:
+        if self.cfg is None:
+            return self.FLAGS
+        f = 0
+        if getattr(self.cfg, "inhibit_sleep", True):
+            f |= win32.ES_SYSTEM_REQUIRED
+        if getattr(self.cfg, "inhibit_screensaver", True):
+            f |= win32.ES_DISPLAY_REQUIRED
+        return win32.ES_CONTINUOUS | f if f else 0
 
     async def _set(self, flags: int) -> bool:
         self.window.ensure_started()
@@ -471,7 +486,10 @@ class Win32KeepAwake(KeepAwake):
     async def inhibit(self, app_name: str = "Lumitron-Corner", reason: str = "Mouse pointer parked in corner") -> None:
         if self.active:
             return
-        if await self._set(self.FLAGS):
+        flags = self.flags()
+        if not flags:
+            return  # keep-awake switched off
+        if await self._set(flags):
             self.active = True
             logger.info("Keeping the PC awake (%s)", reason)
         else:

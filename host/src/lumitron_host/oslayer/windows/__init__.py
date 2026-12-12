@@ -237,7 +237,7 @@ class WindowsLayer(NullLayer):
         return Win32DisplayState(self.window) if self._window_ok() else NullDisplayState()
 
     def keep_awake(self, corner_cfg: CornerConfig) -> KeepAwake:
-        return Win32KeepAwake(self.window) if self._window_ok() else NullKeepAwake()
+        return Win32KeepAwake(self.window, corner_cfg) if self._window_ok() else NullKeepAwake()
 
     def pointer_tracker(self, mouse_cfg: MouseConfig) -> PointerTracker:
         if not self._window_ok():

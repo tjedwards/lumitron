@@ -45,6 +45,7 @@ Window {
     property bool screenPaused: false
     property string screenError: ""
     property bool screenDismissHud: true
+    property bool keepAwake: true
 
     // Lumitron panel (the `lumitron` object in /status). The icon is shown whenever the
     // coordinator control is enabled, even before a panel is found (the manager still edits
@@ -470,6 +471,7 @@ Window {
                     }
                     if (data.idle_screen_off_s !== undefined) win.idleSeconds = data.idle_screen_off_s;
                     if (data.screen_dismiss_hud !== undefined) win.screenDismissHud = !!data.screen_dismiss_hud;
+                    if (data.keep_awake !== undefined) win.keepAwake = !!data.keep_awake;
                     win.syncReady = true;
                 } catch (e) {}
             }
@@ -556,9 +558,14 @@ Window {
         });
     }
 
+    // Ordered hold requests: each goes on its own connection, so a quick in-and-out can deliver the release
+    // before the hold. The daemon ignores a seq older than the newest; ms-based so a new HUD outranks an old one.
+    property real holdSeq: 0
+
     function updateHold() {
         var hold = !win.dismissing && (win.expanded || win.hovered);
-        httpGet("/popup-hold?hold=" + (hold ? "1" : "0"), null);
+        win.holdSeq = Math.max(win.holdSeq + 1, Date.now());
+        httpGet("/popup-hold?hold=" + (hold ? "1" : "0") + "&seq=" + win.holdSeq, null);
     }
 
     function setExpanded(state) {
@@ -1382,6 +1389,47 @@ Window {
                                     win.idleSeconds = modelData.secs;
                                     win.applyConfig({ "idle_screen_off_s": modelData.secs });
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // --- Corner: keep the PC awake (no sleep, display off or screen saver) while parked ---
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Text {
+                        text: "Keep awake while parked"
+                        color: "#9CA3AF"
+                        font.pixelSize: 11
+                        Layout.fillWidth: true
+                    }
+
+                    Rectangle {
+                        width: 34
+                        height: 18
+                        radius: 9
+                        color: win.keepAwake ? "#3338BDF8" : "#12FFFFFF"
+                        border.color: win.keepAwake ? "#8038BDF8" : "#28FFFFFF"
+                        border.width: 1
+
+                        Rectangle {
+                            width: 12
+                            height: 12
+                            radius: 6
+                            y: 3
+                            x: win.keepAwake ? parent.width - width - 3 : 3
+                            color: win.keepAwake ? "#7DD3FC" : "#6B7280"
+                            Behavior on x { NumberAnimation { duration: 120 } }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                win.keepAwake = !win.keepAwake;
+                                win.applyConfig({ "keep_awake": win.keepAwake ? 1 : 0 });
                             }
                         }
                     }
