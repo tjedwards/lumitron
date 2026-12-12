@@ -491,6 +491,8 @@ def provision(
         raise ProvisionError("--bin requires --flash")
     if args.name is not None and not devices._valid_device_value("name", args.name):
         raise ProvisionError("--name must be a non-empty string")
+    if args.sense_pin is not None and _sense_pin(args.sense_pin) is False:
+        raise ProvisionError("--sense-pin must be a GPIO number (0..48) or 'none'")
     if args.profile is not None and args.profile not in devices.PANEL_PROFILES:
         raise ProvisionError("unknown --profile %r (valid: %s)" % (args.profile, ", ".join(sorted(devices.PANEL_PROFILES))))
     if args.feed is not None and not devices._valid_device_value("feed_url", args.feed):
@@ -746,6 +748,17 @@ def provision(
         dev["name"] = args.name
     if args.profile is not None:
         dev["profile"] = args.profile
+    if args.sense_pin is not None:
+        power = dict(dev.get("power") or {})
+        pin = _sense_pin(args.sense_pin)
+        if pin is None:
+            power.pop("sense_pin", None)
+        else:
+            power["sense_pin"] = pin
+        if power:
+            dev["power"] = power
+        else:
+            dev.pop("power", None)
     if args.channel is not None:
         dev["channel"] = args.channel
     if args.auto is not None:
@@ -829,6 +842,17 @@ def provision(
     return 0
 
 
+def _sense_pin(text):
+    """--sense-pin value: GPIO int, None for 'none', or False when invalid."""
+    if str(text).strip().lower() == "none":
+        return None
+    try:
+        pin = int(text)
+    except (TypeError, ValueError):
+        return False
+    return pin if 0 <= pin <= 48 else False
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", required=True, help="Serial port (e.g. /dev/ttyACM0, COM5)")
@@ -847,6 +871,8 @@ def build_parser():
     feed_grp.add_argument("--feed", help="Custom/dev update feed URL (sets feed_url + dev_feed)")
     feed_grp.add_argument("--release-feed", help="Signed release feed base URL (verifies with RELEASE_PUBLIC_KEY)")
     ap.add_argument("--name", help="Panel name in device.json")
+    ap.add_argument("--sense-pin", metavar="GPIO|none",
+                    help="Main +5V (Molex) sense pin for USB fallback boards, e.g. 4; 'none' removes it")
     ap.add_argument("--profile", help="Panel profile (%s)" % ", ".join(sorted(devices.PANEL_PROFILES)))
     wifi_grp = ap.add_mutually_exclusive_group()
     wifi_grp.add_argument("--ssid", help="Wi-Fi SSID (password prompted via getpass)")

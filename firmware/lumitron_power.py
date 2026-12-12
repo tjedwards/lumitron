@@ -8,7 +8,11 @@ Every frame's LED current must fit the budget of the rail we are on *now*.
 Rail state comes from, in priority order:
   1. A sense pin on the main +5V rail (device config "power": {"sense_pin": N}),
      with hysteresis: main must read present for MAIN_CONFIRM_MS before the
-     budget is raised; a drop lowers it immediately.
+     budget is raised; a drop lowers it immediately. On the board a falling-edge
+     pin IRQ catches the drop between frames and calls on_drop (Output.emergency_fit
+     re-sends the LEDs already lit, scaled into the USB budget) instead of waiting
+     for the scene's next frame. Circuit: Schottky diode-OR of Molex and USB 5V,
+     Molex 5V -> 10k -> pin -> 15k -> GND (~3.0 V when Molex is present).
   2. Events from the PC daemon (set_rail("usb", "pc") before suspend,
      set_rail("main", "pc") on resume) -- early warning, before the rail switches.
   3. The device default ("rail_default"). Today's hardware has no USB fallback
@@ -68,11 +72,16 @@ class Power:
         self._pin = None
         self._main_since = None
         self._hold_usb = False   # PC said "usb" while the main rail still reads present
+        self.on_drop = None      # callback() right after the main rail drops (fast current protection)
+        self.drops = 0           # main -> USB drops seen by the sense pin
         pin_no = p.get("sense_pin")
         if IS_MICROPYTHON and pin_no is not None:
             try:
+                # No internal pull: the divider's 15k already holds the pin low without Molex,
+                # and a pull-down in parallel would eat into the ~3.0 V high level.
                 self._pin = machine.Pin(pin_no, machine.Pin.IN)
                 self.poll()
+                self._pin.irq(trigger=machine.Pin.IRQ_FALLING, handler=self._on_fall)
             except Exception as e:
                 print("[power] sense pin %s unavailable: %s" % (pin_no, e))
                 self._pin = None
@@ -107,6 +116,26 @@ class Power:
         self.source = source
         return True
 
+    def _on_fall(self, _pin):
+        """Sense pin IRQ (soft: runs between bytecodes, may allocate): main +5V dropped."""
+        self.drop()
+
+    def drop(self):
+        """The main rail is gone: switch to the USB budget now and run on_drop. A bounce
+        costs nothing worse than poll() re-confirming main for MAIN_CONFIRM_MS."""
+        self._main_since = None
+        self._hold_usb = False  # the switch happened; a later rise re-confirms main
+        if self.rail == RAIL_USB:
+            return
+        self.drops += 1
+        self.set_rail(RAIL_USB, "sense")
+        cb = self.on_drop
+        if cb is not None:
+            try:
+                cb()
+            except Exception as e:  # protection must never raise into the IRQ/scene
+                print("[power] on_drop error: %s" % e)
+
     def poll(self):
         """Read the sense pin (if any). Call once per frame; cheap."""
         pin = self._pin
@@ -120,8 +149,5 @@ class Power:
                     and ticks_diff(now, self._main_since) >= MAIN_CONFIRM_MS):
                 self.set_rail(RAIL_MAIN, "sense")
         else:
-            self._main_since = None
-            self._hold_usb = False  # the switch happened; a later rise re-confirms main
-            if self.rail != RAIL_USB:
-                self.set_rail(RAIL_USB, "sense")
+            self.drop()
         return self.rail

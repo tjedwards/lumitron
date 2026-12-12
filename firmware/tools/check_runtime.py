@@ -439,6 +439,86 @@ def check_power_hold():
     check(p.rail == "main", "main re-confirmed after the rail dropped and returned")
 
 
+def check_power_fast_drop():
+    """Fast current protection: a main-rail drop re-sends the lit frame inside the USB budget
+    at once (between frames), and a drop while a frame is composed is fitted before it is sent."""
+    import lumitron_out
+
+    class Pin:
+        v = 1
+
+        def value(self):
+            return self.v
+
+    cfg = devices.get_device_config("21x31")
+    lumitron_run._NP = None
+    os.environ["LUMITRON_RAIL"] = "main"
+    np = lumitron_run.get_np(cfg, "drop")
+    writes = []
+    real_write = np.write
+
+    def write():
+        writes.append(1)
+        real_write()
+    np.write = write
+    power = Power(cfg)
+    pin = Pin()
+    power._pin = pin
+    out = lumitron_out.Output(cfg, devices.build_index_table(cfg), np, power, brightness=1.0)
+    check(power.on_drop == out.emergency_fit, "Output registers its emergency fit with Power")
+    fb = out.fb
+    for i in range(len(fb)):
+        fb[i] = 255  # full white: far over the USB budget
+    out.present()
+    usb_budget = power.usb_total_ma - power.quiescent_ma - power.usb_esp_ma
+    check(out.led_ma > usb_budget, "white frame on main is over the USB budget")
+    n = len(writes)
+    pin.v = 0
+    power._on_fall(pin)  # the falling-edge IRQ, between frames
+    check(power.rail == "usb" and power.drops == 1, "IRQ drop switches to the USB rail")
+    check(len(writes) == n + 1, "emergency fit re-sends the LEDs at once")
+    check(out.led_ma <= power.led_budget_ma(), "re-sent frame fits the USB budget")
+    est = lumitron_out.SUMBUF(out.nb, len(out.nb)) * lumitron_out.MA_PER_LEVEL
+    check(est <= power.led_budget_ma() * 1.001, "np.buf itself was scaled into the USB budget")
+    check(out.emergency_fits == 1, "emergency fit counted")
+    power._on_fall(pin)  # bounce: already on USB, nothing more
+    check(power.drops == 1 and len(writes) == n + 1, "a second edge is a no-op")
+    out.present()
+    check(out.led_ma <= power.led_budget_ma(), "next frame stays inside the USB budget")
+
+    # Drop while a frame is composed: nothing is sent from the IRQ; present() fits the frame.
+    pin.v = 1
+    power.set_rail("main", "sense")
+    out.acl = 1.0
+    real_flush = lumitron_out.FLUSH
+
+    def flush_then_drop(par, bufs):
+        r = real_flush(par, bufs)
+        pin.v = 0
+        power._on_fall(pin)
+        return r
+    lumitron_out.FLUSH = flush_then_drop
+    try:
+        n = len(writes)
+        out.present()
+    finally:
+        lumitron_out.FLUSH = real_flush
+    check(len(writes) == n + 1, "mid-frame drop: one write (the fitted frame)")
+    check(power.rail == "usb" and out.led_ma <= power.led_budget_ma(), "mid-frame drop: frame sent inside the USB budget")
+    check(not out._presenting, "present() clears its in-progress flag")
+
+    # The housekeeping poll catches a drop too (no IRQ), and main needs re-confirming.
+    pin.v = 1
+    power.set_rail("main", "sense")
+    out.present()
+    pin.v = 0
+    power.poll()
+    check(power.rail == "usb", "poll() sees the drop without the IRQ")
+    pin.v = 1
+    power.poll()
+    check(power.rail == "usb", "main is not trusted again before MAIN_CONFIRM_MS")
+
+
 def check_coordinator():
     """Selection plays forever, crash containment, and module unloading in headless runs."""
     import lumitron_coord
@@ -2684,6 +2764,7 @@ if __name__ == "__main__":
     check_mouse()
     check_fade_black()
     check_power_hold()
+    check_power_fast_drop()
     check_coordinator()
     check_time()
     check_scene_catalog()

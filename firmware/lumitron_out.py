@@ -386,6 +386,9 @@ class Output:
         self.led_ma = 0.0             # last frame's lit-LED estimate
         self.blanked = 0              # frames blanked because nothing fit
         self.acl_trips = 0
+        self.emergency_fits = 0       # lit frames re-sent at once because the rail dropped
+        self._presenting = False      # inside present(): it re-checks the budget before sending
+        power.on_drop = self.emergency_fit  # fast current protection (lumitron_power)
         self._lut_key = None
         self._ov_offs = []            # np.buf byte offsets touched by overlays this frame
         self._ov_old = bytearray()    # their original values (restored after the write)
@@ -610,8 +613,39 @@ class Output:
             if v:
                 nb[i] = int(v * k)
 
+    def emergency_fit(self):
+        """Fast current protection (Power.on_drop): the main rail just dropped, so the LEDs
+        lit now may draw more than the USB rail can give. Scale the last frame into the new
+        budget and re-send it at once instead of waiting for the scene's next frame. During
+        present() the frame is not finished yet: present() re-checks the budget before it
+        transmits, so nothing is sent from here."""
+        if self._presenting:
+            return
+        budget = self.power.led_budget_ma()
+        est = self.led_ma
+        if est <= budget:
+            return
+        k = (budget / est) * 0.97 if budget > 0 else 0.0
+        self._fit_now(k)
+        self.led_ma = est * k
+        self.est_ma = self.led_ma + self.power.quiescent_ma
+        self.np.write()
+
+    def _fit_now(self, k):
+        self._scale_nb(k)
+        a = self.acl * k
+        self.acl = ACL_MIN if a < ACL_MIN else a  # the next frames start from the cut, not 1.0
+        self.emergency_fits += 1
+
     def present(self, raw=False):
         """Flush (unless raw), apply overlays, enforce the budget, transmit."""
+        self._presenting = True
+        try:
+            return self._present(raw)
+        finally:
+            self._presenting = False
+
+    def _present(self, raw):
         self._last_rail = self.power.poll()
         budget = self.power.led_budget_ma()
         if self.acl_per_frame:
@@ -663,6 +697,13 @@ class Output:
             if not blanked:
                 est += self._apply_hdr(budget - est) * MA_PER_LEVEL
             self.hdr = []
+
+        late = self.power.led_budget_ma()
+        if late < budget and est > late:
+            # The rail dropped while this frame was composed (sense pin IRQ): fit it now.
+            k = (late / est) * 0.97 if late > 0 else 0.0
+            self._fit_now(k)
+            est *= k
 
         self.led_ma = est
         self.est_ma = est + self.power.quiescent_ma
