@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..base import (
+    AudioBackend,
     Autostart,
     Capabilities,
     DesktopDimmer,
@@ -76,7 +77,7 @@ class WindowsLayer(NullLayer):
         keep_awake=True,
         pointer=True,         # mouse scene: Raw Input on the hidden window
         autostart=True,
-        audio=False,
+        audio=True,           # Core Audio outputs: list, switch default, mute (audio.py)
         bluetooth=False,
         desktop_dim=True,     # Magnification colour effect (dimmer.py)
         hot_corner=True,      # pointer polling thread -> the daemon's /park, /unpark (hotcorner.py)
@@ -98,6 +99,7 @@ class WindowsLayer(NullLayer):
         self._notifier: Win32Notifier | None = None
         self._hot_corner: Any = None
         self._dimmer: Any = None
+        self._audio: Any = None
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -255,6 +257,13 @@ class WindowsLayer(NullLayer):
 
             self._hot_corner = Win32HotCorner()
         return self._hot_corner
+
+    def audio(self) -> AudioBackend:
+        if self._audio is None:
+            from .audio import Win32Audio
+
+            self._audio = Win32Audio()
+        return self._audio
 
     def display_dimmer(self, dim_percent: int = 30) -> DesktopDimmer:
         if self._dimmer is None:
