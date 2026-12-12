@@ -202,3 +202,8 @@ class KWinHotCorner(HotCorner):
         from .kde import install_kwin_corner_script
 
         install_kwin_corner_script(cfg, disable_legacy=disable_legacy)
+
+    def uninstall(self) -> None:
+        from .kde import uninstall_kwin_corner_script
+
+        uninstall_kwin_corner_script()

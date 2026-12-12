@@ -17,6 +17,9 @@ QtObject {
     property var pollXhr: null            // the state request in flight, its sequence number and start
     property int pollSeq: 0
     property double pollStarted: 0
+    property int pcConfigSeq: 0           // newest /config request: older answers are ignored
+    property var pcConfig: ({})           // GET /config: the PC app's own settings (config.toml), e.g. corner
+    readonly property string corner: typeof pcConfig.corner === "string" ? pcConfig.corner : ""
     property bool updateRequested: false
     property string updateError: ""
     signal failed(string text)
@@ -159,6 +162,7 @@ QtObject {
             var wasUp = apiUp, wasOnline = panelOnline;
             applyState(body);         // before apiUp: bindings never see "up" with an old state
             apiUp = true;
+            if (!wasUp) loadPcConfig();
             if (!wasUp || (!wasOnline && panelOnline)) { loadScenes(); pollScreen(); }
         });
         if (!done) pollXhr = x;           // a request that failed at once is not in flight
@@ -184,6 +188,25 @@ QtObject {
             if (code === 200 && body && typeof body.state === "string") screenState = body.state;
             else if (code !== 200) failed(errText(code, body));
             poll();
+        });
+    }
+
+    // The PC app's settings go through the daemon's /config (applied live, saved to config.toml).
+    function loadPcConfig() {
+        var seq = ++pcConfigSeq;
+        request("GET", "/config", null, function(code, body) {
+            if (seq === pcConfigSeq && code === 200 && body && typeof body === "object") pcConfig = body;
+        });
+    }
+    // "top-left" | "top-right" | "bottom-left" | "bottom-right" | "none" (no hot corner, no HUD)
+    function setCorner(value) {
+        var before = pcConfig, seq = ++pcConfigSeq;
+        pcConfig = Object.assign({}, pcConfig, { "corner": value });   // the choice shows at once
+        request("GET", "/config?corner=" + encodeURIComponent(value), null, function(code, body) {
+            if (seq !== pcConfigSeq) return;
+            if (code === 200 && body && typeof body === "object") { pcConfig = body; return; }
+            pcConfig = before;
+            failed(errText(code, body));
         });
     }
 
@@ -264,6 +287,7 @@ QtObject {
         interval: 3000; repeat: true; running: store.active && store.apiUp; onTriggered: store.pollScreen()
     }
     readonly property Timer scenesPoll: Timer {
-        interval: 15000; repeat: true; running: store.active && store.apiUp; onTriggered: store.loadScenes()
+        interval: 15000; repeat: true; running: store.active && store.apiUp
+        onTriggered: { store.loadScenes(); store.loadPcConfig(); }   // the tray may have moved the corner
     }
 }

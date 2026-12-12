@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 // Settings tab: global brightness & HDR, orientation (live preview on the panel), status LED
-// (level, solid base colors, pulsing alerts with a flash count) and lock / idle.
+// (level, solid base colors, pulsing alerts with a flash count), lock / idle and the hot corner.
 // Defaults are those of lumitron_config.DEFAULT_SETTINGS.
 ScrollView {
     id: root
@@ -144,6 +144,25 @@ ScrollView {
             }
             Level { visible: Store.setting("lock_idle.action", "") === "dim"; label: "Dim to"; path: "lock_idle.level"; dflt: 0.2 }
             Hint { text: "Applied while your PC is locked or away; the panel returns to your selection automatically." }
+        }
+
+        Card {
+            title: "Hot corner"
+            Layout.fillWidth: true
+            SegmentedChoice {
+                Layout.fillWidth: true
+                options: [{ "value": "top-left", "label": "Top-left" }, { "value": "top-right", "label": "Top-right" },
+                          { "value": "bottom-left", "label": "Bottom-left" }, { "value": "bottom-right", "label": "Bottom-right" },
+                          { "value": "none", "label": "None" }]
+                enabled: Store.apiUp && Store.corner !== ""
+                current: Store.corner
+                onPicked: (v) => Store.setCorner(v)
+            }
+            Hint {
+                text: Store.corner === "none"
+                    ? "No hot corner: the screen never dims on its own and the quick controls stay closed. Open Lumitron from its tray icon or the app launcher."
+                    : "Park the pointer in this corner to dim the screen, keep the PC awake and open the quick controls there."
+            }
         }
 
         Card {

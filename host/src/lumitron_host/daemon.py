@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from . import oslayer
 from .audio_sinks import merge_sinks_with_config
 from .lumitron import LumitronController, LumitronSuspended, Inputs
 from .lumitron_config import ConfigUnreadable
-from .config import AppConfig
+from .config import AppConfig, corner_choice
 from . import ui
 from .oslayer.base import DelayLock, DisplayStateEvents, IdleMonitor, KeepAwake, PowerEvents, ScreenLockMonitor
 from .screen import ScreenMirror
@@ -834,6 +835,10 @@ class LGC6Daemon:
                     await self.inhibitor.uninhibit()
                     if want:
                         await self.inhibitor.inhibit()
+        if "corner" in query:
+            choice = corner_choice(query["corner"][0])
+            if choice is not None and await self.set_corner_choice(choice, save=False):
+                changed = True
         if "screen_dismiss_hud" in query:
             raw_d = query["screen_dismiss_hud"][0].lower()
             want = raw_d in ("1", "true", "yes", "on")
@@ -849,9 +854,43 @@ class LGC6Daemon:
             "normal_brightness": self.display_mgr.normal_pct,
             "idle_screen_off_s": self.cfg.power.idle_screen_off_s,
             "show_popup": self.cfg.corner.show_popup,
+            "corner": self.cfg.corner.choice,
             "screen_dismiss_hud": self.cfg.screen.dismiss_hud_on_select,
             "keep_awake": self.cfg.corner.inhibit_sleep or self.cfg.corner.inhibit_screensaver,
         }
+
+    async def set_corner_choice(self, choice: str, save: bool = True) -> bool:
+        """Settings tab / tray: move the hot corner, or turn it off ("none"), at once. True if it changed.
+
+        A park in progress ends first (dim lifted, keep-awake released) and an open HUD closes, since it sits at
+        the old corner. The hot corner is then re-installed (Linux: the KWin script reloads; Windows: the
+        polling thread reads the new position) or removed. The next park opens the HUD at the new corner."""
+        lock = getattr(self, "_corner_lock", None)
+        if lock is None:
+            lock = self._corner_lock = asyncio.Lock()
+        async with lock:   # install/uninstall run on threads: two quick picks must not finish out of order
+            return await self._set_corner_choice(choice, save)
+
+    async def _set_corner_choice(self, choice: str, save: bool) -> bool:
+        c = self.cfg.corner
+        if not c.set_choice(choice):
+            return False
+        logger.info("Hot corner: %s", c.choice)
+        if self.corner_parked:
+            await self._on_corner_unpark()
+        self.popup_held = False
+        await self._hide_corner_popup()
+        hot = self.os.hot_corner()
+        try:
+            if c.enabled:
+                await asyncio.to_thread(hot.install, c, True)
+            else:
+                await asyncio.to_thread(hot.uninstall)
+        except Exception as e:  # noqa: BLE001 - the setting is saved either way
+            logger.warning("Applying the hot corner failed: %s", e)
+        if save:
+            self.cfg.save()
+        return True
 
     async def _get_audio_state(self) -> dict[str, Any]:
         sinks, default_sink = await self.audio_mgr.list_sinks()
@@ -924,6 +963,8 @@ class LGC6Daemon:
             await self.inhibitor.inhibit()
         if self.display_mgr.normal_pct is None:
             await self.display_mgr.get_enabled_outputs()  # first park since start: learn normal
+        if not self.corner_parked:
+            return  # unparked meanwhile (left the corner, or the corner was turned off / moved)
         # HUD first: its dim readout counts down while the dim lands, instead of after it.
         await self._show_corner_popup()
         if not self.corner_parked:
@@ -1171,7 +1212,8 @@ class LGC6Daemon:
                     body = (json.dumps({"ok": True}) + "\n").encode("utf-8")
                 ctype = "application/json"
             elif path == "/park":
-                asyncio.create_task(self._on_corner_park())
+                if self.cfg.corner.enabled:  # corner "None": a KWin script still unloading may send one more
+                    asyncio.create_task(self._on_corner_park())
                 body = b"OK\n"
                 ctype = "text/plain"
             elif path == "/unpark":
@@ -1682,6 +1724,64 @@ class LGC6Daemon:
             except (ProcessLookupError, OSError):
                 pass
 
+    # --- Linux tray icon (ui/tray.py; Windows has its own in desktop_app.py) ---
+
+    async def _start_tray(self) -> None:
+        """Linux: start the tray icon process as the user unit ``lumitron-tray`` unless it already runs (a daemon
+        restarted by systemd finds its tray still there). No PySide6 or no systemd: no icon, nothing else lost."""
+        layer = getattr(self, "os", None)
+        if layer is None or layer.name != "linux" or os.environ.get("LUMITRON_TRAY", "1") == "0":
+            return
+        try:
+            python = await asyncio.to_thread(ui.pyside_python, self.cfg.screen.python)
+            if python is None:
+                logger.info("Tray icon: no Python with PySide6 found (install the ui extra or the distribution's "
+                            "PySide6 for %s); running without one", self.cfg.screen.python)
+                return
+            proc = await asyncio.create_subprocess_exec(
+                "systemctl", "--user", "is-active", "--quiet", ui.TRAY_UNIT,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await _communicate(proc, 5.0)
+            if proc.returncode == 0:
+                logger.info("Tray icon: %s already running", ui.TRAY_UNIT)
+                self._tray_started = True
+                return
+            for attempt in range(2):  # a restart's old unit may still be going away: one retry
+                proc = await asyncio.create_subprocess_exec(
+                    *ui.tray_unit_argv(python, self.cfg.corner.http_port),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                _, err = await _communicate(proc, 5.0)
+                if proc.returncode == 0:
+                    break
+                if attempt:
+                    logger.info("Tray icon: systemd-run failed: %s", err.decode("utf-8", errors="ignore").strip())
+                    return
+                await asyncio.sleep(2.0)
+            self._tray_started = True
+            logger.info("Tray icon: started %s (%s)", ui.TRAY_UNIT, python)
+        except (OSError, asyncio.TimeoutError) as e:
+            logger.info("Tray icon: not started (%s)", e)
+
+    async def _stop_tray(self) -> None:
+        """The tray goes with the daemon (Quit, or ``systemctl --user stop``)."""
+        task = getattr(self, "_tray_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        if not getattr(self, "_tray_started", False):
+            return
+        self._tray_started = False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "systemctl", "--user", "stop", "--no-block", ui.TRAY_UNIT,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await _communicate(proc, 3.0)
+        except (OSError, asyncio.TimeoutError) as e:
+            logger.debug("Stopping the tray icon failed: %s", e)
+
     # --- OS Setup & Main Lifecycle ---
 
     async def _setup_os(self) -> None:
@@ -1718,6 +1818,9 @@ class LGC6Daemon:
             logger.error("Could not listen on 127.0.0.1:%d: %s", self.cfg.corner.http_port, e)
         if self.cfg.corner.enabled:
             self.os.hot_corner().install(self.cfg.corner, disable_legacy=True)
+        else:
+            self.os.hot_corner().uninstall()  # turned off while the daemon was down: no script left behind
+        self._tray_task = asyncio.create_task(self._start_tray())
 
         self._tv_conn_task = asyncio.create_task(self._tv_connection_loop())
 
@@ -1798,6 +1901,7 @@ class LGC6Daemon:
                 pass
 
         await self._hide_corner_popup()
+        await self._stop_tray()
         await self._close_lumitron_ui_process()
         await self.display_mgr.restore()
         if self.inhibitor:
