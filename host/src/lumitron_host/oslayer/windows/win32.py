@@ -20,6 +20,7 @@ WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_QUERYENDSESSION = 0x0011
 WM_ENDSESSION = 0x0016
+WM_INPUT = 0x00FF
 WM_POWERBROADCAST = 0x0218
 WM_WTSSESSION_CHANGE = 0x02B1
 WM_APP = 0x8000
@@ -61,6 +62,25 @@ VK_LBUTTON, VK_RBUTTON, VK_MBUTTON = 0x01, 0x02, 0x04
 CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT = 0, 1, 2, 5, 6
 MIB_IPNET_TYPE_DYNAMIC = 3
 MIB_IPNET_TYPE_STATIC = 4
+
+# --- Raw Input (mouse scene)
+HID_USAGE_PAGE_GENERIC = 0x01
+HID_USAGE_GENERIC_MOUSE = 0x02
+RIDEV_REMOVE = 0x00000001
+RIDEV_INPUTSINK = 0x00000100
+RID_INPUT = 0x10000003
+RIM_TYPEMOUSE = 0
+MOUSE_MOVE_ABSOLUTE = 0x01
+MOUSE_VIRTUAL_DESKTOP = 0x02
+RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP = 0x0001, 0x0002
+RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP = 0x0004, 0x0008
+RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP = 0x0010, 0x0020
+RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP = 0x0040, 0x0080
+RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP = 0x0100, 0x0200
+RI_MOUSE_WHEEL = 0x0400
+WHEEL_DELTA = 120
+SM_CXSCREEN, SM_CYSCREEN = 0, 1
+SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
 
 # --- process creation (DETACHED_PROCESS and CREATE_NO_WINDOW are mutually exclusive)
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -118,6 +138,32 @@ class POINT(ctypes.Structure):
 class MIB_IPNETROW(ctypes.Structure):
     _fields_ = [("dwIndex", ctypes.c_uint32), ("dwPhysAddrLen", ctypes.c_uint32), ("bPhysAddr", ctypes.c_ubyte * 8),
                 ("dwAddr", ctypes.c_uint32), ("dwType", ctypes.c_uint32)]
+
+
+class RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [("usUsagePage", ctypes.c_ushort), ("usUsage", ctypes.c_ushort), ("dwFlags", ctypes.c_uint32),
+                ("hwndTarget", ctypes.c_void_p)]
+
+
+class RAWINPUTDEVICELIST(ctypes.Structure):
+    _fields_ = [("hDevice", ctypes.c_void_p), ("dwType", ctypes.c_uint32)]
+
+
+class RAWINPUTHEADER(ctypes.Structure):
+    _fields_ = [("dwType", ctypes.c_uint32), ("dwSize", ctypes.c_uint32), ("hDevice", ctypes.c_void_p),
+                ("wParam", ctypes.c_size_t)]
+
+
+class RAWMOUSE(ctypes.Structure):
+    # usFlags, then a ULONG-aligned union { ULONG ulButtons; struct { USHORT usButtonFlags, usButtonData; } }
+    _fields_ = [("usFlags", ctypes.c_ushort), ("_pad", ctypes.c_ushort), ("usButtonFlags", ctypes.c_ushort),
+                ("usButtonData", ctypes.c_ushort), ("ulRawButtons", ctypes.c_uint32), ("lLastX", ctypes.c_int32),
+                ("lLastY", ctypes.c_int32), ("ulExtraInformation", ctypes.c_uint32)]
+
+
+class RAWINPUT_MOUSE(ctypes.Structure):
+    """``RAWINPUT`` with only the mouse arm of its union (the only usage we register)."""
+    _fields_ = [("header", RAWINPUTHEADER), ("mouse", RAWMOUSE)]
 
 
 def parse_ipnet_table(buf: bytes) -> list[tuple[str, int]]:
@@ -207,6 +253,9 @@ def _build() -> Any:  # pragma: no cover - Windows only
     proto(user32.GetLastInputInfo, w.BOOL, ctypes.POINTER(LASTINPUTINFO))
     proto(user32.GetSystemMetrics, ctypes.c_int, ctypes.c_int)
     proto(user32.GetCursorPos, w.BOOL, ctypes.POINTER(POINT))
+    proto(user32.RegisterRawInputDevices, w.BOOL, ctypes.POINTER(RAWINPUTDEVICE), w.UINT, w.UINT)
+    proto(user32.GetRawInputData, w.UINT, w.HANDLE, w.UINT, w.LPVOID, ctypes.POINTER(w.UINT), w.UINT)
+    proto(user32.GetRawInputDeviceList, w.UINT, ctypes.POINTER(RAWINPUTDEVICELIST), ctypes.POINTER(w.UINT), w.UINT)
     proto(user32.GetAsyncKeyState, ctypes.c_short, ctypes.c_int)
     proto(user32.FindWindowW, w.HWND, w.LPCWSTR, w.LPCWSTR)
     proto(user32.IsIconic, w.BOOL, w.HWND)

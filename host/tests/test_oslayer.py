@@ -62,7 +62,8 @@ class Selection(unittest.TestCase):
         win = oslayer.select("win32").caps
         self.assertTrue(win.power_events and win.screen_lock and win.idle and win.display_state and win.keep_awake)
         self.assertTrue(win.autostart and win.notifications and win.window_activate and win.screen_capture)
-        self.assertFalse(win.audio or win.bluetooth or win.hot_corner or win.pointer or win.delay_inhibit)
+        self.assertTrue(win.pointer)
+        self.assertFalse(win.audio or win.bluetooth or win.hot_corner or win.delay_inhibit)
         self.assertFalse(linux.screen_capture)  # Linux captures in screen_worker.py
         self.assertEqual(set(linux._asdict()), set(base.Capabilities._fields))
 
@@ -75,8 +76,6 @@ class WindowsLayerHiddenFeatures(unittest.IsolatedAsyncioTestCase):
         self.win = oslayer.select("win32")
 
     async def test_hidden_features_report_unsupported(self):
-        cfg = SimpleNamespace(enabled=False)
-        self.assertFalse(self.win.pointer_tracker(cfg).get_state()["available"])
         self.assertEqual(await self.win.audio().list_sinks(), ([], ""))
         self.assertFalse((await self.win.bluetooth().get_state())["available"])
         dim = self.win.display_dimmer(40)
@@ -92,8 +91,6 @@ class WindowsLayerHiddenFeatures(unittest.IsolatedAsyncioTestCase):
             await self.win.audio().set_all_sinks_mute(True)
         with self.assertRaises(NotImplementedError):
             await self.win.bluetooth().set_enabled(True)
-        with self.assertRaises(NotImplementedError):
-            await self.win.pointer_tracker(SimpleNamespace()).set_enabled(True)
 
     @unittest.skipIf(sys.platform == "win32", "uses the real console handler there")
     def test_stop_handler_uses_signal_not_add_signal_handler(self):

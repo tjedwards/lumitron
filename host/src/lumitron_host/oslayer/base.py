@@ -160,6 +160,12 @@ class PointerTracker(ABC):
     @abstractmethod
     def get_state(self) -> dict[str, Any]: ...
 
+    def set_scope(self, scope: Any) -> None:
+        """Limit streaming to the panels ``scope()`` names (a set of IPs, re-read on every send; an empty set sends
+        to none), or ``None`` for LAN auto-discovery. The Lumitron controller scopes the mouse scene to the panel
+        it paired with: a bare mouse-scene ``BPONG`` carries no device id, so discovery alone also finds other
+        PCs' panels."""
+
 
 # --------------------------------------------------------------------------- desktop
 

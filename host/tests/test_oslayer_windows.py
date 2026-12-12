@@ -15,7 +15,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from lumitron_host import oslayer
-from lumitron_host.oslayer.windows import WindowsLayer, adapters, capture, msgwindow, win32
+from lumitron_host.config import MouseConfig
+from lumitron_host.oslayer.windows import WindowsLayer, adapters, capture, msgwindow, rawmouse, win32
 
 WINDOWS = sys.platform == "win32"
 windows_only = unittest.skipUnless(WINDOWS, "real Win32 API")
@@ -804,6 +805,160 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         await cap.stop()
 
 
+class RawMouseDecoderTests(unittest.TestCase):
+    def test_relative_motion_passes_through(self):
+        d = rawmouse.RawMouseDecoder(metrics=lambda i: 1000)
+        self.assertEqual(d.decode(0, 0, 0, 5, -3), (5, -3, 0, []))
+
+    def test_absolute_motion_becomes_pixel_deltas(self):
+        sizes = {win32.SM_CXVIRTUALSCREEN: 3841, win32.SM_CYVIRTUALSCREEN: 1081, win32.SM_CXSCREEN: 1921,
+                 win32.SM_CYSCREEN: 1081}
+        d = rawmouse.RawMouseDecoder(metrics=sizes.__getitem__)
+        virt = win32.MOUSE_MOVE_ABSOLUTE | win32.MOUSE_VIRTUAL_DESKTOP
+        self.assertEqual(d.decode(virt, 0, 0, 0, 0)[:2], (0, 0))           # first report: a baseline only
+        self.assertEqual(d.decode(virt, 0, 0, 65535, 32768)[:2], (3840, 540))
+        self.assertEqual(d.decode(win32.MOUSE_MOVE_ABSOLUTE, 0, 0, 65535, 32768)[:2], (-1920, 0))  # primary only
+        d.reset()
+        self.assertEqual(d.decode(virt, 0, 0, 100, 100)[:2], (0, 0))
+
+    def test_wheel_is_signed_and_adds_up_high_resolution_steps(self):
+        d = rawmouse.RawMouseDecoder(metrics=lambda i: 1)
+        self.assertEqual(d.decode(0, win32.RI_MOUSE_WHEEL, 120, 0, 0)[2], 1)
+        self.assertEqual(d.decode(0, win32.RI_MOUSE_WHEEL, 0x10000 - 240, 0, 0)[2], -2)
+        self.assertEqual([d.decode(0, win32.RI_MOUSE_WHEEL, 40, 0, 0)[2] for _ in range(3)], [0, 0, 1])
+
+    def test_buttons_map_to_scene_bits_in_order(self):
+        d = rawmouse.RawMouseDecoder(metrics=lambda i: 1)
+        flags = (win32.RI_MOUSE_LEFT_BUTTON_DOWN | win32.RI_MOUSE_LEFT_BUTTON_UP | win32.RI_MOUSE_RIGHT_BUTTON_UP
+                 | win32.RI_MOUSE_BUTTON_4_DOWN | win32.RI_MOUSE_BUTTON_5_UP | win32.RI_MOUSE_MIDDLE_BUTTON_DOWN)
+        self.assertEqual(d.decode(0, flags, 0, 0, 0)[3],
+                         [(1, True), (1, False), (2, False), (4, True), (8, True), (16, False)])
+
+
+class RawMouseTrackerTests(Win32Case):
+    async def asyncSetUp(self):
+        self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.rx.bind(("127.0.0.1", 0))
+        self.rx.settimeout(2.0)
+        self.addCleanup(self.rx.close)
+        self.cfg = MouseConfig(enabled=False, target_host="127.0.0.1", udp_port=self.rx.getsockname()[1], hz=120,
+                               send_localhost=False)
+        self.reports: list[win32.RAWINPUT_MOUSE] = []
+
+        def get_raw_input_data(_h, cmd, addr, _psize, hdr):
+            self.assertEqual((cmd, hdr), (win32.RID_INPUT, ctypes.sizeof(win32.RAWINPUTHEADER)))
+            src = self.reports.pop(0)
+            ctypes.memmove(addr, ctypes.addressof(src), ctypes.sizeof(src))
+            return ctypes.sizeof(src)
+
+        def get_device_list(arr, pn, _cb):
+            if arr is None:
+                pn.contents.value = 2
+                return 0
+            arr[0].dwType, arr[1].dwType = win32.RIM_TYPEMOUSE, 1  # a mouse and a keyboard
+            return 2
+
+        self.api.user32.GetRawInputData.side_effect = get_raw_input_data
+        self.api.user32.GetRawInputDeviceList.side_effect = get_device_list
+        self.api.user32.RegisterRawInputDevices.return_value = 1
+        self.tracker = rawmouse.RawInputMouseTracker(self.cfg, self.win, lambda: [],
+                                                     rawmouse.RawMouseDecoder(metrics=lambda i: 1000))
+        self.addAsyncCleanup(self.tracker.stop)
+
+    async def send(self, flags=0, buttons=0, data=0, x=0, y=0, dw_type=win32.RIM_TYPEMOUSE):
+        r = win32.RAWINPUT_MOUSE()
+        r.header.dwType = dw_type
+        r.mouse.usFlags, r.mouse.usButtonFlags, r.mouse.usButtonData = flags, buttons, data
+        r.mouse.lLastX, r.mouse.lLastY = x, y
+        self.reports.append(r)
+        self.assertIsNone(await self.dispatch(win32.WM_INPUT, 0, 0xBEEF))  # DefWindowProc still runs
+
+    async def recv(self):
+        while True:  # the target also gets BPING probes
+            data, _ = await asyncio.to_thread(self.rx.recvfrom, 64)
+            if not data.startswith(b"BPING"):
+                return data.decode().split()
+
+    def registrations(self):
+        out = []
+        for call in self.api.user32.RegisterRawInputDevices.call_args_list:
+            dev = call.args[0].contents
+            out.append((dev.usUsagePage, dev.usUsage, dev.dwFlags, dev.hwndTarget))
+        return out
+
+    async def test_enable_registers_and_streams_motion_and_clicks(self):
+        state = await self.tracker.set_enabled(True)
+        self.assertEqual(self.registrations(), [(1, 2, win32.RIDEV_INPUTSINK, self.win.hwnd)])
+        self.assertTrue(state["active"])
+        self.assertEqual((state["device_count"], state["error"]), (1, ""))
+
+        await self.send(x=3, y=4)
+        await self.send(x=-1, y=1)
+        total = [0, 0]
+        while total != [2, 5]:  # the first report goes out at once, the rest within 1/hz
+            pkt = await self.recv()
+            self.assertEqual(pkt[3:], ["0", "0", "0"])
+            total = [total[0] + int(pkt[1]), total[1] + int(pkt[2])]
+
+        # a press and release reported together still reach the panel as a click
+        await self.send(buttons=win32.RI_MOUSE_LEFT_BUTTON_DOWN | win32.RI_MOUSE_LEFT_BUTTON_UP)
+        self.assertEqual(await self.recv(), ["M", "0", "0", "0", "0", "1"])
+        await self.send(buttons=win32.RI_MOUSE_RIGHT_BUTTON_DOWN | win32.RI_MOUSE_WHEEL, data=120)
+        self.assertEqual(await self.recv(), ["M", "0", "0", "1", "2", "2"])
+        await self.send(dw_type=1, x=50)  # not a mouse report: ignored
+        self.assertEqual(self.tracker._take_pending()[:2], (0, 0))
+
+    async def test_pause_drops_input_and_disable_unregisters(self):
+        await self.tracker.set_enabled(True)
+        self.tracker.set_paused(True)
+        await self.send(x=10)
+        self.assertFalse(self.api.user32.GetRawInputData.called)
+        self.assertFalse(self.tracker.get_state()["active"])
+        self.tracker.set_paused(False)
+
+        state = await self.tracker.set_enabled(False)
+        self.assertEqual(self.registrations()[-1], (1, 2, win32.RIDEV_REMOVE, None))
+        self.assertEqual((state["enabled"], state["device_count"]), (False, 0))
+        await self.send(x=10)
+        self.assertFalse(self.api.user32.GetRawInputData.called)
+
+    async def test_registration_failure_is_reported(self):
+        self.api.user32.RegisterRawInputDevices.return_value = 0
+        self.api.get_last_error = lambda: 87
+        state = await self.tracker.set_enabled(True)
+        self.assertFalse(state["active"])
+        self.assertIn("RegisterRawInputDevices failed (87)", state["error"])
+        self.api.user32.RegisterRawInputDevices.return_value = 1
+        await self.tracker._inputs_attach()  # the rescan retries
+        self.assertTrue(self.tracker.get_state()["active"])
+
+    async def test_scope_sends_only_to_the_paired_panel_and_never_probes(self):
+        self.cfg.target_host = "auto"
+        scope = {"127.0.0.1"}
+        self.tracker.set_scope(lambda: scope)
+        sent = []
+        await self.tracker.set_enabled(True)
+        real_sendto = self.tracker._sock.sendto
+        self.tracker._sock = mock.Mock(wraps=self.tracker._sock)
+        self.tracker._sock.sendto.side_effect = lambda data, addr: (sent.append((data, addr)), real_sendto(data, addr))
+        await self.send(x=7)
+        self.assertEqual(await self.recv(), ["M", "7", "0", "0", "0", "0"])
+        self.assertEqual(self.tracker.get_state()["peers"], ["127.0.0.1"])
+        scope = set()  # panel lost: send nowhere, and do not go looking for other PCs' panels
+        sent.clear()
+        await self.send(x=7)
+        await asyncio.sleep(0.05)
+        self.tracker._probe_peers(force=True)
+        self.assertEqual(sent, [])
+        self.assertIsNone(self.tracker._sweep_task)
+
+    async def test_layer_hands_out_the_raw_input_tracker(self):
+        layer = WindowsLayer(self.win)
+        self.assertIsInstance(layer.pointer_tracker(MouseConfig()), rawmouse.RawInputMouseTracker)
+        layer.window_failed = "no window"
+        self.assertFalse(layer.pointer_tracker(MouseConfig()).get_state()["available"])
+
+
 # --------------------------------------------------------------------------- real Win32 (windows-latest)
 
 
@@ -822,6 +977,20 @@ class RealWin32(unittest.IsolatedAsyncioTestCase):
         mw2 = msgwindow.MessageWindow()  # a second window in the same process (class names are unique)
         mw2.ensure_started()
         mw2.stop()
+
+    async def test_raw_input_mouse_registers_on_a_real_window(self):
+        mw = msgwindow.MessageWindow()
+        mw.ensure_started()
+        self.addCleanup(mw.stop)
+        cfg = MouseConfig(enabled=False, target_host="127.0.0.1", udp_port=9, send_localhost=False)
+        tracker = rawmouse.RawInputMouseTracker(cfg, mw, lambda: [])
+        state = await tracker.set_enabled(True)
+        try:
+            self.assertEqual(state["error"] if not tracker._registered else "", "")
+            self.assertGreaterEqual(rawmouse.RawInputMouseTracker.count_mice(), 0)
+        finally:
+            state = await tracker.set_enabled(False)
+        self.assertFalse(tracker._registered)
 
     def test_idle_and_metrics(self):
         try:

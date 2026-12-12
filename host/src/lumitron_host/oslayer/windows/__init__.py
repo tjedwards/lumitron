@@ -5,7 +5,7 @@ display-state notifications, the shutdown block reason and ``SetThreadExecutionS
 ``start()`` (or lazily, for the CLI's keep-awake) and stops in ``close()``.
 
 Hidden on Windows by design (roadmap section 0): audio output switching, Bluetooth, and the hot corner (tray +
-Manager first). The mouse scene (Raw Input) is not ported yet. Desktop dimming belongs to the displays work
+Manager first). The mouse scene reads Raw Input on the same window (``rawmouse.py``). Desktop dimming belongs to the displays work
 (DDC/CI). Every Windows-only import (``ctypes.WinDLL``, ``winreg``, ``mss``, ``windows_toasts``) is lazy, so this
 package imports on Linux.
 """
@@ -72,7 +72,7 @@ class WindowsLayer(NullLayer):
         idle=True,
         display_state=True,
         keep_awake=True,
-        pointer=False,        # mouse scene: Raw Input not ported yet
+        pointer=True,         # mouse scene: Raw Input on the hidden window
         autostart=True,
         audio=False,
         bluetooth=False,
@@ -228,7 +228,11 @@ class WindowsLayer(NullLayer):
         return Win32KeepAwake(self.window) if self._window_ok() else NullKeepAwake()
 
     def pointer_tracker(self, mouse_cfg: MouseConfig) -> PointerTracker:
-        return NullPointerTracker(mouse_cfg)
+        if not self._window_ok():
+            return NullPointerTracker(mouse_cfg)
+        from .rawmouse import RawInputMouseTracker
+
+        return RawInputMouseTracker(mouse_cfg, self.window, self._lan.neighbour_ips)
 
     async def wait_for_pointer_activity(self, min_travel: int = 12) -> bool:
         from .adapters import wait_for_pointer_activity

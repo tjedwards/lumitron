@@ -459,7 +459,13 @@ class LGC6Daemon:
                 logger.info("Mouse streaming is not supported on %s; skipping", self.os.name)
                 self._mouse_unsupported_logged = True
             return
+        # Only the panel this PC is paired with: other PCs' panels in the mouse scene answer the same BPING.
+        self.mouse_tracker.set_scope(self._mouse_scope if want else None)
         await self.mouse_tracker.set_enabled(want)
+
+    def _mouse_scope(self) -> set[str]:
+        host = self.lumitron.host
+        return {host} if host else set()
 
     async def _on_screen_select_start(self) -> None:
         if self.cfg.screen.dismiss_hud_on_select:
