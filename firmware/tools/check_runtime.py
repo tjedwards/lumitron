@@ -1191,8 +1191,10 @@ def check_scene_catalog():
           "scenes: every entry declares its tuned max_brightness")
     hdr_scenes = {n for n, e in scenes.SCENES.items() if e.get("hdr")}
     pc_scenes = {n for n, e in scenes.SCENES.items() if e.get("needs_pc")}
-    check(hdr_scenes == {"forest", "desert", "mouse"},
-          "scenes: hdr true only for forest, desert and mouse (%s)" % sorted(hdr_scenes))
+    non_hdr = {"fire", "matrix", "screen", "clock", "blank", "picture"}
+    check({"forest", "desert", "mouse"} <= hdr_scenes and not (hdr_scenes & non_hdr)
+          and all(isinstance(e.get("hdr"), bool) for e in scenes.SCENES.values()),
+          "scenes: hdr flag is boolean, set on HDR scenes and false on non-HDR core scenes (%d HDR)" % len(hdr_scenes))
     check(pc_scenes == {"screen", "mouse"}, "scenes: needs_pc true only for screen and mouse (%s)" % sorted(pc_scenes))
 
 
@@ -2656,9 +2658,11 @@ def check_tcp_1a():
     import scenes
     names = [e["name"] for e in sc.get("scenes", [])]
     listed = [n for n, e in scenes.SCENES.items() if e.get("kind") != "notify"]
+    req_keys = {"name", "title", "kind", "max_brightness", "hdr", "needs_pc"}
+    opt_keys = req_keys | {"options"}
     check(sc.get("ok") and sorted(names) == sorted(listed) and "picture" not in names
-          and all(set(e) == {"name", "title", "kind", "max_brightness", "hdr", "needs_pc"} for e in sc["scenes"]),
-          "tcp scenes: one entry per non-hidden scene with name/title/kind/max_brightness/hdr/needs_pc")
+          and all(req_keys <= set(e) <= opt_keys for e in sc["scenes"]),
+          "tcp scenes: one entry per non-hidden scene with name/title/kind/max_brightness/hdr/needs_pc (+ optional options)")
     check(r["good"] == {"ok": True} and r["legacy"] == {"ok": True},
           "tcp check_config: good and legacy configs ok (%s, %s)" % (r["good"], r["legacy"]))
     check(r["bad"].get("ok") is False and "selection" in r["bad"].get("error", ""),

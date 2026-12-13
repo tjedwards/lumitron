@@ -187,6 +187,9 @@ class LumitronApiMixin:
                 "thumb": f"lumitron_assets/{name}.png" if (ASSETS_DIR / f"{name}.png").exists() else None,
             }
             entry.update({k: e[k] for k in ("max_brightness", "hdr", "needs_pc") if k in e})
+            opts = e.get("options") or m.get("options")
+            if opts:
+                entry["options"] = opts
             scenes.append(entry)
         return {"scenes": scenes, "source": source}
 

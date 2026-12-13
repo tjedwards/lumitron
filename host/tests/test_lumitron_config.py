@@ -109,6 +109,26 @@ class Patches(unittest.TestCase):
         new, errs = apply_settings_patch({"scenes": {"a": {"hdr": 0.5}}}, {"scenes": {"a": None}})
         self.assertEqual((new, errs), ({}, []))
 
+    def test_scene_params_patch_and_view(self):
+        cfg = {"scenes": {"blackcat": {"brightness": 0.8}}}
+        new, errs = apply_settings_patch(cfg, {"scenes": {"blackcat": {"params": {"mood": "neon", "speed": 1.5, "fireflies": False}}}})
+        self.assertEqual(errs, [])
+        self.assertEqual(new["scenes"]["blackcat"]["params"], {"mood": "neon", "speed": 1.5, "fireflies": False})
+        self.assertEqual(settings_view(new)["scenes"]["blackcat"]["params"], {"mood": "neon", "speed": 1.5, "fireflies": False})
+        # partial merge and single-key reset via null
+        new2, errs = apply_settings_patch(new, {"scenes": {"blackcat": {"params": {"speed": None, "eyes": "cyan"}}}})
+        self.assertEqual(errs, [])
+        self.assertEqual(new2["scenes"]["blackcat"]["params"], {"mood": "neon", "fireflies": False, "eyes": "cyan"})
+        # full params reset via params: null
+        new3, errs = apply_settings_patch(new2, {"scenes": {"blackcat": {"params": None}}})
+        self.assertEqual(errs, [])
+        self.assertEqual(new3["scenes"]["blackcat"], {"brightness": 0.8})
+        self.assertNotIn("params", settings_view(new3)["scenes"]["blackcat"])
+        # invalid param value rejected
+        bad, errs = apply_settings_patch(cfg, {"scenes": {"blackcat": {"params": {"mood": {"nested": 1}}}}})
+        self.assertIs(bad, cfg)
+        self.assertEqual(wheres(errs), ["scenes.blackcat.params.mood"])
+
     def test_settings_patch_errors(self):
         cfg = {}
         for patch, where in [({}, ""), ({"nope": {}}, "nope"), ({"brightness": 3}, "brightness"),

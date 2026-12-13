@@ -445,14 +445,17 @@ class Control:
             reg = scenes.SCENES[name]
             if reg.get("kind") == "notify":
                 continue
-            out.append({
+            item = {
                 "name": name,
                 "title": reg.get("title", name),
                 "kind": reg.get("kind", "ambient"),
                 "max_brightness": reg.get("max_brightness", 0.30),
                 "hdr": bool(reg.get("hdr", False)),
                 "needs_pc": bool(reg.get("needs_pc", False)),
-            })
+            }
+            if reg.get("options"):
+                item["options"] = reg["options"]
+            out.append(item)
         return out
 
     async def _put_config(self, reader, extra, n):

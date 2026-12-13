@@ -83,6 +83,10 @@ def _color(v: Any) -> bool:
     return isinstance(v, list) and len(v) == 3 and all(_int_in(c, 0, 255) for c in v)
 
 
+def _scene_param_val(v: Any) -> bool:
+    return v is None or isinstance(v, (bool, str)) or _num(v) or _color(v)
+
+
 def _clamp(v: Any, lo: float, hi: float, default: float) -> float:
     try:
         return max(lo, min(hi, float(v)))
@@ -255,10 +259,11 @@ def validate_settings_part(obj: dict[str, Any], strict: bool = False) -> list[di
 
     unit = (_unit, _UNIT_MSG)
     section("brightness", {"standard": unit, "hdr": unit}, 'must be {"standard": 0..1, "hdr": 0..1}')
-    scenes = _section(errs, obj, "scenes", "scenes", "must be an object of scene name -> {brightness, hdr, clock}")
+    scenes = _section(errs, obj, "scenes", "scenes", "must be an object of scene name -> {brightness, hdr, clock, params}")
     override: _Rules = {k: (lambda v: v is None or _unit(v), "must be a number 0..1 or null (global)")
                         for k in ("brightness", "hdr")}
     override["clock"] = (lambda v: v is None or isinstance(v, dict), "must be clock options or null (global)")
+    override["params"] = (lambda v: v is None or isinstance(v, dict), "must be an object of scene params or null")
     for name, v in (scenes or {}).items():
         where = f"scenes.{name}"
         if not name:
@@ -268,8 +273,14 @@ def validate_settings_part(obj: dict[str, Any], strict: bool = False) -> list[di
                 section(where, override, "", v)
                 if isinstance(v.get("clock"), dict):  # replaces the global clock options there
                     errs += validate_clock(v["clock"], f"{where}.clock", strict)
+                if isinstance(v.get("params"), dict):
+                    for pk, pv in v["params"].items():
+                        if not isinstance(pk, str) or not pk:
+                            errs.append(_err(f"{where}.params", "keys must be non-empty strings"))
+                        elif not _scene_param_val(pv):
+                            errs.append(_err(f"{where}.params.{pk}", "must be a bool, number, string, [r,g,b] or null"))
             else:
-                errs.append(_err(where, 'must be {"brightness": 0..1|null, "hdr": 0..1|null, "clock": {...}|null}'))
+                errs.append(_err(where, 'must be {"brightness": 0..1|null, "hdr": 0..1|null, "clock": {...}|null, "params": {...}|null}'))
     section("orientation", {k: (lambda v: isinstance(v, bool), "must be true or false")
                             for k in ("invert_x", "invert_y")},
             'must be {"invert_x": bool, "invert_y": bool}')
@@ -465,6 +476,8 @@ def settings_view(obj: dict[str, Any]) -> dict[str, Any]:
         if isinstance(name, str) and name and isinstance(v, dict):
             d["scenes"][name] = {k: (float(v[k]) if _unit(v.get(k)) else None) for k in ("brightness", "hdr")}
             d["scenes"][name]["clock"] = copy.deepcopy(v["clock"]) if isinstance(v.get("clock"), dict) else None
+            if isinstance(v.get("params"), dict) and v["params"]:
+                d["scenes"][name]["params"] = copy.deepcopy(v["params"])
     o = sec("orientation")
     for k in ("invert_x", "invert_y"):
         if isinstance(o.get(k), bool):
@@ -522,7 +535,19 @@ def apply_settings_patch(cfg: dict[str, Any], patch: Any) -> tuple[dict[str, Any
     if "scenes" in patch:
         scenes = new["scenes"] if isinstance(new.get("scenes"), dict) else {}
         for name, v in patch["scenes"].items():
-            _set_or_drop(scenes, name, {} if v is None else _patch_keys(scenes.get(name), v))
+            if v is None:
+                _set_or_drop(scenes, name, {})
+            else:
+                cur_sc = scenes.get(name) if isinstance(scenes.get(name), dict) else {}
+                params_patch = v.get("params") if "params" in v else None
+                rest = {k: val for k, val in v.items() if k != "params"}
+                updated = _patch_keys(cur_sc, rest)
+                if "params" in v:
+                    if params_patch is None:
+                        updated.pop("params", None)
+                    elif isinstance(params_patch, dict):
+                        _set_or_drop(updated, "params", _patch_keys(updated.get("params"), params_patch))
+                _set_or_drop(scenes, name, updated)
         _set_or_drop(new, "scenes", scenes)
     if "lock_idle" in patch:
         pc = new["pc"] if isinstance(new.get("pc"), dict) else {}

@@ -332,8 +332,11 @@ def main():
         if a.scale > 1:
             write_png(img, os.path.join(a.out, "%s@%dx.png" % (name, a.scale)), a.scale)
         reg = scenes.SCENES[name]
-        meta[name] = {"title": reg.get("title", name), "kind": reg.get("kind", "ambient"),
-                      "color": mean_color(img)}
+        entry = {"title": reg.get("title", name), "kind": reg.get("kind", "ambient"),
+                 "color": mean_color(img)}
+        if reg.get("options"):
+            entry["options"] = reg["options"]
+        meta[name] = entry
         print("%-8s %s%s -> %s.png" % (name, meta[name]["color"], " (raw, LUT inverted)" if raw else "", name))
     meta = {k: meta[k] for k in scenes.SCENES if k in meta}   # registry order, drop removed scenes
     with open(meta_path, "w") as f:

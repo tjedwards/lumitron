@@ -1,0 +1,839 @@
+"""demo_torch.py -- Wall Torch on a Stone Dungeon Wall (coordinator scene)."""
+
+import gc
+import math
+import random
+
+import lumitron_run
+
+TITLE = "WALL TORCH"
+BRIGHTNESS = 0.30
+FRAME_MS = 40
+
+LED_GAMMA = 2.2
+BLACK_POINT = 8
+HDR_PEAK = 235
+HDR_HEAT = 0.68
+
+# Wall & torch materials (sRGB)
+STONE_RGB = (96, 100, 108)
+MORTAR_RGB = (34, 44, 74)
+WOOD_RGB = (132, 80, 46)
+BRASS_RGB = (214, 158, 88)
+HEAD_RGB = (118, 56, 38)
+IRON_RGB = (50, 52, 64)
+LIP_RGB = (170, 96, 58)
+
+# Lighting (reference 21x32 pixels)
+AMBIENT_RGB = (0.28, 0.54, 1.00)
+AMBIENT_K = 0.58
+AMBIENT_TOP = 0.72
+BOUNCE_K = 0.14
+BOUNCE_R = 9.0
+LIGHT_GAIN = 9.0
+LIGHT_Z = 2.6
+LIGHT_R = 7.0
+LIGHT_POSITIONS = 7
+LIGHT_SWAY = 1.7
+
+# Flame & smoke tuning (reference 21x32 pixels)
+FLAME_H = 14.4
+FLAME_CORE_VAR = 0.11
+FLAME_W = 4.1
+FLAME_LEAN = 2.2
+FLAME_RISE = 7.5
+FLAME_NOISE = 0.62
+TONGUE_RATE = 5.0
+EMBER_RATE = 0.55
+MAX_EMBERS = 4
+
+SMOKE_EMIT_S = 0.15
+SMOKE_DENSITY = 560.0
+SMOKE_RISE = 3.3
+SMOKE_ALPHA = 0.72
+DRAFT_AMP = 2.3
+TWO_PI_K = 6283.185307179586
+
+# Flame themes:
+# 0:stops 1:light_rgb 2:bounce_rgb 3:emis_head 4:emis_lip
+# 5:smoke_warm 6:smoke_cool 7:hdr_rgb 8:ember_hi 9:ember_lo
+THEMES = {
+    "fire": (
+        ((0.00, (150, 22, 4)), (0.14, (214, 52, 6)), (0.32, (246, 104, 12)),
+         (0.52, (255, 156, 26)), (0.72, (255, 210, 64)), (0.90, (255, 238, 150)),
+         (1.00, (255, 248, 196))),
+        (1.00, 0.56, 0.24), (1.00, 0.62, 0.36),
+        (0.10, 0.025, 0.004), (0.16, 0.045, 0.006),
+        (196, 124, 72), (122, 102, 112),
+        (1.00, 0.80, 0.36), (255, 210, 30), (255, 90, 0),
+    ),
+    "arcane": (
+        ((0.00, (68, 12, 138)), (0.14, (118, 22, 196)), (0.32, (176, 42, 235)),
+         (0.52, (218, 78, 255)), (0.72, (240, 148, 255)), (0.90, (250, 206, 255)),
+         (1.00, (255, 236, 255))),
+        (0.86, 0.34, 1.00), (0.76, 0.40, 0.96),
+        (0.07, 0.015, 0.11), (0.12, 0.030, 0.18),
+        (168, 108, 192), (108, 96, 128),
+        (0.92, 0.52, 1.00), (245, 150, 255), (160, 40, 220),
+    ),
+    "emerald": (
+        ((0.00, (8, 92, 32)), (0.14, (16, 154, 48)), (0.32, (36, 210, 64)),
+         (0.52, (92, 242, 82)), (0.72, (168, 255, 112)), (0.90, (220, 255, 178)),
+         (1.00, (242, 255, 222))),
+        (0.30, 1.00, 0.38), (0.38, 0.96, 0.48),
+        (0.015, 0.10, 0.025), (0.030, 0.16, 0.045),
+        (108, 184, 116), (96, 116, 112),
+        (0.58, 1.00, 0.62), (185, 255, 120), (45, 190, 55),
+    ),
+    "frost": (
+        ((0.00, (10, 48, 136)), (0.14, (18, 98, 196)), (0.32, (34, 162, 238)),
+         (0.52, (74, 212, 255)), (0.72, (146, 238, 255)), (0.90, (206, 248, 255)),
+         (1.00, (238, 254, 255))),
+        (0.26, 0.78, 1.00), (0.36, 0.78, 1.00),
+        (0.012, 0.065, 0.11), (0.024, 0.11, 0.17),
+        (104, 166, 204), (96, 112, 132),
+        (0.48, 0.88, 1.00), (180, 242, 255), (45, 145, 230),
+    ),
+}
+
+# Draft presets: (lean_mul, flicker_mul, curl_mul)
+DRAFTS = {
+    "calm": (0.40, 0.55, 0.55),
+    "breeze": (1.00, 1.00, 1.00),
+    "gusty": (1.55, 1.60, 1.55),
+}
+
+_INV_G = 1.0 / LED_GAMMA
+LIN_TO_SRGB = bytes(
+    0 if v == 0 else min(255, int(BLACK_POINT + (255 - BLACK_POINT) * ((v / 255.0) ** _INV_G) + 0.5))
+    for v in range(256)
+)
+
+
+def _srgb_lin(r, g, b):
+    if r < 0.0:
+        r = 0.0
+    elif r > 255.0:
+        r = 255.0
+    if g < 0.0:
+        g = 0.0
+    elif g > 255.0:
+        g = 255.0
+    if b < 0.0:
+        b = 0.0
+    elif b > 255.0:
+        b = 255.0
+    return (r / 255.0) ** 2.2, (g / 255.0) ** 2.2, (b / 255.0) ** 2.2
+
+
+def _lin_u8(v):
+    if v <= 0.0:
+        return 0
+    if v >= 1.0:
+        return 255
+    return int(v * 255.0 + 0.5)
+
+
+def _make_flame_lut(stops):
+    out = bytearray(64 * 4)
+    for i in range(64):
+        h = i / 63.0
+        for j in range(len(stops) - 1):
+            h0, c0 = stops[j]
+            h1, c1 = stops[j + 1]
+            if h <= h1:
+                t = (h - h0) / (h1 - h0)
+                o = i * 4
+                out[o] = int(c0[0] + (c1[0] - c0[0]) * t + 0.5)
+                out[o + 1] = int(c0[1] + (c1[1] - c0[1]) * t + 0.5)
+                out[o + 2] = int(c0[2] + (c1[2] - c0[2]) * t + 0.5)
+                out[o + 3] = 255 if h >= 0.12 else int(40 + 215 * h / 0.12)
+                break
+    return bytes(out)
+
+
+def _noise_tex():
+    W = 16
+    H = 64
+    out = bytearray(W * H)
+    acc = [0.0] * (W * H)
+    for cell, amp in ((4, 0.65), (2, 0.35)):
+        gw = W // cell
+        gh = H // cell
+        grid = [random.random() for _ in range(gw * gh)]
+        for y in range(H):
+            gy = y / cell
+            y0 = int(gy)
+            fy = gy - y0
+            fy = fy * fy * (3.0 - 2.0 * fy)
+            y0 %= gh
+            y1 = (y0 + 1) % gh
+            for x in range(W):
+                gx = x / cell
+                x0 = int(gx)
+                fx = gx - x0
+                fx = fx * fx * (3.0 - 2.0 * fx)
+                x0 %= gw
+                x1 = (x0 + 1) % gw
+                a = grid[y0 * gw + x0] + (grid[y0 * gw + x1] - grid[y0 * gw + x0]) * fx
+                b = grid[y1 * gw + x0] + (grid[y1 * gw + x1] - grid[y1 * gw + x0]) * fx
+                acc[y * W + x] += amp * (a + (b - a) * fy)
+    lo = min(acc)
+    hi = max(acc)
+    k = 255.0 / max(1e-6, hi - lo)
+    for i in range(W * H):
+        out[i] = int((acc[i] - lo) * k)
+    return bytes(out)
+
+
+def _build_static(cols, rows, theme):
+    """Build row-major linear-light ambient and torch-light frames for the wall & torch."""
+    sx = cols / 21.0
+    sy = rows / 32.0
+    cx = cols // 2
+    hw = 1
+    ry3 = int(3 * sy + 0.5)
+    handle_h = ry3 if ry3 > 2 else 2
+    band_y = handle_h
+    head_y0 = band_y + 1
+    ry4 = int(4 * sy + 0.5)
+    head_h = ry4 if ry4 > 1 else 1
+    lip_y = head_y0 + head_h
+    flame_y0 = lip_y + 0.55
+    light_y = flame_y0 + 0.36 * FLAME_H * sy
+
+    # Deterministic local LCG so the stone wall stays identical across theme switches
+    st = 1337
+
+    def rnd():
+        nonlocal st
+        st = (st * 1103515245 + 12345) & 0x7FFFFFFF
+        return st / 2147483648.0
+
+    def rint(a, b):
+        return a + int(rnd() * (b - a + 1))
+
+    def uni(a, b):
+        return a + (b - a) * rnd()
+
+    bh = max(3, int(6 * sy + 0.5))
+    bw = max(4, int(9 * sx + 0.5))
+    courses = []
+    for c in range(rows // bh + 2):
+        x = -rint(1, bw - 1) if (c & 1) else -rint(bw // 2, bw - 1)
+        bounds = []
+        tints = []
+        while x < cols + bw:
+            bounds.append(x)
+            w = rint(-4, 4)
+            tints.append((uni(0.84, 1.12), w, 0, -w))
+            x += rint(max(3, bw - 2), bw + 2)
+        bounds.append(x)
+        courses.append((bounds, tints))
+    y_off = rint(0, bh - 1)
+
+    light_xs = [cx + (k / (LIGHT_POSITIONS - 1) * 2.0 - 1.0) * LIGHT_SWAY * sx
+                for k in range(LIGHT_POSITIONS)]
+
+    nbytes = cols * rows * 3
+    amb = bytearray(nbytes)
+    lits = [bytearray(nbytes) for _ in range(LIGHT_POSITIONS)]
+    lrgb = theme[1]
+    brgb = theme[2]
+    emis_head = theme[3]
+    emis_lip = theme[4]
+    stone = STONE_RGB
+    lr2 = LIGHT_R * LIGHT_R
+    lz = LIGHT_Z
+    inv_sx = 1.0 / sx
+    inv_sy = 1.0 / sy
+    bnc_r2 = BOUNCE_R * BOUNCE_R
+    sqrt = math.sqrt
+
+    for y in range(rows):
+        row_o = y * cols * 3
+        ly_ = (light_y - y) * inv_sy
+        dyr_ = -ly_
+        dyr2 = dyr_ * dyr_
+        amb_y = AMBIENT_K * (1.0 - AMBIENT_TOP * y / rows)
+        yy = y + y_off
+        c_idx = yy // bh
+        v = yy - c_idx * bh
+        bounds, tints = courses[c_idx]
+        for x in range(cols):
+            nx = 0.0
+            ny = 0.0
+            ao = 1.0
+            emis = None
+            spec = 0.0
+            dx = x - cx
+            if y < handle_h and -hw <= dx <= hw:
+                g = 1.0 + 0.10 * ((y * 7 + x * 3) % 3 - 1)
+                br, bg, bb = WOOD_RGB[0] * g, WOOD_RGB[1] * g, WOOD_RGB[2] * g
+                nx = 0.75 * dx
+                ny = 0.15
+            elif y == band_y and -hw <= dx <= hw:
+                br, bg, bb = BRASS_RGB
+                nx = 0.7 * dx
+                ny = 0.55
+                spec = 1.0
+            elif head_y0 <= y < lip_y and -hw <= dx <= hw:
+                br, bg, bb = HEAD_RGB
+                nx = 0.6 * dx
+                ny = 0.25
+                if y == lip_y - 1:
+                    emis = emis_head
+            elif head_y0 <= y < lip_y and (dx == -hw - 1 or dx == hw + 1):
+                br, bg, bb = IRON_RGB
+                nx = 0.8 if dx > 0 else -0.8
+            elif y == lip_y and -hw - 1 <= dx <= hw + 1:
+                br, bg, bb = LIP_RGB
+                ny = 1.4
+                nx = 0.5 * dx / (hw + 1)
+                if -hw <= dx <= hw:
+                    emis = emis_lip
+            else:
+                bi = 0
+                while bounds[bi + 1] <= x:
+                    bi += 1
+                left = bounds[bi]
+                right = bounds[bi + 1]
+                if v == bh - 1 or x == left:
+                    br, bg, bb = MORTAR_RGB
+                    ao = 0.70
+                else:
+                    tk, tr, tg, tb = tints[bi]
+                    n = uni(0.92, 1.08)
+                    if rnd() < 0.04:
+                        n *= 0.62
+                    k = tk * n
+                    br = stone[0] * k + tr
+                    bg = stone[1] * k + tg
+                    bb = stone[2] * k + tb
+                    dyt = bh - 2 - v
+                    dxl = x - left - 1
+                    dxr = right - 1 - x
+                    if dyt == 0:
+                        ny += 0.55
+                    elif v == 0:
+                        ny -= 0.45
+                    if dxl == 0:
+                        nx -= 0.45
+                    elif dxr == 0:
+                        nx += 0.45
+                    if (dyt == 0 or v == 0) and (dxl == 0 or dxr == 0):
+                        br *= 0.82
+                        bg *= 0.82
+                        bb *= 0.82
+                    nx += uni(-0.14, 0.14)
+                    ny += uni(-0.14, 0.14)
+
+            nl = sqrt(nx * nx + ny * ny + 1.0)
+            nx /= nl
+            ny /= nl
+            nz = 1.0 / nl
+            ar, ag, ab = _srgb_lin(br, bg, bb)
+
+            dxr_ = dx * inv_sx
+            d2 = dxr_ * dxr_ + dyr2
+            amb_k = amb_y * ao
+            bnc = BOUNCE_K / (1.0 + d2 / bnc_r2) * ao
+            lr = ar * (AMBIENT_RGB[0] * amb_k + brgb[0] * bnc)
+            lg = ag * (AMBIENT_RGB[1] * amb_k + brgb[1] * bnc)
+            lb = ab * (AMBIENT_RGB[2] * amb_k + brgb[2] * bnc)
+            if emis is not None:
+                lr += emis[0]
+                lg += emis[1]
+                lb += emis[2]
+            o = row_o + x * 3
+            amb[o] = _lin_u8(lr)
+            amb[o + 1] = _lin_u8(lg)
+            amb[o + 2] = _lin_u8(lb)
+
+            for k in range(LIGHT_POSITIONS):
+                lx_ = (light_xs[k] - x) * inv_sx
+                r2 = lx_ * lx_ + ly_ * ly_ + lz * lz
+                ndl = (nx * lx_ + ny * ly_ + nz * lz) / sqrt(r2)
+                if ndl <= 0.0:
+                    continue
+                fall = 1.0 / (1.0 + r2 / lr2)
+                e = LIGHT_GAIN * ndl * fall * fall * (0.55 + 0.45 * ao)
+                if spec:
+                    e *= 1.0 + 1.6 * (ndl ** 6)
+                fr = lits[k]
+                fr[o] = _lin_u8(ar * lrgb[0] * e)
+                fr[o + 1] = _lin_u8(ag * lrgb[1] * e)
+                fr[o + 2] = _lin_u8(ab * lrgb[2] * e)
+
+    return bytes(amb), tuple(bytes(f) for f in lits), cx, flame_y0
+
+
+def _compose_wall_py(amb, l0, l1, fb, lut, w0, w1, nbytes):
+    i = 0
+    while i < nbytes:
+        v = amb[i] + ((l0[i] * w0 + l1[i] * w1) >> 8)
+        fb[i] = lut[255 if v > 255 else v]
+        i += 1
+
+
+_compose_wall = _compose_wall_py
+
+
+def _blend(fb, o, r, g, b, al):
+    v = fb[o]
+    fb[o] = v + (((r - v) * al) >> 8)
+    v = fb[o + 1]
+    fb[o + 1] = v + (((g - v) * al) >> 8)
+    v = fb[o + 2]
+    fb[o + 2] = v + (((b - v) * al) >> 8)
+
+
+def _splat(fb, cols, rows, px, py, r, g, b, al):
+    if px < 0.0 or py < 0.0:
+        return
+    x0 = int(px)
+    y0 = int(py)
+    fx = px - x0
+    fy = py - y0
+    for yy, wy in ((y0, 1.0 - fy), (y0 + 1, fy)):
+        if yy >= rows:
+            continue
+        ro = yy * cols
+        for xx, wx in ((x0, 1.0 - fx), (x0 + 1, fx)):
+            if xx >= cols:
+                continue
+            a = int(al * wx * wy)
+            if a > 6:
+                _blend(fb, (ro + xx) * 3, r, g, b, a)
+
+
+async def run(ctx):
+    cols = ctx.cols
+    rows = ctx.rows
+    fb = ctx.fb
+    nbytes = ctx.n * 3
+    sx = cols / 21.0
+    sy = rows / 32.0
+    inv_sy = 1.0 / sy
+
+    ctx.out.hue_guard = True
+
+    tex = _noise_tex()
+    dens = bytearray(ctx.n)
+    H0 = FLAME_H * sy
+    W0 = FLAME_W * sx
+
+    last_flame = None
+    amb = None
+    lits = None
+    flame_lut = None
+    theme = None
+    cx = cols // 2
+    fy0 = 6.0
+
+    def load_theme(name):
+        nonlocal last_flame, amb, lits, flame_lut, theme, cx, fy0
+        last_flame = name
+        theme = THEMES.get(name, THEMES["fire"])
+        amb = lits = None
+        gc.collect()
+        amb, lits, cx, fy0 = _build_static(cols, rows, theme)
+        flame_lut = _make_flame_lut(theme[0])
+        gc.collect()
+
+    load_theme(ctx.param("flame", "fire"))
+
+    # Simulation state
+    sim_t = 0.0
+    I = 1.0
+    I_tgt = 1.0
+    I_timer = 0.0
+    lean = 0.0
+    lean_tgt = 0.0
+    lean_timer = 0.0
+    scroll1 = 0.0
+    scroll2 = 0.0
+    draft_ph = 0.0
+    wind = 0.0
+    H = H0
+    tip_x = float(cx)
+    tip_y = fy0 + H0
+    light_pos = (LIGHT_POSITIONS - 1) * 0.5
+    light_i = 1.0
+
+    smoke = []
+    smoke_acc = 0.0
+    tongues = []
+    embers = []
+
+    sin = math.sin
+    half_lp = (LIGHT_POSITIONS - 1) * 0.5
+    max_lp = LIGHT_POSITIONS - 1.0
+
+    def step(dt, draft_cfg, show_smoke):
+        nonlocal sim_t, I, I_tgt, I_timer, lean, lean_tgt, lean_timer
+        nonlocal scroll1, scroll2, draft_ph, wind, H, tip_x, tip_y
+        nonlocal light_pos, light_i, smoke, smoke_acc, tongues, embers
+
+        lean_mul, flk_mul, curl_mul = draft_cfg
+        sim_t += dt
+        if sim_t >= TWO_PI_K:
+            sim_t -= TWO_PI_K
+        t = sim_t
+
+        I_timer -= dt
+        if I_timer <= 0.0:
+            I_timer = random.uniform(0.06, 0.18)
+            if random.random() < 0.035 * flk_mul:
+                I_tgt = 1.0 - random.uniform(0.18, 0.28) * flk_mul
+                if I_tgt < 0.58:
+                    I_tgt = 0.58
+            else:
+                I_tgt = 1.0 + (random.random() + random.random() - 1.0) * 0.14 * flk_mul
+        a = dt * 13.0
+        I += (I_tgt - I) * (a if a < 1.0 else 1.0)
+        breathe = (0.035 * sin(t * 0.73) + 0.02 * sin(t * 2.31)) * flk_mul
+        intensity = I + breathe
+        if intensity < 0.45:
+            intensity = 0.45
+
+        lean_timer -= dt
+        if lean_timer <= 0.0:
+            lean_timer = random.uniform(0.7, 2.4)
+            lean_tgt = random.uniform(-0.85, 0.85) * lean_mul
+        a = dt * 1.8
+        lean += (lean_tgt - lean) * (a if a < 1.0 else 1.0)
+        wind = lean * 0.55
+
+        H = H0 * (0.52 + 0.48 * intensity)
+        scroll1 = (scroll1 + dt * FLAME_RISE * sy) % 64.0
+        scroll2 = (scroll2 + dt * FLAME_RISE * 1.7 * sy) % 64.0
+        draft_ph = (draft_ph + dt * 0.55) % 6.283185307179586
+
+        wob = 0.18 * sin(t * 8.7) + 0.10 * sin(t * 13.1)
+        lp = half_lp + (lean * 0.62 + wob) * half_lp
+        light_pos = 0.0 if lp < 0.0 else (max_lp if lp > max_lp else lp)
+        light_i = intensity
+
+        tip_x = cx + lean * FLAME_LEAN * sx + 0.25 * sin(t * 5.9) * sx
+        tip_y = fy0 + H * 0.98
+
+        # Smoke
+        if show_smoke:
+            smoke_acc += dt
+            while smoke_acc >= SMOKE_EMIT_S:
+                smoke_acc -= SMOKE_EMIT_S
+                life = (rows + 2 - tip_y) / (SMOKE_RISE * sy) * random.uniform(0.95, 1.25)
+                smoke.append([
+                    tip_x + random.uniform(-0.25, 0.25) * sx,
+                    tip_y + random.uniform(-0.3, 0.3),
+                    0.0, life, random.uniform(0.85, 1.15),
+                ])
+            ph = draft_ph
+            ph2 = ph * 1.7
+            w_sx = wind * sx
+            rise = SMOKE_RISE * sy * dt
+            amp = DRAFT_AMP * curl_mul * sx
+            lim = rows + 1.5
+            alive = []
+            for p in smoke:
+                age = p[2] + dt
+                p[2] = age
+                if age >= p[3] or p[1] > lim:
+                    continue
+                yr = p[1] * inv_sy
+                p[1] += rise * (1.0 - 0.3 * age / p[3])
+                ease = age * 1.5
+                if ease > 1.0:
+                    ease = 1.0
+                p[0] += (amp * (sin(yr * 0.42 - ph) + 0.45 * sin(yr * 0.93 + ph2)) + w_sx) * dt * ease
+                alive.append(p)
+            smoke = alive
+        elif smoke:
+            smoke = []
+            smoke_acc = 0.0
+
+        # Detached flame tongues
+        if random.random() < TONGUE_RATE * dt:
+            side = random.uniform(-1.0, 1.0)
+            hh = random.uniform(0.5, 0.95)
+            tongues.append([
+                cx + lean * FLAME_LEAN * sx * hh * hh + side * W0 * (1.1 - hh),
+                fy0 + H * hh,
+                random.uniform(6.0, 10.0) * sy,
+                0.0, random.uniform(0.16, 0.32), random.uniform(0.38, 0.56),
+            ])
+        alive = []
+        for g in tongues:
+            g[3] += dt
+            if g[3] < g[4]:
+                g[1] += g[2] * dt
+                g[0] += wind * 0.8 * sx * dt
+                alive.append(g)
+        tongues = alive
+
+        # Rising embers / sparks
+        if len(embers) < MAX_EMBERS and random.random() < EMBER_RATE * dt:
+            embers.append([
+                tip_x + random.uniform(-0.8, 0.8) * sx,
+                fy0 + H * random.uniform(0.55, 0.9),
+                random.uniform(-1.2, 1.2) * sx,
+                random.uniform(4.5, 8.0) * sy,
+                0.0, random.uniform(0.8, 1.7), random.uniform(0.0, 6.28),
+            ])
+        alive = []
+        for e in embers:
+            e[4] += dt
+            if e[4] >= e[5]:
+                continue
+            e[0] += (e[2] + wind * sx + 0.9 * sin(e[4] * 7.0 + e[6])) * dt
+            e[1] += e[3] * dt
+            e[3] *= 1.0 - 0.6 * dt
+            if -1.0 < e[0] < cols and e[1] < rows:
+                alive.append(e)
+        embers = alive
+
+    # Pre-roll 5s so smoke ribbon is established on frame 0
+    init_draft = DRAFTS.get(ctx.param("draft", "breeze"), DRAFTS["breeze"])
+    init_smoke = ctx.param("smoke", True)
+    for _ in range(125):
+        step(0.04, init_draft, init_smoke)
+
+    ticks_diff = lumitron_run.ticks_diff
+    last_ms = ctx.now_ms()
+    lin_lut = LIN_TO_SRGB
+
+    while True:
+        now = ctx.now_ms()
+        dt_ms = ticks_diff(now, last_ms)
+        if dt_ms <= 0:
+            dt_ms = FRAME_MS
+        elif dt_ms > 200:
+            dt_ms = 200
+        last_ms = now
+
+        flame_opt = ctx.param("flame", "fire")
+        if flame_opt != last_flame:
+            load_theme(flame_opt)
+
+        draft_cfg = DRAFTS.get(ctx.param("draft", "breeze"), DRAFTS["breeze"])
+        show_smoke = ctx.param("smoke", True)
+        spd = ctx.param("speed", 1.0)
+        if spd < 0.25:
+            spd = 0.25
+        elif spd > 4.0:
+            spd = 4.0
+
+        step((dt_ms / 1000.0) * spd, draft_cfg, show_smoke)
+
+        # 1. Composite lit stone wall + torch into ctx.fb
+        k = int(light_pos)
+        if k >= LIGHT_POSITIONS - 1:
+            k = LIGHT_POSITIONS - 2
+        frac = light_pos - k
+        w1 = int(light_i * frac * 256.0 + 0.5)
+        w0 = int(light_i * (1.0 - frac) * 256.0 + 0.5)
+        _compose_wall(amb, lits[k], lits[k + 1], fb, lin_lut, w0, w1, nbytes)
+
+        # 2. Smoke ribbon
+        if show_smoke and smoke:
+            touched = []
+            spread_k = 1.1 * sx
+            wk = SMOKE_DENSITY
+            for p in smoke:
+                py = p[1]
+                if py < 0.0:
+                    continue
+                age = p[2]
+                r = age / p[3]
+                fade = age * 3.0
+                if fade > 1.0:
+                    fade = 1.0
+                w = wk * p[4] * fade * (1.0 - r) * (1.0 - 0.5 * r)
+                if w < 4.0:
+                    continue
+                sp = r * spread_k
+                if sp > 0.35:
+                    xs = (p[0] - sp, p[0] + sp)
+                    w *= 0.55
+                else:
+                    xs = (p[0],)
+                y0 = int(py)
+                if y0 >= rows:
+                    continue
+                fy = py - y0
+                w1s = w * fy
+                w0s = w - w1s
+                top_ok = y0 + 1 < rows
+                ro = y0 * cols
+                for px in xs:
+                    if px < 0.0:
+                        continue
+                    x0 = int(px)
+                    fx = px - x0
+                    for xx, wx in ((x0, 1.0 - fx), (x0 + 1, fx)):
+                        if xx >= cols:
+                            continue
+                        q = ro + xx
+                        v = int(w0s * wx)
+                        if v > 0:
+                            d = dens[q]
+                            if d == 0:
+                                touched.append(q)
+                            d += v
+                            dens[q] = d if d < 255 else 255
+                        v = int(w1s * wx)
+                        if v > 0 and top_ok:
+                            q2 = q + cols
+                            d = dens[q2]
+                            if d == 0:
+                                touched.append(q2)
+                            d += v
+                            dens[q2] = d if d < 255 else 255
+            if touched:
+                span = 1.0 / max(1.0, rows - tip_y)
+                wr, wg, wb = theme[5]
+                cr, cg, cb = theme[6]
+                dr = cr - wr
+                dg = cg - wg
+                db = cb - wb
+                amax = SMOKE_ALPHA * 256.0 / 255.0
+                for q in touched:
+                    d = dens[q]
+                    dens[q] = 0
+                    h = (q // cols - tip_y) * span
+                    if h < 0.0:
+                        h = 0.0
+                    elif h > 1.0:
+                        h = 1.0
+                    al = int(d * amax * (1.0 - 0.35 * h))
+                    if al >= 4:
+                        _blend(fb, q * 3, int(wr + dr * h), int(wg + dg * h), int(wb + db * h), al)
+
+        # 3. Procedural flame body + HDR core
+        hdr = []
+        hr_c, hg_c, hb_c = theme[7]
+        lean_px = lean * FLAME_LEAN * sx
+        nk0 = FLAME_NOISE / 510.0
+        hdr_k = HDR_PEAK * (0.75 + 0.25 * light_i) / (1.0 - HDR_HEAT)
+        y_lo = int(fy0)
+        y_hi = int(fy0 + H * 1.06) + 1
+        if y_hi > rows - 1:
+            y_hi = rows - 1
+        t = sim_t
+        wob_ph = t * 8.7
+        breath_ph = t * 11.3
+        wob_amp = 0.55 * sx
+        core_var = FLAME_CORE_VAR * (0.8 + 0.4 * light_i)
+        core_ph = t * 6.1
+        core_skew = 0.22 * sin(t * 2.3) + 0.12 * sin(t * 3.7)
+        s1 = scroll1
+        s2 = scroll2
+        flut = flame_lut
+
+        for y in range(y_lo, y_hi + 1):
+            h = (y + 0.5 - fy0) / H
+            if h < 0.0:
+                continue
+            if h < 0.32:
+                prof = 0.66 + 1.06 * h - h * h
+            else:
+                kk = 1.0 - (h - 0.32) * 1.38
+                if kk <= 0.0:
+                    break
+                prof = kk ** 0.8
+            w = W0 * prof * (1.0 + 0.07 * sin(breath_ph + y * 1.7))
+            if w < 0.45:
+                w = 0.45
+            fcx = cx + lean_px * h * h + wob_amp * h * sin(h * 6.0 - wob_ph)
+            low = 1.0 - h if h < 1.0 else 0.0
+            hc = 1.10 - 0.66 * h + core_var * low * sin(h * 8.5 - core_ph)
+            skew = core_skew * low
+            nk = (0.22 + 0.9 * h) * nk0
+
+            yy = (y * inv_sy - s1) % 64.0
+            yi = int(yy)
+            f1 = int((yy - yi) * 256)
+            r0 = (yi & 63) << 4
+            r1 = ((yi + 1) & 63) << 4
+            yy = (y * inv_sy * 1.9 - s2) % 64.0
+            yi = int(yy)
+            f2 = int((yy - yi) * 256)
+            r2 = (yi & 63) << 4
+            r3 = ((yi + 1) & 63) << 4
+
+            inv_w = 1.0 / w
+            xa = int(fcx - w + 0.5)
+            xb = int(fcx + w + 0.5)
+            if xa < 0:
+                xa = 0
+            if xb > cols - 1:
+                xb = cols - 1
+            ro = y * cols
+            for x in range(xa, xb + 1):
+                u = (x - fcx) * inv_w
+                q = 1.0 - u * u + skew * u
+                if q <= 0.0:
+                    continue
+                xi = x & 15
+                a = tex[r0 + xi]
+                n = a + (((tex[r1 + xi] - a) * f1) >> 8)
+                xi = (x + 7) & 15
+                a = tex[r2 + xi]
+                n += a + (((tex[r3 + xi] - a) * f2) >> 8)
+                heat = hc * q - n * nk
+                if heat <= 0.0:
+                    continue
+                li = int(heat * 63.0)
+                if li > 63:
+                    li = 63
+                lo = li * 4
+                cr = flut[lo]
+                cg = flut[lo + 1]
+                cb = flut[lo + 2]
+                ca = flut[lo + 3]
+                p = ro + x
+                o = p * 3
+                if ca >= 248:
+                    fb[o] = cr
+                    fb[o + 1] = cg
+                    fb[o + 2] = cb
+                else:
+                    _blend(fb, o, cr, cg, cb, ca)
+                if heat > HDR_HEAT:
+                    e = (heat - HDR_HEAT) * hdr_k
+                    hdr.append((p, int(e * hr_c), int(e * hg_c), int(e * hb_c)))
+
+        # 4. Detached flame tongues
+        for g in tongues:
+            f = 1.0 - g[3] / g[4]
+            li = int(g[5] * f * 63.0)
+            if li > 63:
+                li = 63
+            lo = li * 4
+            _splat(fb, cols, rows, g[0], g[1],
+                   flut[lo], flut[lo + 1], flut[lo + 2], int(250 * (0.4 + 0.6 * f)))
+
+        # 5. Rising embers + HDR sparks
+        ehi = theme[8]
+        elo = theme[9]
+        for e in embers:
+            f = 1.0 - e[4] / e[5]
+            tw = 0.75 + 0.25 * sin(e[4] * 23.0 + e[6])
+            er = int(elo[0] + (ehi[0] - elo[0]) * f)
+            eg = int(elo[1] + (ehi[1] - elo[1]) * f)
+            eb = int(elo[2] + (ehi[2] - elo[2]) * f)
+            _splat(fb, cols, rows, e[0], e[1], er, eg, eb, int(255 * min(1.0, 1.6 * f) * tw))
+            if f > 0.25:
+                ex = int(e[0] + 0.5)
+                ey = int(e[1] + 0.5)
+                if 0 <= ex < cols and 0 <= ey < rows:
+                    ek = HDR_PEAK * 0.85 * (f - 0.25) / 0.75 * tw
+                    hdr.append((ey * cols + ex, int(ek * hr_c), int(ek * hg_c), int(ek * hb_c)))
+
+        ctx.out.hdr = hdr
+        await ctx.present()
+
+
+if __name__ == "__main__":
+    lumitron_run.standalone(run, TITLE, brightness=BRIGHTNESS, frame_ms=FRAME_MS)

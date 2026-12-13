@@ -141,7 +141,7 @@ after 5 s.
 
 | header | body | reply |
 |---|---|---|
-| `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc}, ...]}`; `kind` = ambient / clock / live |
+| `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc, options?}, ...]}`; `kind` = ambient / clock / live; optional `options` lists per-scene option descriptors (`key`, `label`, `type`: `choice`/`number`/`bool`/`color`, `default`, and `choices` or `min`/`max`/`step`/`unit`) |
 | `{"cmd": "check_config", "len": N}` | N bytes of JSON | `{"ok": true}` or `{"ok": false, "error": "invalid config: ..."}`; validation only, nothing written |
 | `{"cmd": "put_config", "len": N}` | N bytes of JSON | `{"ok": true, "hash": "<8 hex>"}`; written atomically (`.tmp` + rename), applied live |
 | `{"cmd": "show_picture", "fmt": 1, "len": N}` | N bytes: a picture (section 5.2) | `{"ok": true, "play_s": <lease s>}`, or `"picture is WxH, this panel is CxR"`, `"unknown fmt"`, `"bad length"`, ... |
@@ -161,7 +161,7 @@ The PC's `~/.config/lumitron/lumitron.json` is the source of truth; the host pus
 {
   "selection": {"scene": "forest", "overlays": {"clock": {...}}},
   "brightness": {"standard": 0.8, "hdr": 1.0},
-  "scenes": {"forest": {"brightness": 0.6, "hdr": null, "clock": {...}}},
+  "scenes": {"forest": {"brightness": 0.6, "hdr": null, "clock": {...}, "params": {...}}},
   "orientation": {"invert_x": false, "invert_y": false},
   "status_led": {"level": 0.1, "states": {"wifi": {"color": [255, 96, 0], "n": 2}}},
   "status_led_level": 0.1,          // legacy alias of status_led.level, still pushed for old firmware

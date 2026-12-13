@@ -291,6 +291,7 @@ class Coordinator:
         self.selection = scenes.DEFAULT_SCENE
         self.current = None
         self.current_entry = None
+        self.current_ctx = None
         self.scene_seq = 0         # incremented when a newly switched-to scene presents its first frame
         self.scene_error = None    # {"scene", "error"} for last failed switch/crash, else None
         self._starting = None      # scene name loading / awaiting first frame
@@ -314,6 +315,7 @@ class Coordinator:
         self.brightness_standard = DEFAULT_BRIGHTNESS_STANDARD
         self.brightness_hdr = DEFAULT_BRIGHTNESS_HDR
         self.scene_brightness = {}
+        self.scene_params = {}
         self._cfg_orient = (False, False)
         self._orient = (False, False)
         self._orient_preview = None  # (inv_x, inv_y, until_ticks) while orientation preview lease active
@@ -451,6 +453,20 @@ class Coordinator:
                         if err:
                             return "scenes.%s.%s" % (sname, err)
                         ov_clock.ClockOverlay(self.cfg, ck)
+                    pr = scfg.get("params")
+                    if pr is not None:
+                        if not isinstance(pr, dict):
+                            return "scenes.%s.params must be an object or null" % sname
+                        for pk, pv in pr.items():
+                            if not isinstance(pk, str) or not pk:
+                                return "scenes.%s.params keys must be strings" % sname
+                            if pv is None or isinstance(pv, (bool, int, float, str)):
+                                continue
+                            if (isinstance(pv, list) and len(pv) == 3
+                                    and all(isinstance(x, int) and not isinstance(x, bool)
+                                            and 0 <= x <= 255 for x in pv)):
+                                continue
+                            return "scenes.%s.params.%s invalid value" % (sname, pk)
             ori = obj.get("orientation")
             if ori is not None:
                 if not isinstance(ori, dict):
@@ -522,6 +538,7 @@ class Coordinator:
             self.brightness_standard = DEFAULT_BRIGHTNESS_STANDARD
             self.brightness_hdr = DEFAULT_BRIGHTNESS_HDR
         sc_map = {}
+        sc_params = {}
         raw_sc = config.get("scenes")
         if isinstance(raw_sc, dict):
             for sname, scfg in raw_sc.items():
@@ -532,8 +549,24 @@ class Coordinator:
                         "brightness": float(sb) if _unit(sb) else None,
                         "hdr": float(sh) if _unit(sh) else None,
                     }
+                    pr = scfg.get("params")
+                    if isinstance(pr, dict):
+                        clean = {k: v for k, v in pr.items() if isinstance(k, str) and v is not None}
+                        if clean:
+                            sc_params[sname] = clean
+        old_cur_params = self.scene_params.get(self.current) if self.current else None
         self.scene_brightness = sc_map
+        self.scene_params = sc_params
         self._sync_output_brightness()
+        if (self.current is not None and self.current_ctx is not None
+                and old_cur_params != sc_params.get(self.current)):
+            reg = scenes.SCENES.get(self.current) or {}
+            merged = dict(reg.get("params") or {})
+            sp = sc_params.get(self.current)
+            if sp:
+                merged.update(sp)
+            self.current_ctx.params.clear()
+            self.current_ctx.params.update(merged)
         ori = config.get("orientation")
         if isinstance(ori, dict):
             self._cfg_orient = (bool(ori.get("invert_x", False)), bool(ori.get("invert_y", False)))
@@ -748,7 +781,7 @@ class Coordinator:
             self.pending = None
             if self._playable(e, now):
                 return e
-        e = make_entry(self.selection)
+        e = make_entry(self.selection, params=self.scene_params.get(self.selection))
         if e is not None and self._playable(e, now):
             return e
         # Selected scene is failing: fall back to blank instead of idling or reboot looping
@@ -860,6 +893,7 @@ class Coordinator:
         ctx._on_first_frame = _on_first_frame
         self.current = name
         self.current_entry = entry
+        self.current_ctx = ctx
         self.plays += 1
         dur_s = entry.get("for_s")
         tag = "lease %ds" % int(dur_s) if dur_s is not None else "forever"
@@ -921,6 +955,7 @@ class Coordinator:
             self.out.scene_hidden = ()
             self.current = None
             self.current_entry = None
+            self.current_ctx = None
             self._starting = None
             self._fade_target = None
             self._dur = None
@@ -1123,6 +1158,9 @@ class Coordinator:
             return "unknown scene"
         self.failed_until.pop(name, None)
         self._recovering_error = False
+        merged_params = dict(self.scene_params.get(name) or {})
+        if params:
+            merged_params.update(params)
         if for_s is not None:
             if (self.current == name and not params
                     and not self._fading_out and self.switch_to is None):
@@ -1131,7 +1169,7 @@ class Coordinator:
                     if self._dur is None or want > self._dur:
                         self._dur = want
                 return None
-            entry = make_entry(name, for_s, params)
+            entry = make_entry(name, for_s, merged_params or None)
             entry["leased"] = True
             self.pending = entry
             self.switch_to = name
@@ -1147,7 +1185,7 @@ class Coordinator:
             self.switch_to = None
             self.scene_error = None
             return None
-        self.pending = make_entry(name, None, params) if params else None
+        self.pending = make_entry(name, None, merged_params) if params else None
         self.switch_to = name
         return None
 

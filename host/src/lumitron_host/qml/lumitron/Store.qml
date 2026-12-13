@@ -172,7 +172,7 @@ QtObject {
         request("GET", "/lumitron/scenes", null, function(code, body) {
             if (code !== 200 || !body) return;
             var list = (body.scenes || []).filter((s) => s && s.name && s.name !== "clock");
-            var sig = JSON.stringify(list.map((s) => [s.name, s.title, s.kind, s.thumb, s.hdr, s.color]));
+            var sig = JSON.stringify(list.map((s) => [s.name, s.title, s.kind, s.thumb, s.hdr, s.color, s.options]));
             if (sig !== scenesSig) { scenesSig = sig; scenes = list; }  // rebuild the grid only on a change
             if (inspectedKey === "" && list.length > 0) inspectedKey = list[0].name;
         });
@@ -230,6 +230,8 @@ QtObject {
     }
     function sceneTitle(name) { var s = scenes.find((x) => x.name === name); return s ? s.title || name : name; }
     function setOverride(name, key, val) { send("PUT", "/lumitron/settings", { "scenes": { [name]: { [key]: val } } }, false); }
+    function setSceneParam(name, key, val) { send("PUT", "/lumitron/settings", { "scenes": { [name]: { "params": { [key]: val } } } }, false); }
+    function resetSceneParams(name) { send("PUT", "/lumitron/settings", { "scenes": { [name]: { "params": null } } }, false); }
     function preview(show, ix, iy) {
         request("POST", "/lumitron/orientation-preview", show ? { "show": true, "invert_x": ix, "invert_y": iy } : { "show": false }, null);
     }
