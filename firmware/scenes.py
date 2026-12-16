@@ -609,6 +609,35 @@ SCENES = {
         "module": "demo_mouse", "params": {}, "title": "Mouse", "kind": "live",
         "max_brightness": 0.12, "hdr": True, "needs_pc": True,
     },
+    "wordmark": {
+        "module": "demo_wordmark", "params": {}, "title": "Lumitron", "kind": "ambient",
+        "max_brightness": 0.20, "hdr": False, "needs_pc": False,
+        "options": [
+            {
+                "key": "pattern", "label": "Pattern", "type": "choice",
+                "choices": [
+                    {"value": "cycle", "label": "All, in turn"},
+                    {"value": "power_on", "label": "Power on"},
+                    {"value": "wave", "label": "Wave"},
+                    {"value": "sweep", "label": "Colour sweep"},
+                    {"value": "sparkle", "label": "Sparkle"},
+                    {"value": "scan", "label": "Scanline"},
+                    {"value": "breathe", "label": "Breathe"},
+                ],
+                "default": "cycle",
+            },
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.5, "max": 2.0, "step": 0.25, "unit": "x", "default": 1.0},
+            {
+                "key": "layout", "label": "Layout", "type": "choice",
+                "choices": [
+                    {"value": "alternate", "label": "Alternate"},
+                    {"value": "horizontal", "label": "Horizontal"},
+                    {"value": "vertical", "label": "Vertical"},
+                ],
+                "default": "alternate",
+            },
+        ],
+    },
     "blank": {
         "module": "scenes", "params": {}, "title": "Blank", "kind": "ambient",
         "max_brightness": 0.0, "hdr": False, "needs_pc": False,

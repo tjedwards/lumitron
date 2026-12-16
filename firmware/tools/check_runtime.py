@@ -85,6 +85,77 @@ def check_fire():
         check(over <= 0.0, "%s USB budget %d mA held (worst overshoot %.1f mA)" % (profile, budget, over))
 
 
+def run_wordmark(profile, usb_ma=650, seed=7, params=None, cycles=1.0):
+    """The gift-demo wordmark on the USB rail with a provisioned USB budget, `cycles` full pattern cycles.
+    Returns (hash over every frame, stats, LED budget, ACL trips)."""
+    import demo_wordmark
+    os.environ["LUMITRON_RAIL"] = "usb"
+    os.environ["LUMITRON_SEED"] = str(seed)
+    lumitron_run._NP = None
+    cfg = devices.get_device_config(profile)
+    power = Power(cfg)
+    power.usb_total_ma = float(usb_ma)
+    ctx = lumitron_run.make_ctx("check", demo_wordmark.BRIGHTNESS, demo_wordmark.FRAME_MS, params=params,
+                                cfg=cfg, power=power)
+    ctx.max_frames = int(cycles * demo_wordmark.CYCLE_S * 1000 / demo_wordmark.FRAME_MS)
+    stats = {"peak": 0.0, "acl": 1.0, "hash": 2166136261}
+    orig = ctx.out.present
+
+    def present(raw=False):
+        r = orig(raw)
+        stats["peak"] = max(stats["peak"], ctx.out.led_ma)
+        stats["acl"] = min(stats["acl"], ctx.out.acl)
+        stats["hash"] = ((stats["hash"] ^ lumitron_run.frame_hash(ctx.out.nb)) * 16777619) & 0xFFFFFFFF
+        return r
+
+    ctx.out.present = present
+    try:
+        asyncio.run(demo_wordmark.run(ctx))
+    except lumitron_run.StopRun:
+        pass
+    return stats["hash"], stats, power.led_budget_ma(), ctx.out.acl_trips
+
+
+def check_wordmark():
+    import demo_wordmark
+    for profile in ("11x16", "21x31", "21x32"):
+        h1, st, budget, trips = run_wordmark(profile)
+        h2, _, _, _ = run_wordmark(profile)
+        h3, _, _, _ = run_wordmark(profile, seed=8)
+        check(h1 == h2 and h1 != h3, "%s wordmark deterministic per seed (%08x)" % (profile, h1))
+        if profile.startswith("21x"):
+            check(trips == 0 and st["acl"] >= 1.0 and 30.0 < st["peak"] <= 0.9 * budget,
+                  "%s wordmark stays under 90%% of the 650 mA USB budget, no limiter (peak %.0f of %.0f mA, trips %d)"
+                  % (profile, st["peak"], budget, trips))
+    # Every single pattern and the speed extremes (sparkle at low speed used to pile up flares) stay in budget
+    worst = 0.0
+    for pattern in demo_wordmark.PATTERNS:
+        for speed in (0.25, 3.0):
+            for lay in ("horizontal", "vertical"):
+                _, st, budget, trips = run_wordmark(
+                    "21x32", params={"pattern": pattern, "speed": speed, "layout": lay}, cycles=0.4)
+                worst = max(worst, st["peak"] / budget + (1.0 if trips else 0.0))
+    check(worst <= 0.9, "21x32 wordmark: every pattern and layout at speed 0.25 / 3 stays under 90%% of the USB budget"
+          " (worst %.0f%%)" % (worst * 100))
+    # Both treatments: the right size, centred
+    h = demo_wordmark.layout(21, 32, False)
+    v = demo_wordmark.layout(21, 32, True)
+
+    def box(letters):
+        xs = [(o // 3) % 21 for p in letters for o, _ in p]
+        ys = [yt for p in letters for _, yt in p]
+        return min(xs), max(xs), min(ys), max(ys)
+
+    hb, vb = box(h), box(v)
+    check(hb[1] - hb[0] == 16 and hb[3] - hb[2] == 10 and vb[1] - vb[0] == 10 and vb[3] - vb[2] == 18
+          and abs(hb[0] + hb[1] - 20) <= 1 and abs(hb[2] + hb[3] - 31) <= 1
+          and abs(vb[0] + vb[1] - 20) <= 1 and abs(vb[2] + vb[3] - 31 - 2 * demo_wordmark.V_SHIFT) <= 1,
+          "wordmark layouts: horizontal 17x11 centred, vertical 11x19 centred then %d rows lower, on 21x32 (%r, %r)"
+          % (demo_wordmark.V_SHIFT, hb, vb))
+    _, st, _, _ = run_wordmark("21x32", params={"speed": "fast"}, cycles=0.05)
+    check(st["peak"] > 0.0, "21x32 wordmark: a bad speed param falls back to 1x instead of failing the scene")
+
+
 class FakeMouse:
     """Stands in for lumitron_mouse.MouseReceiver: scripted motion, wheel and clicks."""
 
@@ -2934,6 +3005,7 @@ if __name__ == "__main__":
     check_config_fallback()
     check_leases_release_and_usb()
     check_fire()
+    check_wordmark()
     check_mouse()
     check_fade_black()
     check_power_hold()

@@ -1529,6 +1529,79 @@
     "kind": "live",
     "color": "#855342"
   },
+  "wordmark": {
+    "title": "Lumitron",
+    "kind": "ambient",
+    "color": "#633400",
+    "options": [
+      {
+        "key": "pattern",
+        "label": "Pattern",
+        "type": "choice",
+        "choices": [
+          {
+            "value": "cycle",
+            "label": "All, in turn"
+          },
+          {
+            "value": "power_on",
+            "label": "Power on"
+          },
+          {
+            "value": "wave",
+            "label": "Wave"
+          },
+          {
+            "value": "sweep",
+            "label": "Colour sweep"
+          },
+          {
+            "value": "sparkle",
+            "label": "Sparkle"
+          },
+          {
+            "value": "scan",
+            "label": "Scanline"
+          },
+          {
+            "value": "breathe",
+            "label": "Breathe"
+          }
+        ],
+        "default": "cycle"
+      },
+      {
+        "key": "speed",
+        "label": "Speed",
+        "type": "number",
+        "min": 0.5,
+        "max": 2.0,
+        "step": 0.25,
+        "unit": "x",
+        "default": 1.0
+      },
+      {
+        "key": "layout",
+        "label": "Layout",
+        "type": "choice",
+        "choices": [
+          {
+            "value": "alternate",
+            "label": "Alternate"
+          },
+          {
+            "value": "horizontal",
+            "label": "Horizontal"
+          },
+          {
+            "value": "vertical",
+            "label": "Vertical"
+          }
+        ],
+        "default": "alternate"
+      }
+    ]
+  },
   "blank": {
     "title": "Blank",
     "kind": "ambient",
