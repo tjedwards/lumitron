@@ -33,7 +33,7 @@ jobs:
           enable-cache: true
       - name: Install
         run: uv sync --locked
-      - name: Install the ui extra (Windows: PySide6 host, tray)
+      - name: "Install the ui extra (Windows: PySide6 host, tray)"
         if: matrix.os == 'windows-latest'
         run: uv sync --locked --extra ui
       - name: Import report
