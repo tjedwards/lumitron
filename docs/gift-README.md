@@ -31,7 +31,9 @@ The panel and the PC must be on the same home network.
 
 ## Updates
 
-- The panel updates itself at night (03:00-05:00), and only when it's plugged into its main power supply.
+- The panel updates itself while you're away from the PC (screen locked or idle for a while; the PC app tells it)
+  or at night (03:00-05:00) if the PC is on, and only when it's on the PC's main power. The LEDs go dark for a few
+  minutes while it does.
 - The PC app checks once a day. When there's an update it asks first: **Install now** (the app closes, updates
   and reopens in a few seconds) or **Install at next start**. It never installs anything without your click.
 - Updates only come from this project's GitHub releases and are signature-checked before they run.

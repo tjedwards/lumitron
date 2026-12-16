@@ -1112,6 +1112,137 @@ class TestAwayWindowAndTcp(Base):
             asyncio.run(up.check_and_install(True, manual=False))
         self.assertEqual(b.state()["active"], "b")
 
+    def test_daytime_away_runs_daily_check_then_auto_installs(self):
+        # W-02: a PC that is off at night still updates: the daily check also runs while the user is away
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater(clock=self.DAYTIME)
+        up._uptime_ms = lambda: 10 ** 7
+        up.tick()  # daytime, away unknown: no check
+        self.assertEqual(up.coord.jobs, [])
+        self._set_away(up, False)
+        up.tick()  # user present: no check
+        self.assertEqual(up.coord.jobs, [])
+        self._set_away(up, True)
+        up.tick()
+        self.assertEqual(len(up.coord.jobs), 1)
+        run_jobs(up)
+        self.assertEqual((up.state, up.available, b.state()["active"]), ("available", "0.4.1", "a"))
+        up.tick()  # next tick: the away + main install picks it up
+        self.assertEqual(len(up.coord.jobs), 1)
+        with self.assertRaises(SimReset):
+            run_jobs(up)
+        self.assertEqual(b.state()["active"], "b")
+
+    def test_daytime_away_check_at_most_once_per_day(self):
+        b = self.migrated()
+        b.publish("0.4.0")  # nothing newer
+        up = b.updater(clock=self.DAYTIME)
+        up._uptime_ms = lambda: 10 ** 7
+        self._set_away(up, True)
+        up.tick()
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("idle", None))
+        up.tick()
+        self.assertEqual(up.coord.jobs, [])
+        up._clock = self.NEXT_DAY
+        up.tick()
+        self.assertEqual(len(up.coord.jobs), 1)
+
+    def test_daytime_away_check_skipped_after_todays_check_or_without_wifi(self):
+        b = self.migrated()
+        b.publish("0.4.0")
+        up = b.updater(clock=self.DAYTIME)
+        up._uptime_ms = lambda: 10 ** 7
+        up.request("check")  # a manual check today counts as the daily one
+        run_jobs(up)
+        self._set_away(up, True)
+        up.tick()
+        self.assertEqual(up.coord.jobs, [])
+        up._clock = self.NEXT_DAY
+        up.coord.net.is_connected = lambda: False  # no Wi-Fi: wait, don't burn the day on "no wifi"
+        up.tick()
+        self.assertEqual(up.coord.jobs, [])
+        up.coord.net.is_connected = lambda: True
+        up.tick()
+        self.assertEqual(len(up.coord.jobs), 1)
+
+    def test_daytime_away_check_finds_hotfix_past_a_bad_version(self):
+        # A stale `available` (here a version that rolled back before) must not block the next day's check
+        b = self.migrated()
+        b.write_state(active="a", bad=["0.4.1"])
+        b.publish("0.4.1")
+        up = b.updater(clock=self.DAYTIME)
+        up._uptime_ms = lambda: 10 ** 7
+        self._set_away(up, True)
+        up.tick()
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("available", "0.4.1"))
+        up.tick()  # bad version: no install, no second check today
+        self.assertEqual((up.coord.jobs, up.reason), ([], "bad version"))
+        b.publish("0.4.2")
+        up._clock = self.NEXT_DAY
+        up.tick()  # stale 0.4.1 is still bad: the away check runs and finds 0.4.2
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("available", "0.4.2"))
+        up.tick()
+        with self.assertRaises(SimReset):
+            run_jobs(up)
+        self.assertEqual(b.state()["active"], "b")
+
+    def test_failed_night_check_does_not_use_up_the_away_check(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        up = b.updater(settings={"auto": "notify"}, clock=self.NIGHT)
+        up._uptime_ms = lambda: 10 ** 7
+        up._auto_min = 3 * 60
+        up.coord.net.is_connected = lambda: False
+        up.tick()  # night check: no Wi-Fi -> failed
+        run_jobs(up)
+        self.assertEqual((up.state, up.reason), ("failed", "no wifi"))
+        up.coord.net.is_connected = lambda: True
+        up._clock = self.DAYTIME
+        self._set_away(up, True)
+        up.tick()
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("available", "0.4.1"))
+
+    def test_daytime_away_check_on_usb_rail_checks_but_does_not_install(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        b.rail = "usb"
+        up = b.updater(clock=self.DAYTIME)
+        up._uptime_ms = lambda: 10 ** 7
+        self._set_away(up, True)
+        up.tick()
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("available", "0.4.1"))
+        up.tick()
+        self.assertEqual(up.coord.jobs, [])
+        b.rail = "main"  # PC wakes, user still away: installs
+        up.tick()
+        with self.assertRaises(SimReset):
+            run_jobs(up)
+        self.assertEqual(b.state()["active"], "b")
+
+    def test_daytime_away_check_respects_off_and_notify(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        off = b.updater(settings={"auto": "off"}, clock=self.DAYTIME)
+        off._uptime_ms = lambda: 10 ** 7
+        self._set_away(off, True)
+        off.tick()
+        self.assertEqual(off.coord.jobs, [])
+        up = b.updater(settings={"auto": "notify"}, clock=self.DAYTIME)
+        up._uptime_ms = lambda: 10 ** 7
+        self._set_away(up, True)
+        up.tick()
+        run_jobs(up)
+        self.assertEqual((up.state, up.available), ("available", "0.4.1"))
+        up.tick()  # notify: check only, never installs
+        self.assertEqual(up.coord.jobs, [])
+        self.assertEqual(b.state()["active"], "a")
+
     def test_user_present_blocks_auto_install(self):
         b = self.migrated()
         b.publish("0.4.1")

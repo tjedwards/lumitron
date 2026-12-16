@@ -288,7 +288,11 @@ shipped it.
 ### 6.1 When it runs
 
 - **Daily check** (`auto_update` = `auto` or `notify`): once a day at a random minute between 03:00 and 04:30 local
-  (`lumitron_time.local_time`), first possible ~2 min after boot. With `notify` (the default provisioned for gifts)
+  (`lumitron_time.local_time`), first possible ~2 min after boot. Because a panel inside a PC is usually off at
+  night, the daily check also runs (check only) when the PC companion reports `away: true` with Wi-Fi up: at most
+  one such attempt a day, and none once a check (scheduled or manual) has succeeded that day. It also refreshes a
+  stale `available` (a held or `bad` version), so a newer fix is still found. It is tracked apart from the night
+  window, so a failed check in one never skips the other. With `notify` (the default provisioned for gifts)
   it checks and reports `available` so the PC companion can notify the user, and never installs automatically. With
   `off` nothing runs automatically.
 - **Away auto-install** (`auto_update` = `auto`): installs when on `main` power **and** the PC companion reports
@@ -516,5 +520,5 @@ new layout has booted; until then a module dropped from a later release could st
   `machine.reset_cause()` cannot tell raw-REPL soft reboots apart from ordinary soft resets.
 - Auto-install now triggers on `away: true` + `rail == "main"` (section 6.1), with the 03:00-05:00 local window kept
   as a fallback when no host reports away-ness.
-- Open: section 5 of the roadmap says "every 6 h"; this design checks once a day in the window (a check blanks the
-  LEDs for a few seconds), plus on demand.
+- Open: section 5 of the roadmap says "every 6 h"; this design checks once a day in the window and once a day while
+  the host reports away (a check blanks the LEDs for a few seconds), plus on demand.

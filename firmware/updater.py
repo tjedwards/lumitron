@@ -4,7 +4,8 @@ updater rolls back with the release that shipped it; the frozen layer (slotboot.
 boot-time logic.
 
 The coordinator owns one Updater:
-  - run():        background task: trial health check + commit, the daily check in the 03:00-04:30 window
+  - run():        background task: trial health check + commit, the daily check in the 03:00-04:30 window,
+                  plus one a day while the host reports away (unless a check already succeeded that day)
   - request(a):   the UDP/TCP `update` command: "check" / "install" (manual "Check now") / "dismiss" / "settings"
   - status():     the state reply's `update` object
 Checks and installs run as coordinator *maintenance*: the scene fades out and is unloaded, the LEDs are blank,
@@ -221,6 +222,8 @@ class Updater:
         self._wifi_seen = False
         self._healthy = False
         self._auto_day = None
+        self._check_day = None           # day of the last successful feed check
+        self._away_day = None            # day of the last away-triggered daily check (at most one a day)
         self._auto_min = WINDOW_START_MIN + random.getrandbits(8) % CHECK_SPREAD_MIN
         self._install_attempt = None     # (day, version) of last auto-install attempt (at most 1/version/day)
         self.key, self.key_name = self._load_key()
@@ -492,14 +495,23 @@ class Updater:
                 st = self._slots()
                 if st and st["hold"]:
                     self._hold = True
-                    return
-                if st and self.available in st["bad"]:
+                elif st and self.available in st["bad"]:
                     self.reason = "bad version"
                     self._install_attempt = (day, self.available)
+                else:
+                    self._install_attempt = (day, self.available)
+                    print("[ota] away on main power: installing %s" % self.available)
+                    self._start("install", False)
                     return
-                self._install_attempt = (day, self.available)
-                print("[ota] away on main power: installing %s" % self.available)
-                self._start("install", False)
+        if away is True and day != self._away_day and day != self._check_day and self._wifi_up():
+            # The PC (and so this panel) is often off at night: also run the daily check while the user is
+            # away, once a day unless a check already succeeded today. Check only (a stale `available` gets
+            # refreshed, so a hotfix for a bad or held version is still found); with auto, the away install
+            # above picks a new version up on the next tick. Separate from the night window's _auto_day so a
+            # failure in one never uses up the other.
+            self._away_day = day
+            print("[ota] daily check (away)")
+            self._start("check", False)
 
     # --- check + install -----------------------------------------------------------------------
     async def check_and_install(self, install, manual):
@@ -558,7 +570,9 @@ class Updater:
             raise Fail("bad manifest")
         check_manifest(m, self.settings["channel"])
         if self._clock or lumitron_time.time_valid():  # no year-2000 timestamps before NTP
-            self.last_check = self._now()[1] + EPOCH_OFFSET
+            lt, unix = self._now()
+            self.last_check = unix + EPOCH_OFFSET
+            self._check_day = lt[7] + lt[0] * 400  # any good check today (manual too) stands in for the away one
         v = m["version"]
         mine = version_key(self.version)
         if mine is not None and version_key(v) <= mine:
