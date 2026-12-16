@@ -149,21 +149,21 @@ class WinWorkerTests(unittest.TestCase):
 
     def test_scope_limits_probes_and_drops_other_panels(self):
         sent = []
-        self.w._neighbour_ips = lambda: ["192.168.1.85", "192.168.1.136"]
+        self.w._neighbour_ips = lambda: ["192.0.2.85", "192.0.2.136"]
         self.w.sock = mock.Mock(wraps=self.w.sock)
         self.w.sock.sendto.side_effect = lambda data, addr: sent.append((data, addr[0]))
         self.cmd(cmd="capture_start")
-        self.w.peers["192.168.1.85"] = self.sw.Peer("192.168.1.85", 21, 31, 1)
-        self.cmd(cmd="scope", hosts=["192.168.1.136"])
-        self.assertNotIn("192.168.1.85", self.w.peers)
+        self.w.peers["192.0.2.85"] = self.sw.Peer("192.0.2.85", 21, 31, 1)
+        self.cmd(cmd="scope", hosts=["192.0.2.136"])
+        self.assertNotIn("192.0.2.85", self.w.peers)
         self.assertEqual(self.events[-1][0], "peers")
         probed = {ip for data, ip in sent if data.startswith(b"BPING")}
-        self.assertEqual(probed, {"192.168.1.136", "127.0.0.1"})
+        self.assertEqual(probed, {"192.0.2.136", "127.0.0.1"})
         self.assertIsNone(self.w._sweep_step)                              # never sweeps the /24 while scoped
-        self.assertFalse(self.w._allowed("192.168.1.85"))
+        self.assertFalse(self.w._allowed("192.0.2.85"))
         self.assertTrue(self.w._allowed("127.0.0.1"))
         self.cmd(cmd="scope", hosts=None)
-        self.assertTrue(self.w._allowed("192.168.1.85"))
+        self.assertTrue(self.w._allowed("192.0.2.85"))
 
     def test_loop_step_runs_commands_and_quits_on_eof(self):
         self.w.commands.put(b'{"cmd": "sampler", "name": "sharp"}\n')
@@ -219,7 +219,7 @@ class MirrorLaunchTests(unittest.IsolatedAsyncioTestCase):
         m._send = send
         await m._push_scope()                       # no scope callable: LAN discovery, already the default
         self.assertEqual(sent, [])
-        host = ["192.168.1.136"]
+        host = ["192.0.2.136"]
         m.scope = lambda: set(host)
         await m._push_scope()
         await m._push_scope()
@@ -229,7 +229,7 @@ class MirrorLaunchTests(unittest.IsolatedAsyncioTestCase):
         await m._push_scope()
         m.scope = lambda: None
         await m._push_scope()
-        self.assertEqual(sent, [{"cmd": "scope", "hosts": ["192.168.1.136"]}, {"cmd": "scope", "hosts": []},
+        self.assertEqual(sent, [{"cmd": "scope", "hosts": ["192.0.2.136"]}, {"cmd": "scope", "hosts": []},
                                 {"cmd": "scope", "hosts": None}])
 
     async def test_kwin_steps_are_skipped_off_linux(self):
