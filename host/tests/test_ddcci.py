@@ -10,6 +10,7 @@ import asyncio
 import ctypes
 import errno
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -310,6 +311,7 @@ class I2CTransportTests(unittest.TestCase):
 # --------------------------------------------------------------------------- enumeration
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux sysfs layout (symlinks resolve differently on Windows)")
 class LinuxEnumTests(unittest.TestCase):
     def test_sysfs_walk(self):
         with tempfile.TemporaryDirectory() as tmp:
