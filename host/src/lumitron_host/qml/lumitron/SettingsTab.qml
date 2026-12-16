@@ -181,6 +181,9 @@ ScrollView {
                 if (!Store.apiUp) return "Daemon offline";
                 if (!Store.hostUpdatesOn) return "Update checks start with the first signed release";
                 if (Store.hostChecking || hu.checking) return "Checking…";
+                if (hu.installing) return "Downloading update…";
+                if (hu.scheduled && (!Store.hostUpdateVersion || hu.scheduled === Store.hostUpdateVersion))
+                    return "v" + hu.scheduled + " installs the next time Lumitron starts";
                 if (Store.hostUpdateVersion) return "v" + Store.hostUpdateVersion + " available";
                 if (hu.error) return "Couldn't check: " + hu.error;
                 return hu.last_checked ? "Up to date · " + when(hu.last_checked) : "Not checked yet";
@@ -198,7 +201,8 @@ ScrollView {
             component UpdateRow: RowLayout {
                 property string label; property string version; property string line
                 property bool hasUpdate: false; property bool canCheck: true; property bool canUpdate: hasUpdate
-                signal check(); signal install()
+                property bool canSchedule: false
+                signal check(); signal install(); signal schedule()
                 Layout.fillWidth: true
                 spacing: 10
                 Rectangle {      // red dot: an update is waiting
@@ -213,6 +217,7 @@ ScrollView {
                     Text { Layout.fillWidth: true; text: line; color: hasUpdate ? Theme.accentText : Theme.dim; font.pixelSize: 11; elide: Text.ElideRight }
                 }
                 Pill { text: "Check now"; size: 11; implicitHeight: 24; flat: true; enabled: canCheck; onClicked: check() }
+                Pill { visible: canUpdate && canSchedule; text: "At next start"; size: 11; implicitHeight: 24; flat: true; onClicked: schedule() }
                 Pill { visible: canUpdate; text: "Update now"; size: 11; implicitHeight: 24; selected: true; onClicked: install() }
             }
 
@@ -223,7 +228,10 @@ ScrollView {
                 hasUpdate: Store.hostUpdateVersion !== ""
                 canCheck: Store.apiUp && Store.hostUpdatesOn && !Store.hostChecking
                 onCheck: Store.checkHostUpdate()
+                canUpdate: hasUpdate && !updatesCard.hu.installing
+                canSchedule: updatesCard.hu.kind === "installer" && updatesCard.hu.scheduled !== Store.hostUpdateVersion
                 onInstall: Store.installHostUpdate()
+                onSchedule: Store.scheduleHostUpdate()
             }
             TextEdit {      // the command to run (Linux), or why the update could not start; selectable to copy
                 visible: Store.hostUpdateMessage !== ""

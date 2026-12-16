@@ -28,6 +28,7 @@ logger = logging.getLogger("lumitron_host.updates")
 
 NOTIFIED_PATH = oslayer.current().paths.state_dir / "updates_notified.json"
 ACTION_UPDATE_NOW = "update_now"
+ACTION_UPDATE_AT_START = "update_at_start"  # PC app installer only: download now, install at the next app start
 _BUSY_STATES = ("checking", "downloading", "installing")
 
 _REASON_TEXT: dict[str, str] = {
@@ -95,6 +96,7 @@ class UpdateInfo:
     notes: str | None = None
     url: str | None = None
     can_apply: bool = True
+    can_schedule: bool = False
 
 
 @dataclass(frozen=True)
@@ -293,6 +295,7 @@ class HostUpdateSource:
         retry_s: float = 3600.0,
         check_fn: Callable[..., Any] | None = None,
         apply_fn: Callable[..., Any] | None = None,
+        schedule_fn: Callable[..., Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
         from . import host_update
@@ -304,6 +307,10 @@ class HostUpdateSource:
         self.retry_s = retry_s
         self._check_fn = check_fn or host_update.check
         self._apply_fn = apply_fn or host_update.apply
+        self._schedule_fn = schedule_fn or host_update.schedule
+        self.scheduled: str | None = None  # version downloaded and set to install at the next start (this run)
+        self.installing = False             # an "Update now" / "At next start" download or launch is running
+        self._restarting = False            # the installer was started: nothing else may start or schedule
         self._clock = clock
         self.disabled: str | None = None
         self._next_at = 0.0
@@ -360,7 +367,7 @@ class HostUpdateSource:
         if i is None:
             return None
         return UpdateInfo(source="host", current=i.current, version=i.version, notes=i.notes or None,
-                          url=i.url or None, can_apply=True)
+                          url=i.url or None, can_apply=True, can_schedule=i.kind == "installer")
 
     def status(self) -> dict[str, Any]:
         v = self._view()
@@ -376,6 +383,8 @@ class HostUpdateSource:
             "last_checked": self.last_checked,
             "error": self.last_error,
             "available": None,
+            "scheduled": self.scheduled,
+            "installing": self.installing or self._restarting,
         }
         if self.disabled:
             out["disabled"] = self.disabled
@@ -384,15 +393,30 @@ class HostUpdateSource:
                        kind=self._info.kind, command=self._info.command_text if self._info.kind != "installer" else "")
         return out
 
+    def _busy(self) -> ApplyResult | None:
+        if self._restarting:
+            return ApplyResult(ok=False, state="restarting", reason="busy", message="The PC app update is already installing")
+        if self.installing:
+            return ApplyResult(ok=False, state="downloading", reason="busy", message="A PC app update is already downloading")
+        return None
+
     async def apply(self) -> ApplyResult:
         info = self._info
         if info is None:
             return ApplyResult(ok=False, state="failed", reason="none", message="No PC app update available")
+        busy = self._busy()
+        if busy is not None:
+            return busy
+        self.installing = True  # "Update now" and "At next start" never run side by side (one download, one launch)
         try:
             res = await asyncio.to_thread(self._apply_fn, info, user_confirmed=True)
         except Exception as e:
             return ApplyResult(ok=False, state="failed", reason="error", message=f"PC app update failed: {e}")
+        finally:
+            self.installing = False
         if res.kind == "restarting":
+            self._restarting = True
+            self.scheduled = None  # host_update.apply cleared the pending marker
             if self.on_restart is not None:
                 self.on_restart()
             return ApplyResult(ok=True, state="restarting", message=f"Installing Lumitron v{info.version}; it restarts by itself")
@@ -400,6 +424,30 @@ class HostUpdateSource:
             cmd = " ".join(res.command) if res.command else info.command_text
             return ApplyResult(ok=True, state="manual", message=f"To update the PC app, run: {cmd}")
         return ApplyResult(ok=True, state=res.kind, message=res.message)
+
+    async def schedule(self) -> ApplyResult:
+        """"Install at next start": download + verify now; the app installs it when it next starts."""
+        info = self._info
+        if info is None:
+            return ApplyResult(ok=False, state="failed", reason="none", message="No PC app update available")
+        if info.kind != "installer":
+            return await self.apply()  # Linux: nothing to schedule, show the command instead
+        busy = self._busy()
+        if busy is not None:
+            return busy
+        self.installing = True
+        try:
+            res = await asyncio.to_thread(self._schedule_fn, info, user_confirmed=True)
+        except Exception as e:
+            return ApplyResult(ok=False, state="failed", reason="error", message=f"PC app update failed: {e}")
+        finally:
+            self.installing = False
+        if res.kind != "scheduled":
+            return ApplyResult(ok=False, state="failed", reason=res.kind,
+                               message=res.message or "PC app update could not be scheduled")
+        self.scheduled = info.version
+        return ApplyResult(ok=True, state="scheduled",
+                           message=f"Lumitron v{info.version} installs the next time the app starts")
 
 
 class UpdateNotifier:
@@ -471,6 +519,15 @@ class UpdateNotifier:
                 await self._notify_apply_failed(msg)
 
     async def _on_action(self, source_name: str, action_id: str) -> None:
+        if action_id == ACTION_UPDATE_AT_START:
+            res = await self.schedule(source_name)
+            if res.message:
+                try:
+                    await self.notifier.notify("Lumitron update" if res.ok else "Lumitron update could not start",
+                                               res.message)
+                except Exception as e:
+                    logger.debug("Update scheduled notification failed: %s", e)
+            return
         if action_id != ACTION_UPDATE_NOW:
             return
         res = await self.apply(source_name)
@@ -509,6 +566,8 @@ class UpdateNotifier:
                 else:
                     body = "Ready to install."
                 actions = [(ACTION_UPDATE_NOW, "Update now")] if info.can_apply else []
+                if info.can_schedule:
+                    actions.append((ACTION_UPDATE_AT_START, "Install at next start"))
                 try:
                     delivered = await self.notifier.notify(
                         title,
@@ -542,6 +601,18 @@ class UpdateNotifier:
                 )
             else:
                 res = ApplyResult(ok=bool(res))
+        self.last_apply[source_name] = res
+        return res
+
+    async def schedule(self, source_name: str = "host") -> ApplyResult:
+        """"Install at next start" for a source that supports it (the PC app's installer)."""
+        src = self._sources.get(source_name)
+        fn = getattr(src, "schedule", None)
+        if not callable(fn):
+            res = ApplyResult(ok=False, state="failed", reason="unsupported",
+                              message=f"{source_name!r} updates can't be scheduled")
+        else:
+            res = await _maybe_await(fn())
         self.last_apply[source_name] = res
         return res
 

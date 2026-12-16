@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from lumitron_host import host_update
-from lumitron_host.updates import ACTION_UPDATE_NOW, HostUpdateSource, UpdateNotifier
+from lumitron_host.updates import ACTION_UPDATE_AT_START, ACTION_UPDATE_NOW, HostUpdateSource, UpdateNotifier
 
 
 def _info(kind="command", version="0.6.0"):
@@ -128,6 +128,100 @@ class HostUpdateSourceTests(unittest.TestCase):
             self.assertEqual(actions, [(ACTION_UPDATE_NOW, "Update now")])
             asyncio.run(on_action(ACTION_UPDATE_NOW))
             self.assertIn("uv tool install", n.sent[-1][1])
+
+    def test_installer_toast_offers_install_at_next_start(self):
+        n = FakeNotifier()
+        calls = []
+
+        def schedule(info, user_confirmed):
+            calls.append((info.version, user_confirmed))
+            return host_update.ApplyResult("scheduled", info.version, message="later")
+
+        with tempfile.TemporaryDirectory() as d:
+            un = UpdateNotifier(n, state_path=Path(d) / "n.json")
+            src = HostUpdateSource(check_fn=lambda ch: _info(kind="installer"), clock=Clock(), schedule_fn=schedule)
+            un.register_source(src)
+            asyncio.run(un.poll_once())
+            _, _, actions, on_action = n.sent[0]
+            self.assertEqual(actions, [(ACTION_UPDATE_NOW, "Update now"),
+                                       (ACTION_UPDATE_AT_START, "Install at next start")])
+            self.assertIsNone(src.status()["scheduled"])
+            asyncio.run(on_action(ACTION_UPDATE_AT_START))
+            self.assertEqual(calls, [("0.6.0", True)])
+            self.assertEqual(src.status()["scheduled"], "0.6.0")
+            self.assertIn("next time", n.sent[-1][1])
+            self.assertEqual(un.last_apply["host"].state, "scheduled")
+
+    def test_update_now_and_at_next_start_never_overlap(self):
+        import threading
+
+        gate, started = threading.Event(), threading.Event()
+
+        def slow_schedule(info, user_confirmed):
+            started.set()
+            gate.wait(5)
+            return host_update.ApplyResult("scheduled", info.version)
+
+        src = HostUpdateSource(check_fn=lambda ch: _info(kind="installer"), clock=Clock(), schedule_fn=slow_schedule,
+                               apply_fn=lambda info, user_confirmed: host_update.ApplyResult("restarting", info.version))
+
+        async def scenario():
+            await src.check()
+            first = asyncio.create_task(src.schedule())
+            await asyncio.to_thread(started.wait, 5)
+            self.assertTrue(src.status()["installing"])
+            busy = await src.apply()  # "Update now" while "At next start" is still downloading
+            gate.set()
+            return busy, await first
+
+        busy, sched = asyncio.run(scenario())
+        self.assertEqual((busy.ok, busy.reason), (False, "busy"))
+        self.assertEqual((sched.state, src.scheduled), ("scheduled", "0.6.0"))
+        self.assertEqual(asyncio.run(src.apply()).state, "restarting")  # now allowed; clears the schedule
+        self.assertIsNone(src.scheduled)
+        self.assertEqual(asyncio.run(src.schedule()).reason, "busy")    # nothing after the installer started
+        self.assertTrue(src.status()["installing"])
+
+    def test_failed_schedule_from_the_toast_says_so(self):
+        n = FakeNotifier()
+
+        def boom(info, user_confirmed):
+            raise host_update.UpdateError("disk full")
+
+        with tempfile.TemporaryDirectory() as d:
+            un = UpdateNotifier(n, state_path=Path(d) / "n.json")
+            un.register_source(HostUpdateSource(check_fn=lambda ch: _info(kind="installer"), clock=Clock(),
+                                                schedule_fn=boom))
+            asyncio.run(un.poll_once())
+            asyncio.run(n.sent[0][3](ACTION_UPDATE_AT_START))
+            self.assertEqual(n.sent[-1][0], "Lumitron update could not start")
+            self.assertIn("disk full", n.sent[-1][1])
+
+    def test_schedule_failure_and_command_kind(self):
+        n = FakeNotifier()
+        with tempfile.TemporaryDirectory() as d:
+            un = UpdateNotifier(n, state_path=Path(d) / "n.json")
+
+            def boom(info, user_confirmed):
+                raise host_update.UpdateError("hash mismatch")
+
+            src = HostUpdateSource(check_fn=lambda ch: _info(kind="installer"), clock=Clock(), schedule_fn=boom)
+            un.register_source(src)
+            asyncio.run(un.poll_once())
+            res = asyncio.run(un.schedule("host"))
+            self.assertFalse(res.ok)
+            self.assertIn("hash mismatch", res.message)
+            self.assertIsNone(src.status()["scheduled"])
+            # Linux (command kind): no toast action, and scheduling falls back to showing the command
+            src2 = HostUpdateSource(check_fn=lambda ch: _info(), clock=Clock(),
+                                    apply_fn=lambda info, user_confirmed: host_update.ApplyResult(
+                                        "manual", info.version, command=info.command))
+            asyncio.run(src2.check())
+            self.assertFalse(src2._view().can_schedule)
+            self.assertEqual(asyncio.run(src2.schedule()).state, "manual")
+            # A source without schedule() is refused
+            un.register_source(type("P", (), {"name": "panel", "check": lambda self, ch: None})())
+            self.assertFalse(asyncio.run(un.schedule("panel")).ok)
 
 
 if __name__ == "__main__":

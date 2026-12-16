@@ -1578,8 +1578,11 @@ class LGC6Daemon:
                         return 404, {"error": "PC app updates are off"}
                     if action == "check":
                         return 200, {"ok": True, "host": await hs.check_now()}
+                    if action == "schedule":
+                        res = await self.update_notifier.schedule("host")
+                        return (200 if res.ok else 502), res.to_dict()
                     if action != "install":
-                        return 400, {"error": 'POST {"source": "host", "action": "check" | "install"}'}
+                        return 400, {"error": 'POST {"source": "host", "action": "check" | "install" | "schedule"}'}
                     res = await self.update_notifier.apply("host")
                     return (200 if res.ok else 502), res.to_dict()
                 if action not in ("check", "install", "dismiss"):

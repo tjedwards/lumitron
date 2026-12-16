@@ -464,6 +464,12 @@ def apply(info: UpdateInfo, *, user_confirmed: bool, dest_dir: Path | None = Non
                            message="run this command to update")
     d = Path(dest_dir) if dest_dir else updates_dir()
     download(info, dest_dir=d, opener=opener, progress=progress, cancel=cancel)
+    try:
+        # "Update now" replaces any "Install at next start": if this installer fails, the next launch must not
+        # run the scheduled one (a second try, or an older version than the one just chosen)
+        cancel_pending(dest_dir=d)
+    except OSError as exc:
+        raise UpdateError("could not clear the scheduled update: %s" % exc) from exc
     return _run_verified(info, d, launch)
 
 

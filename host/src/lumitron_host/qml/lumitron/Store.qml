@@ -265,6 +265,16 @@ QtObject {
             poll();
         });
     }
+    function scheduleHostUpdate() {
+        hostUpdateMessage = "";
+        hostUpdateFailed = false;
+        request("POST", "/lumitron/update", { "source": "host", "action": "schedule" }, function(code, body) {
+            var b = obj(body);
+            hostUpdateFailed = code !== 200 || b.ok === false;
+            hostUpdateMessage = String(b.message || b.error || (hostUpdateFailed ? errText(code, body) : ""));
+            poll();
+        });
+    }
     function checkPanelUpdate() {
         if (panelChecking || updateBusy) return;
         panelChecking = true;

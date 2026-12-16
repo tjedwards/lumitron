@@ -373,6 +373,17 @@ class ScheduleTests(unittest.TestCase):
         self.assertIsNone(self.startup())
         self.assertEqual(len(self.launched), 1)
 
+    def test_update_now_cancels_a_scheduled_install(self):
+        # "At next start", then "Update now": if that installer fails, the next launch must not run it again
+        hu.schedule(info_for(), user_confirmed=True, dest_dir=self.dir, opener=self.opener)
+        res = hu.apply(info_for(), user_confirmed=True, dest_dir=self.dir, opener=self.opener,
+                       launch=self.launched.append)
+        self.assertEqual(res.kind, "restarting")
+        self.assertEqual(len(self.launched), 1)
+        self.assertFalse((self.dir / hu.PENDING_FILE).exists())
+        self.assertIsNone(self.startup())
+        self.assertEqual(len(self.launched), 1)
+
     def test_failed_install_is_reported_not_retried(self):
         hu.schedule(info_for(), user_confirmed=True, dest_dir=self.dir, opener=self.opener)
         self.startup()
