@@ -82,8 +82,48 @@ def _raise_running_app():
         pass
 
 
+SELFCHECK_MODULES = (
+    "serial", "serial.tools.list_ports", "serial.tools.list_ports_windows",   # "Set up panel over USB"
+    "monitorcontrol", "monitorcontrol.vcp.vcp_windows",                       # DDC/CI brightness
+    "lumitron_host.panel_usb", "lumitron_host.displays.ddc_enum", "lumitron_host.host_update",
+    "windows_toasts", "mss",
+)
+
+
+def _selfcheck(argv):
+    """`Lumitron.exe --selfcheck [report.txt]`: import the lazily loaded modules PyInstaller can miss and list the
+    serial ports, so the release job catches a frozen app that can't do USB setup or DDC. Exit 0 when all import."""
+    import importlib
+
+    lines, bad = [], 0
+    for name in SELFCHECK_MODULES:
+        try:
+            importlib.import_module(name)
+            lines.append("ok   " + name)
+        except Exception as e:  # noqa: BLE001
+            bad += 1
+            lines.append("FAIL %s: %r" % (name, e))
+    if not bad:
+        try:
+            import serial.tools.list_ports
+
+            lines.append("ok   comports: %d" % len(serial.tools.list_ports.comports()))
+        except Exception as e:  # noqa: BLE001
+            bad += 1
+            lines.append("FAIL comports: %r" % (e,))
+    text = "\n".join(lines) + "\n"
+    if argv:
+        with open(argv[0], "w", encoding="utf-8") as f:  # windowed exe: no console to print to
+            f.write(text)
+    elif sys.stdout is not None:
+        sys.stdout.write(text)
+    return 1 if bad else 0
+
+
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
+    if len(argv) > 1 and argv[1] == "--selfcheck":
+        return _selfcheck(argv[2:])
     if len(argv) > 1 and argv[1] == "--ui-host":
         from lumitron_host.ui import pyside_host
         return pyside_host.main([argv[0], *argv[2:]])

@@ -69,6 +69,17 @@ class CornerChoiceConfig(unittest.TestCase):
         self.assertIn("Settings > Corner > None", text)   # the template documents it
         self.assertIn('"none" is read as enabled = false', text)
 
+    def test_first_run_on_windows_has_no_hot_corner(self):
+        for name, enabled in (("windows", False), ("kde", True)):
+            with tempfile.TemporaryDirectory() as d, \
+                    mock.patch("lumitron_host.config.oslayer.current", return_value=SimpleNamespace(name=name)):
+                p = Path(d) / "config.toml"
+                self.assertEqual(AppConfig.load(p).corner.enabled, enabled, name)
+                self.assertEqual(AppConfig.load(p).corner.enabled, enabled, name)  # saved, read back
+        # An existing config is never changed by the platform default
+        with mock.patch("lumitron_host.config.oslayer.current", return_value=SimpleNamespace(name="windows")):
+            self.assertTrue(load_toml('[corner]\nenabled = true\n').corner.enabled)
+
     def test_legacy_configs_load(self):
         # Before the picker: no position key at all
         old = load_toml("[corner]\nenabled = true\nshow_popup = true\n")

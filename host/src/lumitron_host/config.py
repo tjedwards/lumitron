@@ -192,6 +192,10 @@ class AppConfig:
     def load(cls, path: Path = DEFAULT_CONFIG_PATH) -> AppConfig:
         cfg = cls(config_path=path)
         if not path.exists():
+            if oslayer.current().name == "windows":
+                # First run on Windows: no hot corner until the user picks one in Settings (a corner that dims
+                # the whole screen surprises a new user, and Windows 11's Widgets button sits bottom-left)
+                cfg.corner.enabled = False
             cfg.save()
             return cfg
 

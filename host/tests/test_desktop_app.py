@@ -10,6 +10,7 @@ import asyncio
 import importlib.util
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -168,6 +169,19 @@ def load_entry():
 class FrozenEntry(unittest.TestCase):
     def setUp(self):
         self.app = load_entry()
+
+    def test_selfcheck_reports_each_module_and_fails_on_a_missing_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "selfcheck.txt"
+            with mock.patch.object(self.app, "SELFCHECK_MODULES", ("json", "serial.tools.list_ports")), \
+                    mock.patch("serial.tools.list_ports.comports", return_value=[]):
+                self.assertEqual(self.app.main(["Lumitron.exe", "--selfcheck", str(out)]), 0)
+            text = out.read_text(encoding="utf-8")
+            self.assertIn("ok   json", text)
+            self.assertIn("ok   comports: 0", text)
+            with mock.patch.object(self.app, "SELFCHECK_MODULES", ("json", "no_such_module_xyz")):
+                self.assertEqual(self.app.main(["Lumitron.exe", "--selfcheck", str(out)]), 1)
+            self.assertIn("FAIL no_such_module_xyz", out.read_text(encoding="utf-8"))
 
     def test_ui_host_and_cli_dispatch(self):
         with mock.patch("lumitron_host.ui.pyside_host.main", return_value=0) as host:

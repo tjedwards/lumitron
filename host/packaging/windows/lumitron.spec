@@ -16,7 +16,11 @@ hiddenimports = ["lumitron_host.cli", "lumitron_host.ui.pyside_host", "lumitron_
 hiddenimports += collect_submodules("lumitron_host.oslayer.windows")
 # Toasts: windows-toasts sits on pywinrt (PEP 420 `winrt` namespace, .pyd extensions + runtime DLLs), all imported
 # lazily, so PyInstaller's analysis can't see them; mss is lazy too.
-for pkg in ("windows_toasts", "winrt", "mss"):
+# pyserial picks its port enumerator (serial.tools.list_ports_windows) at import time and monitorcontrol its
+# Dxva2 backend, both behind lazy imports ("Set up panel over USB", DDC/CI). `Lumitron.exe --selfcheck` in the
+# release job imports them from the frozen app.
+hiddenimports += ["lumitron_host.panel_usb", "lumitron_host.displays.ddc_enum"]
+for pkg in ("windows_toasts", "winrt", "mss", "serial", "monitorcontrol"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

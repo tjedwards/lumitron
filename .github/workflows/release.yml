@@ -111,7 +111,8 @@ jobs:
       - name: Smoke import
         run: >-
           uv run --no-sync python -c "import lumitron_host.host_update, lumitron_host.ui.pyside_host,
-          lumitron_host.desktop_app, lumitron_host.oslayer.windows, mss, windows_toasts, PySide6.QtWidgets;
+          lumitron_host.desktop_app, lumitron_host.oslayer.windows, mss, windows_toasts, PySide6.QtWidgets,
+          serial.tools.list_ports_windows, monitorcontrol.vcp.vcp_windows;
           from lumitron_host import oslayer; assert oslayer.current().name == 'windows'"
       - name: PyInstaller onedir app
         run: uv run --no-sync pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/windows/lumitron.spec
@@ -121,6 +122,9 @@ jobs:
         run: |
           $p = Start-Process -FilePath "dist\Lumitron\Lumitron.exe" -ArgumentList "--ui-host", "manager", "--check-ms", "2500" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Write-Error "Frozen exe smoke test failed (exit $($p.ExitCode))"; exit 1 }
+          $p = Start-Process -FilePath "dist\Lumitron\Lumitron.exe" -ArgumentList "--selfcheck", "selfcheck.txt" -Wait -PassThru
+          if (Test-Path selfcheck.txt) { Get-Content selfcheck.txt }
+          if ($p.ExitCode -ne 0) { Write-Error "Frozen exe selfcheck failed (exit $($p.ExitCode))"; exit 1 }
       - name: Inno Setup (pinned)
         run: |
           $want = "6.7.1"

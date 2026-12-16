@@ -18,6 +18,8 @@
 #endif
 
 [Setup]
+; Tell the shell about the lumitron:// URL scheme registered below (install and uninstall)
+ChangesAssociations=yes
 ; Fixed forever: identifies the installation for upgrades and uninstall.
 AppId={{8B0E6C52-4D3A-4F0B-9E57-2C8F5A1D7E43}
 AppName=Lumitron
@@ -66,6 +68,11 @@ Name: "{userprograms}\Lumitron"; Filename: "{app}\Lumitron.exe"; AppUserModelID:
 [Registry]
 ; Same value the tray's "Start at login" writes (oslayer.windows.adapters.RegistryRunAutostart): quoted path.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Lumitron"; ValueData: """{app}\Lumitron.exe"""; Tasks: startup; Flags: uninsdeletevalue
+; lumitron:// share links ("Send to Lumitron"): the CLI path of Lumitron.exe, which never applies a pending update.
+Root: HKCU; Subkey: "Software\Classes\lumitron"; ValueType: string; ValueName: ""; ValueData: "URL:Lumitron share link"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\lumitron"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\lumitron\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\Lumitron.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\lumitron\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Lumitron.exe"" share open ""%1"""
 ; Written by the app at start (toast attribution); removed with it.
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Lumitron.App"; Flags: uninsdeletekey dontcreatekey
 
