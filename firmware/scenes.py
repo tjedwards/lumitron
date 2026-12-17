@@ -22,6 +22,24 @@ SCENES = {
     "fire": {
         "module": "demo_fire", "params": {}, "title": "Fire", "kind": "ambient",
         "max_brightness": 0.06, "hdr": False, "needs_pc": False,
+        "options": [
+            {
+                "key": "palette", "label": "Style", "type": "choice",
+                "choices": [
+                    {"value": "classic", "label": "Classic Fire"},
+                    {"value": "campfire", "label": "Campfire"},
+                    {"value": "candle", "label": "Candle"},
+                    {"value": "blue", "label": "Blue Gas"},
+                    {"value": "green", "label": "Wildfire"},
+                ],
+                "default": "classic",
+            },
+            {"key": "height", "label": "Flame height", "type": "number", "min": 0.4, "max": 1.4, "step": 0.05, "unit": "x", "default": 1.0},
+            {"key": "turbulence", "label": "Turbulence", "type": "number", "min": 0.3, "max": 2.0, "step": 0.1, "unit": "x", "default": 1.0},
+            {"key": "wind", "label": "Wind & sway", "type": "number", "min": 0.0, "max": 2.0, "step": 0.1, "unit": "x", "default": 1.0},
+            {"key": "embers", "label": "Embers", "type": "number", "min": 0.0, "max": 2.0, "step": 0.1, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+        ],
     },
     "matrix": {
         "module": "demo_matrix", "params": {}, "title": "Matrix", "kind": "ambient",
