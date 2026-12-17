@@ -147,6 +147,20 @@ class InProcessTrayActions:
         self.dt.request_stop()
 
 
+def open_manager_if_unpaired(dt: DaemonThread, actions: Any) -> bool:
+    """A new install (no pairing saved): open the Manager at start, which opens "Set up panel over USB" itself.
+    Otherwise the app would only sit in the tray while the panel refuses it."""
+    ctl = getattr(dt.daemon, "lumitron", None)
+    try:
+        unpaired = ctl is not None and ctl.pc.enabled and ctl.pairing_state() == "none"
+    except Exception:  # noqa: BLE001 - never stop the app over this
+        return False
+    if unpaired:
+        logger.info("No panel pairing on this PC yet: opening the Lumitron Manager for USB setup")
+        actions.open_manager()
+    return unpaired
+
+
 def setup_logging(log_dir: Path, debug: bool = False) -> None:
     """A rotating log file (the windowed exe has no console)."""
     from logging.handlers import RotatingFileHandler
@@ -267,6 +281,7 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
         notifier.set_fallback(balloon)
     tray.show()
     tray_shown.set()
+    open_manager_if_unpaired(dt, actions)
 
     def poll() -> None:
         if dt.should_quit():

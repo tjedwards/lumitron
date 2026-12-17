@@ -193,6 +193,14 @@ class LumitronApiMixin:
             scenes.append(entry)
         return {"scenes": scenes, "source": source}
 
+    def pairing_state(self) -> str:
+        """"ok": this PC has a pairing and the panel isn't refusing it; "none": no pairing saved yet (a new
+        install); "refused": the panel answers but rejects this PC's token (another PC's panel, or one set up again
+        since). The Manager turns the last two into "Pair over USB"."""
+        if not (self.pc.device_id and self.pc.token):
+            return "none"  # a panel with a token refuses us too: still a new install, not a lost pairing
+        return "refused" if self.last_error == "bad token" else "ok"
+
     def get_state(self) -> dict[str, Any]:
         inp = self.current_inputs() if self.started else Inputs()
         intent = self.resolve_now(inp)
@@ -215,6 +223,7 @@ class LumitronApiMixin:
             "manual": self.manual_view(),
             "leases": {k: v[0] for k, v in self.keeper.sent.items()},
             "error": self.last_error,
+            "pairing": self.pairing_state(),
             "reported": {**{k: p.get(k) for k in REPORTED_KEYS}, "online": bool(p)},
             "desired": {"selection": sel, "settings": self.file.settings},
             "switching": self.switch.view(),

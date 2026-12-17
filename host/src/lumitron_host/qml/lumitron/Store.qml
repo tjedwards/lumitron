@@ -46,6 +46,11 @@ QtObject {
     property string hostUpdateMessage: ""     // "run this command" (Linux) or an error
     property bool hostUpdateFailed: false
     readonly property bool panelOnline: Boolean(reported.online)
+    // /lumitron/state.pairing: "ok", "none" (no pairing saved on this PC) or "refused" (the panel rejects our token).
+    // A panel without a token of its own answers an unpaired PC, so "none" only matters while it's offline.
+    readonly property string pairing: String(st.pairing || "")
+    readonly property bool needsPairing: apiUp && st.enabled === true
+        && (pairing === "refused" || (pairing === "none" && !panelOnline))
     readonly property bool editable: apiUp && !st.config_error
     readonly property bool clockOn: overlays.clock !== undefined ? Boolean(overlays.clock) : Boolean(obj(reported.overlays).clock)
     readonly property var clockItem: ({ "name": "clock", "title": "Clock", "kind": "overlay", "isOverlay": true,
@@ -63,6 +68,7 @@ QtObject {
         : !apiUp ? "Daemon offline"
         : !st.enabled ? "Panel control disabled"
         : st.suspended ? "Suspended"
+        : needsPairing ? (pairing === "refused" ? "Not paired with this panel" : "Not paired yet")
         : !panelOnline ? "Searching for panel…"
         : switching.status === "switching" ? "Switching…"
         : (st.device_id || st.host || "panel") + (push.pending ? " · syncing" : "")

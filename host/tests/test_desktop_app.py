@@ -253,6 +253,38 @@ class FrozenEntry(unittest.TestCase):
         hard.assert_called_once_with(0)
 
 
+class FirstStartSetup(unittest.TestCase):
+    """No pairing saved (a new install): the app opens the Manager at start, which opens USB setup."""
+
+    def run_with(self, state: str | Exception, enabled: bool = True) -> tuple[bool, mock.Mock]:
+        def pairing_state() -> str:
+            if isinstance(state, Exception):
+                raise state
+            return state
+
+        ctl = SimpleNamespace(pc=SimpleNamespace(enabled=enabled), pairing_state=pairing_state)
+        actions = mock.Mock()
+        opened = desktop_app.open_manager_if_unpaired(SimpleNamespace(daemon=SimpleNamespace(lumitron=ctl)), actions)
+        return opened, actions
+
+    def test_unpaired_opens_the_manager(self) -> None:
+        opened, actions = self.run_with("none")
+        self.assertTrue(opened)
+        actions.open_manager.assert_called_once_with()
+
+    def test_paired_refused_disabled_or_broken_stay_in_the_tray(self) -> None:
+        for state, enabled in (("ok", True), ("refused", True), ("none", False), (RuntimeError("x"), True)):
+            with self.subTest(state=state, enabled=enabled):
+                opened, actions = self.run_with(state, enabled)
+                self.assertFalse(opened)
+                actions.open_manager.assert_not_called()
+
+    def test_no_daemon_controller(self) -> None:
+        actions = mock.Mock()
+        self.assertFalse(desktop_app.open_manager_if_unpaired(SimpleNamespace(daemon=None), actions))
+        actions.open_manager.assert_not_called()
+
+
 class UiLaunch(unittest.TestCase):
     def test_frozen_app_dispatches_its_own_ui_host(self):
         with mock.patch.object(sys, "frozen", True, create=True), mock.patch.dict(os.environ, {ui.HOST_ENV: "pyside"}):

@@ -264,6 +264,8 @@ ScrollView {
         }
     }
 
+    function openSetup() { setup.openSetup(); }   // the window's "Pair over USB" banner and first start
+
     ColorPickerPopup { id: picker }
     PanelSetup { id: setup }
 }

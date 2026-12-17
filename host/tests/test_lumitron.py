@@ -591,6 +591,26 @@ class WithFakePanel(unittest.IsolatedAsyncioTestCase):
         finally:
             await ctl.stop()
 
+    async def test_pairing_state_none_ok_refused(self) -> None:
+        """/lumitron/state.pairing drives the Manager's "Pair over USB": none (new PC), ok, refused (bad token)."""
+        ctl = self.controller({"presence": "present"})
+        try:
+            self.assertEqual(ctl.get_state()["pairing"], "none")
+            ctl.last_error = "bad token"  # the panel refuses a PC without a pairing too: still "none"
+            self.assertEqual(ctl.get_state()["pairing"], "none")
+        finally:
+            await ctl.stop()
+        self.panel.token = "secret"
+        ctl = self.controller({"presence": "away_idle"}, pc={"device_id": "abc123", "token": "old"})
+        try:
+            self.assertEqual(ctl.get_state()["pairing"], "ok")
+            ctl.last_error = "bad token"  # what the panel answers once it was set up again
+            self.assertEqual(ctl.get_state()["pairing"], "refused")
+            ctl.last_error = "timeout"
+            self.assertEqual(ctl.get_state()["pairing"], "ok")
+        finally:
+            await ctl.stop()
+
     async def test_reload_error_keeps_settings(self) -> None:
         ctl = self.controller({"presence": "present"}, pc={"token": "secret"})
         try:

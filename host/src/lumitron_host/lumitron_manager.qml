@@ -21,6 +21,16 @@ ApplicationWindow {
     onClosing: settingsTab.stopPreview()
     Shortcut { sequences: [StandardKey.Close, "Ctrl+Q"]; onActivated: win.close() }
 
+    // No pairing on this PC yet (a new install): open "Set up panel over USB" by itself, once per window.
+    // A panel that refuses our token only gets the banner below: that PC was paired before.
+    property bool setupOffered: false
+    function offerSetup() {
+        if (setupOffered || !Store.needsPairing || Store.pairing !== "none") return;
+        setupOffered = true;
+        settingsTab.openSetup();
+    }
+    Connections { target: Store; function onNeedsPairingChanged() { win.offerSetup(); } }
+
     Rectangle {      // error toast, bottom centre
         id: toast
         parent: Overlay.overlay
@@ -90,6 +100,33 @@ ApplicationWindow {
                 text: "lumitron.json error: " + (Store.st.config_error || "")
                 color: Theme.errText; font.pixelSize: 11; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
             }
+        }
+
+        Rectangle {      // this PC isn't paired with the panel: the only way in is USB setup
+            visible: Store.needsPairing
+            Layout.fillWidth: true
+            implicitHeight: 36
+            color: "#28F59E0B"
+            RowLayout {
+                anchors { fill: parent; leftMargin: 16; rightMargin: 16 }
+                spacing: 10
+                Text {
+                    Layout.fillWidth: true
+                    text: Store.pairing === "refused"
+                        ? "Found Lumitron " + (Store.st.device_id || "") + ", but this PC isn't paired with it. Plug it in over USB to pair."
+                        : "This PC isn't paired with a Lumitron panel yet. Plug the panel in over USB to pair."
+                    color: Theme.warn
+                    font { pixelSize: 12; weight: Font.Medium }
+                    elide: Text.ElideRight
+                    verticalAlignment: Text.AlignVCenter
+                }
+                Pill {
+                    text: "Pair over USB…"
+                    size: 11; implicitHeight: 24; selected: true
+                    onClicked: settingsTab.openSetup()
+                }
+            }
+            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#16FFFFFF" }
         }
 
         Rectangle {      // panel firmware update available / in progress / blocked

@@ -29,6 +29,22 @@ tick Lumitron under *Private*.
 
 The panel and the PC must be on the same home network.
 
+## Pair the app with your panel
+
+The app has to be paired with your panel once, over USB. Until then it can't control the panel.
+
+1. Check the panel's USB cable is plugged into the PC. Use a data cable: some phone-charging cables carry no data.
+2. The first time the app starts, its window opens with **Set up panel over USB**. If you closed it, click the
+   Lumitron tray icon. The yellow bar at the top says the PC isn't paired: click **Pair over USB...**.
+3. Pick the port marked *Lumitron* and click **Connect**.
+4. If the panel already works on your Wi-Fi, leave **Keep the panel's Wi-Fi** on. Otherwise turn it off and pick
+   your home network (only 2.4 GHz networks work), then type its password.
+5. Click **Save and restart panel**. The panel goes dark for a few seconds, and the window shows **Done** once the
+   app has found it on the network.
+
+If the app ever says *Not paired with this panel* again (the panel was set up again, or you got a new PC), do the
+same steps.
+
 ## Updates
 
 - The panel updates itself while you're away from the PC (screen locked or idle for a while; the PC app tells it)

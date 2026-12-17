@@ -26,6 +26,13 @@ Popup {
     property bool keepWifi: false
     property var job: ({})
     property string error: ""
+    // the board's Wi-Fi: its "wifi" entry and/or its list of known networks (names only)
+    readonly property var knownNets: Array.isArray(board.wifi_networks) ? board.wifi_networks : []
+    readonly property bool hasWifi: Boolean(board.wifi_ssid) || knownNets.length > 0
+    readonly property string wifiText: board.wifi_ssid
+        ? "Wi-Fi “" + board.wifi_ssid + "”" + (knownNets.length > 1 ? " + " + (knownNets.length - 1) + " more" : "")
+        : knownNets.length === 1 ? "Wi-Fi “" + knownNets[0] + "”"
+        : knownNets.length > 1 ? knownNets.length + " known Wi-Fi networks" : "no Wi-Fi yet"
     readonly property var stepNames: ({ "connect": "Connect over USB", "check": "Check the panel",
         "wifi": "Try the Wi-Fi on the panel", "write": "Save the settings on the panel", "save": "Save the pairing on this PC",
         "reboot": "Restart the panel", "find": "Find the panel on the network", "pair": "Pair" })
@@ -46,7 +53,8 @@ Popup {
             if (code !== 200) { error = Store.errText(code, body); stage = "ports"; return; }
             board = body.board || {}; networks = body.networks || [];
             ssid = board.wifi_ssid || (networks.length ? networks[0].ssid : "");
-            keepWifi = false;
+            // only pairing needed (the app already sees this panel on the network): keep its Wi-Fi
+            keepWifi = hasWifi && Boolean(board.device_id) && Store.st.device_id === board.device_id;
             var tz = Store.obj(board.tz);
             var guess = pcTz();
             tzField.text = String(tz.offset_hours !== undefined ? tz.offset_hours : guess[0]);
@@ -140,7 +148,7 @@ Popup {
             Text {
                 Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.text; font.pixelSize: 12
                 text: "Panel " + (dlg.board.device_id || "?") + " · firmware " + (dlg.board.version || "?")
-                      + (dlg.board.wifi_ssid ? " · Wi-Fi “" + dlg.board.wifi_ssid + "”" : " · no Wi-Fi yet")
+                      + " · " + dlg.wifiText
             }
             Text {
                 visible: dlg.board.supports_setup === false
@@ -148,7 +156,7 @@ Popup {
                 text: "This panel's firmware predates USB setup. Let it update first."
             }
             ToggleSwitch {
-                visible: Boolean(dlg.board.wifi_ssid); text: "Keep the panel's Wi-Fi"
+                visible: dlg.hasWifi; text: "Keep the panel's Wi-Fi"
                 checked: dlg.keepWifi; onToggled: (next) => dlg.keepWifi = next
             }
             ColumnLayout {

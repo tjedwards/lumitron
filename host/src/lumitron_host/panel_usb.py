@@ -351,6 +351,8 @@ except Exception:
     ls = None
 w = d.get('wifi') if isinstance(d.get('wifi'), dict) else None
 ssid = w.get('ssid') if w else getattr(ls, 'WIFI_SSID', '')
+nets = d.get('networks') if isinstance(d.get('networks'), list) else []
+nets = [n.get('ssid') for n in nets if isinstance(n, dict) and isinstance(n.get('ssid'), str)]  # names only
 try:
     import machine
     did = binascii.hexlify(machine.unique_id()).decode()
@@ -361,7 +363,7 @@ print(json.dumps({'device_id': did, 'micropython': '.'.join(str(x) for x in sys.
     'build': getattr(sys.implementation, '_build', None), 'mpy': getattr(sys.implementation, '_mpy', None),
     'slot': slot, 'version': ver or ('dev' if not slot else None), 'supports_setup': sup,
     'name': d.get('name'), 'profile': d.get('profile'), 'wifi_ssid': ssid if isinstance(ssid, str) else '',
-    'wifi_in_device_json': bool(w), 'legacy_secrets': ls is not None,
+    'wifi_in_device_json': bool(w), 'wifi_networks': nets, 'legacy_secrets': ls is not None,
     'token_set': bool(d.get('control_token') or getattr(ls, 'CONTROL_TOKEN', '')),
     'tz': d.get('tz'), 'channel': d.get('channel'), 'auto_update': d.get('auto_update'),
     'free': s[0] * s[3]}))
