@@ -632,8 +632,8 @@ async def run(ctx):
         dir_opt = ctx.param("direction", "alternating")
         core_pulse = bool(ctx.param("core_pulse", True))
         speed = float(ctx.param("speed", 1.0))
-        if speed < 0.25:
-            speed = 0.25
+        if speed < 0.1:
+            speed = 0.1
         elif speed > 2.5:
             speed = 2.5
 

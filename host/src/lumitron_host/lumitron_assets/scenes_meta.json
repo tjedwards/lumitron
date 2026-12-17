@@ -82,9 +82,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.0,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -143,9 +143,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -210,9 +210,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.0,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -317,9 +317,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.25,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -388,9 +388,9 @@
         "key": "speed",
         "label": "Burn speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -429,9 +429,9 @@
         "key": "speed",
         "label": "Game speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 3.0,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       },
@@ -444,6 +444,12 @@
       {
         "key": "hud",
         "label": "Side HUD",
+        "type": "bool",
+        "default": true
+      },
+      {
+        "key": "bevel",
+        "label": "3D blocks",
         "type": "bool",
         "default": true
       }
@@ -502,9 +508,9 @@
         "key": "speed",
         "label": "Game speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       },
@@ -605,9 +611,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.25,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -710,9 +716,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.25,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -789,9 +795,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -870,9 +876,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.25,
+        "min": 0.1,
         "max": 3.0,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -971,9 +977,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.25,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -1100,9 +1106,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.25,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -1241,9 +1247,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -1326,9 +1332,9 @@
         "key": "speed",
         "label": "Pace",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -1397,9 +1403,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.0,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -1506,9 +1512,9 @@
         "key": "speed",
         "label": "Pour speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.5,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       }
@@ -1574,9 +1580,9 @@
         "key": "speed",
         "label": "Speed",
         "type": "number",
-        "min": 0.5,
+        "min": 0.1,
         "max": 2.0,
-        "step": 0.25,
+        "step": 0.05,
         "unit": "x",
         "default": 1.0
       },

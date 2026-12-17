@@ -1013,8 +1013,8 @@ async def run(ctx):
 
         sheen_on = ctx.param("sheen", True)
         spd = ctx.param("speed", 1.0)
-        if spd < 0.25:
-            spd = 0.25
+        if spd < 0.1:
+            spd = 0.1
         elif spd > 4.0:
             spd = 4.0
 

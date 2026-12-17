@@ -195,8 +195,8 @@ async def run(ctx):
             dt_ms = FRAME_MS
 
         speed = float(ctx.param("speed", 1.0))
-        if speed < 0.25:
-            speed = 0.25
+        if speed < 0.1:
+            speed = 0.1
         elif speed > 2.5:
             speed = 2.5
 

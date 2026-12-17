@@ -60,7 +60,7 @@ SCENES = {
                 "default": "auto",
             },
             {"key": "fireflies", "label": "Fireflies", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.5, "max": 2.0, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.0, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "skycolor": {
@@ -81,7 +81,7 @@ SCENES = {
             },
             {"key": "clouds", "label": "Clouds", "type": "bool", "default": True},
             {"key": "meteors", "label": "Shooting stars", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.5, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "torch": {
@@ -108,7 +108,7 @@ SCENES = {
                 "default": "breeze",
             },
             {"key": "smoke", "label": "Smoke", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.5, "max": 2.0, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.0, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "tapestry": {
@@ -145,7 +145,7 @@ SCENES = {
                 "default": "curated",
             },
             {"key": "sheen", "label": "Silk sheen", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.25, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "burning_paper": {
@@ -173,7 +173,7 @@ SCENES = {
                 "default": "fire",
             },
             {"key": "sparks", "label": "Flying sparks", "type": "bool", "default": True},
-            {"key": "speed", "label": "Burn speed", "type": "number", "min": 0.5, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Burn speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "tetris": {
@@ -190,9 +190,10 @@ SCENES = {
                 ],
                 "default": "classic",
             },
-            {"key": "speed", "label": "Game speed", "type": "number", "min": 0.5, "max": 3.0, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Game speed", "type": "number", "min": 0.1, "max": 3.0, "step": 0.05, "unit": "x", "default": 1.0},
             {"key": "ghost", "label": "Ghost piece", "type": "bool", "default": True},
             {"key": "hud", "label": "Side HUD", "type": "bool", "default": True},
+            {"key": "bevel", "label": "3D blocks", "type": "bool", "default": True},
         ],
     },
     "breakout": {
@@ -214,7 +215,7 @@ SCENES = {
                 ],
                 "default": "auto",
             },
-            {"key": "speed", "label": "Game speed", "type": "number", "min": 0.5, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Game speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
             {"key": "powerups", "label": "Power-ups", "type": "bool", "default": True},
             {"key": "trails", "label": "Trails & sparks", "type": "bool", "default": True},
         ],
@@ -249,7 +250,7 @@ SCENES = {
                 "default": "cycle",
             },
             {"key": "trails", "label": "Comet trails", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.25, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "geometric": {
@@ -286,7 +287,7 @@ SCENES = {
                 ],
                 "default": "auto",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.25, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "racing_stripes": {
@@ -316,7 +317,7 @@ SCENES = {
                 "default": "all",
             },
             {"key": "flare", "label": "Leading flare", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.5, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "stripes": {
@@ -351,7 +352,7 @@ SCENES = {
                 ],
                 "default": "medium",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.25, "max": 3.0, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 3.0, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "spinlines": {
@@ -391,7 +392,7 @@ SCENES = {
                 ],
                 "default": "medium",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.25, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "spin": {
@@ -438,7 +439,7 @@ SCENES = {
                 ],
                 "default": "alternating",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.25, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "zigzag": {
@@ -488,7 +489,7 @@ SCENES = {
                 ],
                 "default": "auto",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.5, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "papparazzi": {
@@ -524,7 +525,7 @@ SCENES = {
                 ],
                 "default": "xenon",
             },
-            {"key": "speed", "label": "Pace", "type": "number", "min": 0.5, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Pace", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "aquarium": {
@@ -552,7 +553,7 @@ SCENES = {
                 "default": "lively",
             },
             {"key": "bubbles", "label": "Bubbles", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.5, "max": 2.0, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.0, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "falling": {
@@ -594,7 +595,7 @@ SCENES = {
                 ],
                 "default": "cycle",
             },
-            {"key": "speed", "label": "Pour speed", "type": "number", "min": 0.5, "max": 2.5, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Pour speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "screen": {
@@ -626,7 +627,7 @@ SCENES = {
                 ],
                 "default": "cycle",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.5, "max": 2.0, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.0, "step": 0.05, "unit": "x", "default": 1.0},
             {
                 "key": "layout", "label": "Layout", "type": "choice",
                 "choices": [

@@ -524,8 +524,8 @@ async def run(ctx):
         pat_opt = ctx.param("pattern", "cycle")
         pal_opt = ctx.param("palette", "auto")
         speed = float(ctx.param("speed", 1.0))
-        if speed < 0.25:
-            speed = 0.25
+        if speed < 0.1:
+            speed = 0.1
         elif speed > 2.5:
             speed = 2.5
 

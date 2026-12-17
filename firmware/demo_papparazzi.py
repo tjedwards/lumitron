@@ -231,8 +231,8 @@ async def run(ctx):
         bloom_str = _BLOOM_STR.get(ctx.param("bloom", "normal"), 0.22)
         pal = _PALETTES.get(ctx.param("palette", "xenon"), _PALETTES["xenon"])
         speed = float(ctx.param("speed", 1.0))
-        if speed < 0.5:
-            speed = 0.5
+        if speed < 0.1:
+            speed = 0.1
         elif speed > 2.5:
             speed = 2.5
 

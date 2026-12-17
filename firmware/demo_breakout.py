@@ -1159,7 +1159,7 @@ async def run(ctx):
         lvl_opt = ctx.param("level", "auto")
         powerups = bool(ctx.param("powerups", True))
         show_fx = bool(ctx.param("trails", True))
-        spd = _clamp(float(ctx.param("speed", 1.0)), 0.5, 2.5)
+        spd = _clamp(float(ctx.param("speed", 1.0)), 0.1, 2.5)
 
         if lvl_opt != last_lvl_opt:
             last_lvl_opt = lvl_opt

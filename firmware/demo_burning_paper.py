@@ -554,8 +554,8 @@ async def run(ctx):
         flame_opt = ctx.param("flame", "fire")
         sparks_on = bool(ctx.param("sparks", True))
         speed = float(ctx.param("speed", 1.0))
-        if speed < 0.2:
-            speed = 0.2
+        if speed < 0.1:
+            speed = 0.1
         elif speed > 4.0:
             speed = 4.0
 

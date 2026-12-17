@@ -323,8 +323,8 @@ async def run(ctx):
         pal_opt = ctx.param("palette", "cycle")
         trails = bool(ctx.param("trails", True))
         speed = float(ctx.param("speed", 1.0))
-        if speed < 0.2:
-            speed = 0.2
+        if speed < 0.1:
+            speed = 0.1
         elif speed > 3.0:
             speed = 3.0
 

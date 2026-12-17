@@ -442,19 +442,20 @@ async def run(ctx):
     def render_board(board, active, ghost_y, next_pid, hi, mid, lo, ghost,
                      show_ghost, fw, fh, has_rail, has_rim, has_side, warn_h, crit_h):
         fb[:] = zero_fb
+        shaded = bool(ctx.param("bevel", True))   # dimensional blocks, or flat colour
         for y in range(fh):
             row = board[y]
             for x in range(fw):
                 pid = row[x]
                 if pid:
-                    draw_cell_pid(x, y, pid, hi, mid, lo, True, fw, fh)
+                    draw_cell_pid(x, y, pid, hi, mid, lo, shaded, fw, fh)
         if active is not None:
             apid, _, apx, apy, ashape = active
             if show_ghost and ghost_y >= 0 and ghost_y < apy:
                 for dx, dy in ashape:
                     draw_cell_pid(apx + dx, ghost_y + dy, apid, ghost, ghost, ghost, False, fw, fh)
             for dx, dy in ashape:
-                draw_cell_pid(apx + dx, apy + dy, apid, hi, mid, lo, True, fw, fh)
+                draw_cell_pid(apx + dx, apy + dy, apid, hi, mid, lo, shaded, fw, fh)
         draw_hud(board, next_pid, mid, fw, fh, has_rail, has_rim, has_side, warn_h, crit_h)
 
     # Dynamic palette & geometry state
@@ -507,8 +508,8 @@ async def run(ctx):
             hi, mid, lo, ghost = _build_shade_tables(_PALETTES[pal_name])
 
         speed = float(ctx.param("speed", 1.0))
-        if speed < 0.25:
-            speed = 0.25
+        if speed < 0.1:
+            speed = 0.1
         elif speed > 4.0:
             speed = 4.0
         show_ghost = bool(ctx.param("ghost", True))

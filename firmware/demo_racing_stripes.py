@@ -379,8 +379,8 @@ async def run(ctx):
         dir_opt = ctx.param("direction", "all")
         flare_on = bool(ctx.param("flare", True))
         speed = float(ctx.param("speed", 1.0))
-        if speed < 0.25:
-            speed = 0.25
+        if speed < 0.1:
+            speed = 0.1
         elif speed > 3.0:
             speed = 3.0
 

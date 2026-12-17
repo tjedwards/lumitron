@@ -644,7 +644,7 @@ async def run(ctx):
 
     def _speed():
         sp = float(ctx.param("speed", 1.0))
-        return 0.4 if sp < 0.4 else (3.0 if sp > 3.0 else sp)
+        return 0.1 if sp < 0.1 else (3.0 if sp > 3.0 else sp)
 
     async def _step(hdr=None):
         ctx.out.hdr = hdr if hdr else None

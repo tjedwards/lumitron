@@ -385,8 +385,8 @@ async def run(ctx):
         eyes_opt = ctx.param("eyes", "auto")
         show_ff = ctx.param("fireflies", True)
         spd = ctx.param("speed", 1.0)
-        if spd < 0.25:
-            spd = 0.25
+        if spd < 0.1:
+            spd = 0.1
         elif spd > 4.0:
             spd = 4.0
 

@@ -160,7 +160,7 @@ def _speed(ctx):
         s = float(ctx.param("speed", 1.0))
     except (TypeError, ValueError):
         return 1.0
-    return 0.25 if s < 0.25 else (3.0 if s > 3.0 else s)
+    return 0.1 if s < 0.1 else (3.0 if s > 3.0 else s)
 
 
 async def run(ctx):

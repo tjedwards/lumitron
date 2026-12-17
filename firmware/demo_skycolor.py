@@ -659,8 +659,8 @@ async def run(ctx):
         show_clouds = ctx.param("clouds", True)
         show_meteors = ctx.param("meteors", True)
         spd = ctx.param("speed", 1.0)
-        if spd < 0.25:
-            spd = 0.25
+        if spd < 0.1:
+            spd = 0.1
         elif spd > 4.0:
             spd = 4.0
 

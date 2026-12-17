@@ -527,8 +527,8 @@ async def run(ctx):
         last_ms = now_ms
 
         speed = ctx.param("speed", 1.0)
-        if speed < 0.25:
-            speed = 0.25
+        if speed < 0.1:
+            speed = 0.1
         elif speed > 3.0:
             speed = 3.0
         dt = (dt_ms / 1000.0) * speed

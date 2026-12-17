@@ -619,8 +619,8 @@ async def run(ctx):
         draft_cfg = DRAFTS.get(ctx.param("draft", "breeze"), DRAFTS["breeze"])
         show_smoke = ctx.param("smoke", True)
         spd = ctx.param("speed", 1.0)
-        if spd < 0.25:
-            spd = 0.25
+        if spd < 0.1:
+            spd = 0.1
         elif spd > 4.0:
             spd = 4.0
 
