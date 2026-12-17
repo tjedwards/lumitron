@@ -290,7 +290,7 @@ QtObject {
         });
     }
     function removeRecent(id) {
-        request("DELETE", "/lumitron/recent", { "id": id }, function(code, body) {
+        request("DELETE", "/lumitron/recent?id=" + encodeURIComponent(id), null, function(code, body) {
             if (code === 200) applyRecent(body);
             else failed(errText(code, body));
         });
@@ -309,9 +309,22 @@ QtObject {
     function openRecent(id) { _openImage({ "recent_id": id }); }
     function openImagePath(path) { inspectedKey = "screen"; _openImage({ "path": String(path) }); }
     function openImageUrl(url) { inspectedKey = "screen"; _openImage({ "url": String(url) }); }
+    function openImageClipboard() { inspectedKey = "screen"; _openImage({ "clipboard": true }); }
     function saveRecent(id, dest, style, surprise, doneCb) {
         request("POST", "/lumitron/images/save", {
             "recent_id": id, "dest": String(dest), "style": style, "surprise": Boolean(surprise)
+        }, function(code, body) {
+            if (code !== 200) {
+                failed(errText(code, body));
+                if (doneCb) doneCb(false, body);
+            } else if (doneCb) {
+                doneCb(true, body);
+            }
+        });
+    }
+    function copyRecent(id, style, surprise, doneCb) {
+        request("POST", "/lumitron/images/copy", {
+            "recent_id": id, "style": style, "surprise": Boolean(surprise)
         }, function(code, body) {
             if (code !== 200) {
                 failed(errText(code, body));

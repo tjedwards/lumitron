@@ -118,6 +118,34 @@ class RecentStoreTests(unittest.TestCase):
             self.assertIn("url", view2["items"][0])
             self.assertTrue(view2["items"][0]["url"].startswith("file://"))
 
+    def test_lowering_keep_including_zero_never_deletes_existing_captures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = RecentStore(base, keep=5)
+            for i in range(4):
+                store.add(4, 4, _rgb(i * 10, 4, 4), source="click")
+            self.assertEqual(len(store.list_items()), 4)
+            self.assertEqual(store.set_keep(2), 2)
+            self.assertEqual(len(store.list_items()), 4)
+            self.assertEqual(store.set_keep(0), 0)
+            self.assertEqual(len(store.list_items()), 4)
+            self.assertEqual(len(list(store.dir.glob("*.png"))), 4)
+            # Reloading with keep=0 also preserves existing captures
+            reloaded = RecentStore(base, keep=0)
+            self.assertEqual(len(reloaded.list_items()), 4)
+
+    def test_find_matching_detects_duplicate_frame(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RecentStore(Path(tmp), keep=5)
+            f1 = _rgb(11, 4, 4)
+            f2 = _rgb(22, 4, 4)
+            self.assertIsNone(store.find_matching(4, 4, f1))
+            added = store.add(4, 4, f1, source="save-now")
+            found = store.find_matching(4, 4, f1)
+            self.assertIsNotNone(found)
+            self.assertEqual(found["id"], added["id"])
+            self.assertIsNone(store.find_matching(4, 4, f2))
+
 
 if __name__ == "__main__":
     unittest.main()

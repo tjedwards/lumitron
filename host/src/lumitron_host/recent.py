@@ -34,7 +34,7 @@ def clamp_keep(n: Any, default: int = MAX_KEEP) -> int:
         v = int(n)
     except (TypeError, ValueError):
         return default
-    return max(1, min(MAX_KEEP, v))
+    return max(0, min(MAX_KEEP, v))
 
 
 def is_valid_id(item_id: Any) -> bool:
@@ -143,9 +143,8 @@ class RecentStore:
             pass
         candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
         items: list[dict[str, Any]] = []
-        limit = min(self._keep, MAX_KEEP)
         for mtime_ns, stem, p in candidates:
-            if len(items) >= limit:
+            if len(items) >= MAX_KEEP:
                 break
             try:
                 dec = img.read_png_file(p)
@@ -180,9 +179,7 @@ class RecentStore:
             raw = json.loads(self.index_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or raw.get("version") != INDEX_VERSION or not isinstance(raw.get("items"), list):
                 raise ValueError("bad recent.json schema")
-            json_keep = clamp_keep(raw.get("keep"), default=self._keep)
-            # Enforce hard cap of 5 and honour configured keep
-            limit = min(self._keep, json_keep, MAX_KEEP)
+            # Enforce hard cap of 5 only; never delete existing captures just because keep was lowered
             cleaned: list[dict[str, Any]] = []
             seen: set[str] = set()
             dirty = raw.get("keep") != self._keep
@@ -211,7 +208,7 @@ class RecentStore:
                     dirty = True
                 surprise = bool(entry.get("surprise", False))
                 revealed = bool(entry.get("revealed", True))
-                if len(cleaned) >= limit:
+                if len(cleaned) >= MAX_KEEP:
                     dirty = True
                     continue
                 seen.add(iid)
@@ -246,9 +243,6 @@ class RecentStore:
         with self._lock:
             self._load_locked()
             self._keep = new_keep
-            if len(self._items) > new_keep:
-                self._items = self._items[:new_keep]
-                self._prune_files_locked()
             if self.dir.exists() or self._items:
                 self._save_locked()
             return self._keep
@@ -269,6 +263,7 @@ class RecentStore:
         with self._lock:
             self._load_locked()
             self._ensure_dir()
+            prev_len = len(self._items)
             now = datetime.datetime.now().astimezone()
             iid = self._new_id_locked(now)
             _atomic_write_bytes(self._png_path(iid), png)
@@ -282,7 +277,8 @@ class RecentStore:
                 "revealed": bool(revealed),
             }
             self._items.insert(0, item)
-            limit = min(self._keep, MAX_KEEP)
+            # Never shrink below existing count when already exceeding keep; always enforce hard cap 5
+            limit = min(MAX_KEEP, max(self._keep, prev_len, 1))
             if len(self._items) > limit:
                 self._items = self._items[:limit]
             self._prune_files_locked()
@@ -324,6 +320,21 @@ class RecentStore:
             except img.ImageFileError:
                 return None
             return dict(item), dec.rgb
+
+    def find_matching(self, w: int, h: int, rgb: bytes) -> dict[str, Any] | None:
+        """Return the existing public item if an identical (w, h, rgb) frame is already stored."""
+        with self._lock:
+            self._load_locked()
+            for it in self._items:
+                if it["w"] != w or it["h"] != h:
+                    continue
+                try:
+                    dec = img.read_png_file(self._png_path(it["id"]))
+                except img.ImageFileError:
+                    continue
+                if dec.rgb == rgb:
+                    return self._public_item(it)
+            return None
 
     def mark_revealed(self, item_id: str) -> bool:
         if not is_valid_id(item_id):

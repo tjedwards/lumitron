@@ -664,7 +664,7 @@ class ScreenMirror:
             self.cfg.save_on_click = bool(save_on_click)
             changed = True
         if recent_keep is not None:
-            k = max(1, min(5, int(recent_keep)))
+            k = max(0, min(5, int(recent_keep)))
             if k != self.cfg.recent_keep:
                 self.cfg.recent_keep = k
                 changed = True

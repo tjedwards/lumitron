@@ -3,30 +3,47 @@ import QtQuick.Controls
 import QtQuick.Dialogs
 import QtQuick.Layouts
 
-// Recent mirror captures, Save on click / Keep N, Save / Sendable PNG export, and Load from disk.
+// Recent mirror captures, Save on click / Keep 0..5, export format & gift selector,
+// right-click context menu (Copy / Save / Delete), and Load from disk.
 ColumnLayout {
     id: root
     spacing: 10
 
     property var pickedItem: null
-    property string saveStyle: "plain10x"
-    property bool saveSurprise: false
-    property string saveNote: ""
+    property string exportStyle: "sendable"      // "plain1x" | "plain10x" | "sendable"
+    property bool exportSurprise: false          // only applies when exportStyle === "sendable"
+    property string actionNote: ""
+
+    function showNote(msg) {
+        actionNote = msg;
+        noteTimer.restart();
+    }
 
     function openItemMenu(item) {
         pickedItem = item;
-        saveStyle = "plain10x";
-        saveSurprise = false;
-        saveNote = "";
         itemPopup.open();
     }
 
-    function openSaveDialog(style, surprise) {
-        saveStyle = style;
-        saveSurprise = Boolean(surprise);
+    function saveItem(item) {
+        if (!item || item.revealed === false) return;
+        pickedItem = item;
         if (Store.defaultSaveUrl !== "") saveDialog.currentFolder = Store.defaultSaveUrl;
         itemPopup.close();
         saveDialog.open();
+    }
+
+    function copyItem(item) {
+        if (!item || item.revealed === false) return;
+        var surprise = root.exportStyle === "sendable" && root.exportSurprise;
+        Store.copyRecent(item.id, root.exportStyle, surprise, function(ok) {
+            if (ok) root.showNote("Copied to clipboard.");
+        });
+    }
+
+    Timer {
+        id: noteTimer
+        interval: 3000
+        onTriggered: root.actionNote = ""
     }
 
     FileDialog {
@@ -41,15 +58,16 @@ ColumnLayout {
 
     FileDialog {
         id: saveDialog
-        title: root.saveStyle === "sendable" ? "Save sendable Lumitron PNG" : "Save PNG"
+        title: root.exportStyle === "sendable" ? "Save sendable Lumitron PNG" : "Save PNG"
         fileMode: FileDialog.SaveFile
         nameFilters: ["PNG images (*.png)"]
         onAccepted: {
             if (!root.pickedItem || !selectedFile) return;
             var dest = String(selectedFile);
             if (!dest.toLowerCase().endsWith(".png")) dest += ".png";
-            Store.saveRecent(root.pickedItem.id, dest, root.saveStyle, root.saveSurprise, function(ok) {
-                if (ok) root.saveNote = "Saved.";
+            var surprise = root.exportStyle === "sendable" && root.exportSurprise;
+            Store.saveRecent(root.pickedItem.id, dest, root.exportStyle, surprise, function(ok) {
+                if (ok) root.showNote("Saved.");
             });
         }
     }
@@ -65,13 +83,34 @@ ColumnLayout {
     }
 
     RowLayout {
+        id: keepRow
         Layout.fillWidth: true
         spacing: 8
+        HoverHandler { id: keepHover }
+        ToolTip {
+            id: keepTip
+            visible: keepHover.hovered
+            delay: 350
+            text: "Target number of recent captures to keep automatically (0 pauses auto-saving). Lowering this never deletes captures you already have."
+            contentItem: Text {
+                text: keepTip.text
+                color: "#E5E7EB"
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+                width: Math.min(implicitWidth, 240)
+            }
+            background: Rectangle {
+                color: "#F01C1F26"
+                border.color: "#33FFFFFF"
+                border.width: 1
+                radius: 6
+            }
+        }
         Text { text: "Keep"; color: Theme.text; font { pixelSize: 12; weight: Font.Medium } }
         SegmentedChoice {
             Layout.fillWidth: true; implicitHeight: 24
             enabled: Store.apiUp
-            options: ["1", "2", "3", "4", "5"]
+            options: ["0", "1", "2", "3", "4", "5"]
             current: String(Store.recentKeep)
             onPicked: (v) => Store.setScreenConfig({ "recent_keep": Number(v) })
         }
@@ -88,13 +127,86 @@ ColumnLayout {
         }
         Pill {
             Layout.fillWidth: true
-            text: Store.imageBusy ? "Loading…" : "Load from disk…"
+            text: Store.imageBusy ? "Loading…" : "Load…"
             size: 11; implicitHeight: 26
+            tip: "Load a Lumitron PNG from disk."
             enabled: Store.apiUp && !Store.imageBusy
             onClicked: {
                 if (Store.defaultSaveUrl !== "") loadDialog.currentFolder = Store.defaultSaveUrl;
                 loadDialog.open();
             }
+        }
+        Pill {
+            Layout.fillWidth: true
+            text: "Paste"; size: 11; implicitHeight: 26
+            tip: "Paste a copied image, PNG file, or https:// image link from the clipboard (Ctrl+V)."
+            enabled: Store.apiUp && !Store.imageBusy
+            onClicked: Store.openImageClipboard()
+        }
+    }
+
+    Shortcut {
+        sequences: [StandardKey.Paste]
+        enabled: root.visible && Store.apiUp && !Store.imageBusy
+                 && !(Window.activeFocusItem && Window.activeFocusItem.hasOwnProperty("cursorPosition"))
+        onActivated: Store.openImageClipboard()
+    }
+
+    SectionLabel { text: "Save & copy format" }
+
+    SegmentedChoice {
+        Layout.fillWidth: true; implicitHeight: 24
+        options: [
+            {
+                "value": "plain1x",
+                "label": "1×",
+                "tip": "Plain PNG at exact panel resolution (e.g. 21×32). Smallest raw pixel file; still loadable back into Lumitron."
+            },
+            {
+                "value": "plain10x",
+                "label": "×10",
+                "tip": "Plain PNG scaled 10× with crisp pixels (e.g. 210×320). Easy to view or share, and still loadable back into Lumitron."
+            },
+            {
+                "value": "sendable",
+                "label": "Sendable",
+                "tip": "10× PNG carrying the full-colour panel image in both PNG metadata and a bottom static data strip so it survives messengers that strip metadata."
+            }
+        ]
+        current: root.exportStyle
+        onPicked: (v) => root.exportStyle = v
+    }
+
+    Item {
+        Layout.fillWidth: true
+        implicitHeight: giftSwitch.implicitHeight
+        HoverHandler { id: giftHover }
+        ToolTip {
+            id: giftTip
+            visible: giftHover.hovered
+            delay: 350
+            text: "Sendable only: hides the picture behind wrapped-gift pixel art. On the recipient's PC, the app keeps showing the gift until the real image has played on their panel."
+            contentItem: Text {
+                text: giftTip.text
+                color: "#E5E7EB"
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+                width: Math.min(implicitWidth, 240)
+            }
+            background: Rectangle {
+                color: "#F01C1F26"
+                border.color: "#33FFFFFF"
+                border.width: 1
+                radius: 6
+            }
+        }
+        ToggleSwitch {
+            id: giftSwitch
+            anchors.fill: parent
+            enabled: root.exportStyle === "sendable"
+            text: "Gift wrap (surprise)"
+            checked: root.exportStyle === "sendable" && root.exportSurprise
+            onToggled: (next) => root.exportSurprise = next
         }
     }
 
@@ -143,17 +255,84 @@ ColumnLayout {
                     id: ma
                     anchors.fill: parent
                     hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: root.openItemMenu(thumbBox.item)
+                    onClicked: (mouse) => {
+                        if (mouse.button === Qt.RightButton) {
+                            root.pickedItem = thumbBox.item;
+                            thumbMenu.popup();
+                        } else {
+                            root.openItemMenu(thumbBox.item);
+                        }
+                    }
                 }
             }
         }
     }
 
     Hint {
-        visible: root.saveNote !== ""
-        text: root.saveNote
+        visible: root.actionNote !== ""
+        text: root.actionNote
         color: Theme.ok
+    }
+
+    Menu {
+        id: thumbMenu
+        readonly property var it: root.pickedItem || ({})
+        readonly property bool revealed: it.revealed !== false
+        background: Rectangle {
+            implicitWidth: 132
+            radius: 8
+            color: Theme.card
+            border.color: Theme.line
+        }
+        MenuItem {
+            text: "Copy"
+            enabled: Store.apiUp && thumbMenu.revealed && Boolean(thumbMenu.it.id)
+            contentItem: Text {
+                text: parent.text
+                color: parent.enabled ? Theme.text : Theme.faint
+                font.pixelSize: 12
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Rectangle {
+                radius: 4
+                color: parent.highlighted && parent.enabled ? Theme.hover : "transparent"
+            }
+            onTriggered: root.copyItem(thumbMenu.it)
+        }
+        MenuItem {
+            text: "Save…"
+            enabled: Store.apiUp && thumbMenu.revealed && Boolean(thumbMenu.it.id)
+            contentItem: Text {
+                text: parent.text
+                color: parent.enabled ? Theme.text : Theme.faint
+                font.pixelSize: 12
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Rectangle {
+                radius: 4
+                color: parent.highlighted && parent.enabled ? Theme.hover : "transparent"
+            }
+            onTriggered: root.saveItem(thumbMenu.it)
+        }
+        MenuItem {
+            text: "Delete"
+            enabled: Store.apiUp && Boolean(thumbMenu.it.id)
+            contentItem: Text {
+                text: parent.text
+                color: parent.enabled ? Theme.errText : Theme.faint
+                font.pixelSize: 12
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Rectangle {
+                radius: 4
+                color: parent.highlighted && parent.enabled ? Theme.hover : "transparent"
+            }
+            onTriggered: {
+                if (thumbMenu.it.id) Store.removeRecent(thumbMenu.it.id);
+            }
+        }
     }
 
     Popup {
@@ -161,7 +340,7 @@ ColumnLayout {
         parent: Overlay.overlay
         modal: true; focus: true; padding: 14
         anchors.centerIn: parent
-        width: 280
+        width: 260
         background: Rectangle { radius: 12; color: Theme.card; border.color: Theme.line }
         contentItem: ColumnLayout {
             spacing: 10
@@ -204,37 +383,22 @@ ColumnLayout {
                 }
             }
 
-            Rectangle { Layout.fillWidth: true; height: 1; color: "#14FFFFFF" }
-
-            ColumnLayout {
+            RowLayout {
                 visible: !itemPopup.contentItem.unrevealed
-                Layout.fillWidth: true
-                spacing: 8
-
-                RowLayout {
-                    Layout.fillWidth: true; spacing: 6
-                    Pill {
-                        Layout.fillWidth: true; text: "Save 1× PNG…"; size: 11; implicitHeight: 26
-                        onClicked: root.openSaveDialog("plain1x", false)
-                    }
-                    Pill {
-                        Layout.fillWidth: true; text: "Save ×10 PNG…"; size: 11; implicitHeight: 26
-                        onClicked: root.openSaveDialog("plain10x", false)
-                    }
-                }
-
-                ToggleSwitch {
-                    id: surpriseToggle
-                    Layout.fillWidth: true
-                    text: "Surprise (wrap as gift)"
-                    checked: root.saveSurprise
-                    onToggled: (next) => root.saveSurprise = next
-                }
-
+                Layout.fillWidth: true; spacing: 6
                 Pill {
-                    Layout.fillWidth: true
-                    text: "Sendable PNG…"; size: 11; implicitHeight: 26; selected: true
-                    onClicked: root.openSaveDialog("sendable", root.saveSurprise)
+                    Layout.fillWidth: true; text: "Copy"; size: 11; implicitHeight: 26
+                    enabled: Store.apiUp && Boolean(itemPopup.contentItem.it.id)
+                    onClicked: {
+                        var it = itemPopup.contentItem.it;
+                        itemPopup.close();
+                        root.copyItem(it);
+                    }
+                }
+                Pill {
+                    Layout.fillWidth: true; text: "Save…"; size: 11; implicitHeight: 26
+                    enabled: Store.apiUp && Boolean(itemPopup.contentItem.it.id)
+                    onClicked: root.saveItem(itemPopup.contentItem.it)
                 }
             }
 
@@ -246,7 +410,7 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true; spacing: 6
                 Pill {
-                    Layout.fillWidth: true; text: "Remove"; size: 11; implicitHeight: 24; flat: true
+                    Layout.fillWidth: true; text: "Delete"; size: 11; implicitHeight: 24; flat: true
                     onClicked: {
                         var id = itemPopup.contentItem.it.id;
                         itemPopup.close();

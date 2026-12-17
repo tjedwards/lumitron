@@ -96,6 +96,11 @@ class TrayMenu:
                 enabled=lambda: self._can_grab,
                 on_trigger=lambda _c: self.actions.grab_image(),
             ))
+        if callable(getattr(self.actions, "paste_image", None)):
+            items.append(MenuItem(
+                "Paste image",
+                on_trigger=lambda _c: self.actions.paste_image(),
+            ))
         corner = MenuItem("Hot corner", enabled=lambda: self._corner is not None)
         for value, label in CORNER_CHOICES:
             corner.children.append(MenuItem(
@@ -288,6 +293,9 @@ class HttpTrayActions:
 
     def grab_image(self) -> None:
         self._fire("POST", "/lumitron/recent/grab", {}, {"X-Lumitron": "recent"})
+
+    def paste_image(self) -> None:
+        self._fire("POST", "/lumitron/images/open", {"clipboard": True, "notify": True}, {"X-Lumitron": "open"})
 
     def alive(self) -> bool:
         try:

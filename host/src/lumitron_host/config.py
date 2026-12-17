@@ -165,7 +165,7 @@ class ScreenConfig:
     contrast: int = 0
     # Save every still capture (left-click in the selector) to the recent list
     save_on_click: bool = False
-    # Number of recent captures kept on disk (1..5)
+    # Number of recent captures kept on disk (0..5)
     recent_keep: int = 5
     # Interpreter with PyGObject (Gst/GstVideo) + numpy for the capture worker
     python: str = "/usr/bin/python3"
@@ -324,7 +324,7 @@ class AppConfig:
                 sampler=sampler if sampler in ("linear", "detail", "sharp", "pixel", "outline") else "linear",
                 contrast=max(-8, min(8, int(sc.get("contrast", cfg.screen.contrast)))),
                 save_on_click=bool(sc.get("save_on_click", cfg.screen.save_on_click)),
-                recent_keep=max(1, min(5, int(sc.get("recent_keep", cfg.screen.recent_keep)))),
+                recent_keep=max(0, min(5, int(sc.get("recent_keep", cfg.screen.recent_keep)))),
                 python=str(sc.get("python", cfg.screen.python)),
             )
 
@@ -443,8 +443,8 @@ sampler = "{self.screen.sampler}"
 contrast = {self.screen.contrast}
 # Save every still capture (left-click in the selector) to the recent list
 save_on_click = {b(self.screen.save_on_click)}
-# Number of recent captures kept on disk (1..5)
-recent_keep = {max(1, min(5, int(self.screen.recent_keep)))}
+# Number of recent captures kept on disk (0..5)
+recent_keep = {max(0, min(5, int(self.screen.recent_keep)))}
 # Interpreter with PyGObject (Gst/GstVideo) + numpy for the capture worker
 python = "{self.screen.python}"
 

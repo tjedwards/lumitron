@@ -58,7 +58,8 @@ _CONFIG_WRITE_KEYS = frozenset({
 })
 # Routes guarded with X-Lumitron + no Origin on EVERY method (including GET, which exposes local file:// URLs).
 _CSRF_ALL_METHODS_PATHS = frozenset({
-    "/lumitron/recent", "/lumitron/recent/grab", "/lumitron/images/open", "/lumitron/images/save",
+    "/lumitron/recent", "/lumitron/recent/grab",
+    "/lumitron/images/open", "/lumitron/images/save", "/lumitron/images/copy",
 })
 REVEAL_HOLD_S = 3.0
 REVEAL_POLL_TIMEOUT_S = 6.0
@@ -1263,7 +1264,7 @@ class LGC6Daemon:
                 body = (json.dumps(payload) + "\n").encode("utf-8")
                 ctype = "application/json"
             elif path.startswith("/lumitron/"):
-                code, payload = await self._lumitron_http(method, path, req_body)
+                code, payload = await self._lumitron_http(method, path, req_body, query)
                 status = HTTP_STATUS.get(code, f"{code} Error")
                 body = (json.dumps(payload) + "\n").encode("utf-8")
                 ctype = "application/json"
@@ -1510,7 +1511,7 @@ class LGC6Daemon:
                         screen_state = await sm.commit(action)
                         if action == "still" and was_selecting and sm.state == "off":
                             self.lumitron.note_screen_still()
-                            if self.cfg.screen.save_on_click and self.lumitron.host:
+                            if self.cfg.screen.save_on_click and self.cfg.screen.recent_keep > 0 and self.lumitron.host:
                                 asyncio.create_task(self._capture_recent_after_still(self.lumitron.host))
                     elif action == "config":
                         save_on_click = data.get("save_on_click") if "save_on_click" in data else None
@@ -1524,7 +1525,7 @@ class LGC6Daemon:
                             if recent_keep is not None:
                                 if isinstance(recent_keep, bool) or not isinstance(recent_keep, int):
                                     status = HTTP_STATUS[400]
-                                    body = (json.dumps({"error": "recent_keep must be an integer 1..5"}) + "\n").encode("utf-8")
+                                    body = (json.dumps({"error": "recent_keep must be an integer 0..5"}) + "\n").encode("utf-8")
                                     ctype = "application/json"
                                     screen_state = None
                                 else:
@@ -1700,7 +1701,9 @@ class LGC6Daemon:
         return code == 200
 
     # --- Lumitron HTTP API (/lumitron/*) ---
-    async def _lumitron_http(self, method: str, path: str, raw: bytes) -> tuple[int, dict[str, Any]]:
+    async def _lumitron_http(
+        self, method: str, path: str, raw: bytes, query: dict[str, list[str]] | None = None
+    ) -> tuple[int, dict[str, Any]]:
         """Route /lumitron/*. Handlers only change
         daemon state and kick the control loop; the panel I/O happens there."""
         b = self.lumitron
@@ -1718,6 +1721,7 @@ class LGC6Daemon:
             "/lumitron/update": ("GET", "POST"),
             "/lumitron/recent": ("GET", "DELETE"), "/lumitron/recent/grab": ("POST",),
             "/lumitron/images/open": ("POST",), "/lumitron/images/save": ("POST",),
+            "/lumitron/images/copy": ("POST",),
         }
         if path not in routes:
             return 404, {"error": f"no such endpoint {path}"}
@@ -1735,7 +1739,7 @@ class LGC6Daemon:
             if path == "/lumitron/recent":
                 if method == "GET":
                     return 200, await asyncio.to_thread(self._get_recent_store().list_view, default_save_dir())
-                item_id = data.get("id")
+                item_id = data.get("id") or (query.get("id", [""])[0] if query else "")
                 if not is_valid_id(item_id):
                     return 400, {"error": 'DELETE {"id": "<recent-id>"}'}
                 removed = await asyncio.to_thread(self._get_recent_store().remove, item_id)
@@ -1749,6 +1753,8 @@ class LGC6Daemon:
                 return await self.open_image(data)
             if path == "/lumitron/images/save":
                 return await self.save_recent_image(data)
+            if path == "/lumitron/images/copy":
+                return await self.copy_recent_image(data)
             if path == "/lumitron/settings":
                 return await b.settings_put(data)
             if path == "/lumitron/overlay/clock":
@@ -1900,9 +1906,50 @@ class LGC6Daemon:
         if grabbed is None:
             return 409, {"error": "no screen mirror frame is available to save"}
         cols, rows, rgb = grabbed
-        item = await asyncio.to_thread(self._get_recent_store().add, cols, rows, rgb, source="save-now")
-        view = await asyncio.to_thread(self._get_recent_store().list_view, default_save_dir())
-        return 200, {"ok": True, "item": item, "recent": view}
+        store = self._get_recent_store()
+        existing = await asyncio.to_thread(store.find_matching, cols, rows, rgb)
+        if existing is not None:
+            view = await asyncio.to_thread(store.list_view, default_save_dir())
+            return 200, {"ok": True, "already_saved": True, "item": existing, "recent": view}
+        item = await asyncio.to_thread(store.add, cols, rows, rgb, source="save-now")
+        view = await asyncio.to_thread(store.list_view, default_save_dir())
+        return 200, {"ok": True, "already_saved": False, "item": item, "recent": view}
+
+    async def copy_recent_image(self, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        recent_id = data.get("recent_id")
+        style = str(data.get("style") or "plain10x")
+        surprise = bool(data.get("surprise", False))
+        if not is_valid_id(recent_id):
+            return 400, {"error": "recent_id is required"}
+        if style not in ("plain1x", "plain10x", "sendable"):
+            return 400, {"error": "style must be 'plain1x', 'plain10x', or 'sendable'"}
+        found = await asyncio.to_thread(self._get_recent_store().get_rgb, recent_id)
+        if found is None:
+            return 404, {"error": "recent image not found"}
+        item, rgb = found
+        if not item.get("revealed", True):
+            return 409, {"error": "show this surprise on the panel before copying it"}
+        try:
+            png_bytes = await asyncio.to_thread(
+                img.render_style, item["w"], item["h"], rgb, style, surprise=surprise
+            )
+            # For Windows CF_DIB fallback, pass the visible RGB dimensions matching the rendered PNG
+            if style == "plain1x":
+                rgb_info = (item["w"], item["h"], rgb)
+            elif style == "plain10x":
+                rgb_info = img.upscale_nn(item["w"], item["h"], rgb, 10)
+            else:
+                vis = img.gift_art(item["w"], item["h"]) if surprise else rgb
+                nw, nh, up = img.upscale_nn(item["w"], item["h"], vis, 10)
+                body = img.encode_body(item["w"], item["h"], rgb, surprise=surprise)
+                srows, sbytes = img.encode_strip(body, nw)
+                rgb_info = (nw, nh + srows, up + sbytes)
+            await asyncio.to_thread(image_ops.copy_png_to_clipboard, png_bytes, rgb_info)
+        except (img.ImageFileError, ValueError) as e:
+            return 400, {"error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            return 500, {"error": str(e) or "clipboard copy failed"}
+        return 200, {"ok": True, "bytes": len(png_bytes)}
 
     async def save_recent_image(self, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         recent_id = data.get("recent_id")
@@ -1991,9 +2038,9 @@ class LGC6Daemon:
         if not ctl.pc.screen_scene:
             return await fail(409, "screen scene is not configured on this panel")
 
-        sources = [k for k in ("path", "url", "recent_id") if data.get(k) is not None]
+        sources = [k for k in ("path", "url", "recent_id", "clipboard") if data.get(k) not in (None, False)]
         if len(sources) != 1:
-            return await fail(400, 'POST {"path": ...} | {"url": ...} | {"recent_id": ...}')
+            return await fail(400, 'POST {"path": ...} | {"url": ...} | {"recent_id": ...} | {"clipboard": true}')
         src_kind = sources[0]
 
         from_recent = False
@@ -2010,6 +2057,23 @@ class LGC6Daemon:
             w, h = int(recent_item["w"]), int(recent_item["h"])
             surprise = bool(recent_item.get("surprise", False))
             from_recent = True
+        elif src_kind == "clipboard":
+            try:
+                ckind, cval = await asyncio.to_thread(image_ops.read_clipboard_image)
+                if ckind == "png":
+                    assert isinstance(cval, bytes)
+                    dec = await asyncio.to_thread(img.decode_png_bytes, cval, target_size=(pong.cols, pong.rows))
+                elif ckind == "path":
+                    assert isinstance(cval, str)
+                    p = image_ops.resolve_local_path(cval)
+                    dec = await asyncio.to_thread(img.read_png_file, p, target_size=(pong.cols, pong.rows))
+                else:
+                    assert isinstance(cval, str)
+                    raw_bytes = await asyncio.to_thread(image_ops.fetch_https_png, cval)
+                    dec = await asyncio.to_thread(img.decode_png_bytes, raw_bytes, target_size=(pong.cols, pong.rows))
+            except (img.ImageFileError, ValueError) as e:
+                return await fail(400, str(e))
+            w, h, rgb, surprise = dec.w, dec.h, dec.rgb, dec.surprise
         elif src_kind == "path":
             try:
                 p = image_ops.resolve_local_path(data["path"])
@@ -2054,7 +2118,7 @@ class LGC6Daemon:
             return await fail(502, str(shown.get("error") or "panel did not answer screen scene"))
         shown_at = time.monotonic()
 
-        if not from_recent and (self.cfg.screen.save_on_click or surprise):
+        if not from_recent and ((self.cfg.screen.save_on_click and self.cfg.screen.recent_keep > 0) or surprise):
             recent_item = await asyncio.to_thread(
                 self._get_recent_store().add,
                 pong.cols,
@@ -2331,6 +2395,7 @@ class LGC6Daemon:
         await self.mouse_tracker.stop()
         for task in list(getattr(self, "_reveal_tasks", ())):
             task.cancel()
+        image_ops.stop_clipboard_helper()
         await self.screen_mirror.shutdown()
         if self._idle_monitor:
             self._idle_monitor.stop()

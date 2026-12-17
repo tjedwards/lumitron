@@ -28,6 +28,7 @@ Rectangle {
                 height: row.height
                 flat: true
                 text: modelData.label || value.charAt(0).toUpperCase() + value.slice(1)
+                tip: modelData.tip || ""
                 selected: value === seg.current
                 onClicked: seg.picked(value)
             }

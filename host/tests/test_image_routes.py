@@ -196,6 +196,7 @@ class DaemonImageRoutesTests(unittest.IsolatedAsyncioTestCase):
                     ("POST", "/lumitron/recent/grab", {}),
                     ("POST", "/lumitron/images/open", {"path": "/tmp/nope.png"}),
                     ("POST", "/lumitron/images/save", {"recent_id": "r-20261226-153012-aaaa", "dest": "/tmp/a.png"}),
+                    ("POST", "/lumitron/images/copy", {"recent_id": "r-20261226-153012-aaaa"}),
                 ]
                 for method, path, body in cases:
                     # Missing X-Lumitron -> 403
@@ -207,6 +208,14 @@ class DaemonImageRoutesTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(code, 403, (method, path, "origin"))
                 # Valid GET /lumitron/recent with X-Lumitron and no Origin -> 200
                 code, res = await _raw_http(port, _http_req("GET", "/lumitron/recent", None, {"X-Lumitron": "recent"}))
+                self.assertEqual(code, 200)
+                self.assertEqual(res["items"], [])
+                # Valid DELETE via query string (Qt QML XHR drops bodies on DELETE)
+                it = d.recent_store.add(4, 4, _rgb(7, 4, 4), source="save-now")
+                code, res = await _raw_http(
+                    port,
+                    _http_req("DELETE", f"/lumitron/recent?id={it['id']}", None, {"X-Lumitron": "manager"}),
+                )
                 self.assertEqual(code, 200)
                 self.assertEqual(res["items"], [])
             finally:
@@ -299,13 +308,66 @@ class DaemonImageRoutesTests(unittest.IsolatedAsyncioTestCase):
             d.lumitron.panel = {"scene": "fire"}
             self.assertFalse(d.can_grab_screen())
 
-            # Grab endpoint
+            # Grab endpoint: first save adds it; second save of identical frame deduplicates
             d.lumitron.panel = {"scene": "custom_screen"}
             d.screen_mirror.grab = mock.AsyncMock(return_value=(21, 32, _rgb(99)))
             code, res = await d.grab_recent_image()
             self.assertEqual(code, 200)
+            self.assertFalse(res["already_saved"])
             self.assertEqual(res["item"]["source"], "save-now")
             d.screen_mirror.grab.assert_awaited_once_with("192.0.2.50")
+
+            code2, res2 = await d.grab_recent_image()
+            self.assertEqual(code2, 200)
+            self.assertTrue(res2["already_saved"])
+            self.assertEqual(res2["item"]["id"], res["item"]["id"])
+            self.assertEqual(len(d.recent_store.list_items()), 1)
+
+            # Different frame saves as a new capture
+            d.screen_mirror.grab = mock.AsyncMock(return_value=(21, 32, _rgb(100)))
+            code3, res3 = await d.grab_recent_image()
+            self.assertEqual(code3, 200)
+            self.assertFalse(res3["already_saved"])
+            self.assertEqual(len(d.recent_store.list_items()), 2)
+
+    async def test_copy_recent_image_respects_style_surprise_and_unrevealed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _make_daemon(Path(tmp))
+            it = d.recent_store.add(21, 32, _rgb(55), source="save-now", surprise=False, revealed=True)
+            unrev = d.recent_store.add(21, 32, _rgb(66), source="loaded", surprise=True, revealed=False)
+            copied: list[tuple[bytes, tuple | None]] = []
+
+            def fake_copy(png_bytes, rgb_info=None):
+                copied.append((png_bytes, rgb_info))
+
+            with mock.patch("lumitron_host.image_ops.copy_png_to_clipboard", side_effect=fake_copy):
+                code, _ = await d.copy_recent_image({"recent_id": unrev["id"], "style": "sendable"})
+                self.assertEqual(code, 409)
+                self.assertEqual(copied, [])
+
+                code, body = await d.copy_recent_image({"recent_id": it["id"], "style": "sendable", "surprise": True})
+                self.assertEqual(code, 200)
+                self.assertTrue(body["ok"])
+                self.assertEqual(len(copied), 1)
+                dec = img.decode_png_bytes(copied[0][0])
+                self.assertTrue(dec.surprise)
+                self.assertEqual(dec.rgb, _rgb(55))
+
+    async def test_open_image_from_clipboard_png_and_dib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _make_daemon(Path(tmp))
+            d.screen_mirror.show = mock.AsyncMock(return_value={"ok": True, "boot": 1})
+            png = img.render_style(21, 32, _rgb(77), "sendable")
+            with mock.patch("lumitron_host.image_ops.read_clipboard_image", return_value=("png", png)):
+                code, body = await d.open_image({"clipboard": True})
+            self.assertEqual(code, 200)
+            self.assertEqual((body["w"], body["h"]), (21, 32))
+            d.screen_mirror.show.assert_awaited_once_with("192.0.2.50", 21, 32, _rgb(77))
+
+            # Windows CF_DIB -> PNG round trip
+            dib = image_ops._rgb_to_dib(21, 32, _rgb(88))
+            dib_png = image_ops._dib_to_png(dib)
+            self.assertEqual(img.decode_png_bytes(dib_png).rgb, _rgb(88))
 
 
 class WindowsLauncherFileArgTests(unittest.TestCase):

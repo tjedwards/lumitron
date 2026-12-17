@@ -16,7 +16,7 @@ Card {
     function hasParam(key) { return sceneParams[key] !== null && sceneParams[key] !== undefined; }
     function paramVal(opt) { return hasParam(opt.key) ? sceneParams[opt.key] : opt["default"]; }
     function hasAnyParam() { return Object.keys(sceneParams).length > 0; }
-    // An option with "show_if": [keys] shows only while every one of those (bool) options is on.
+    // An option with "show_if": [keys] shows only while every one of those options is on / non-null.
     function shown(opt) {
         var keys = Array.isArray(opt.show_if) ? opt.show_if : (opt.show_if ? [opt.show_if] : []);
         for (var i = 0; i < keys.length; i++) {
@@ -229,25 +229,32 @@ Card {
                             onToggled: (next) => Store.setSceneParam(insp.entry.name, opt.key, next)
                         }
 
-                        // color: RGB swatch + ColorPickerPopup
+                        // color: RGB swatch (or crossed-out when nullable & unset) + ColorPickerPopup
                         RowLayout {
                             visible: opt.type === "color"
                             Layout.fillWidth: true; spacing: 8
+                            readonly property bool canDisable: opt.nullable === true || opt["default"] === null
+                            readonly property bool isNull: canDisable && !Array.isArray(optItem.curVal)
                             Text {
                                 text: opt.label || opt.key; color: Theme.text
                                 font { pixelSize: 12; weight: Font.Medium }
                                 Layout.fillWidth: true
                             }
                             Pill {
-                                width: 34; height: 24; enabled: Store.editable
-                                rgb: Array.isArray(optItem.curVal) ? optItem.curVal : [255, 255, 255]
-                                onClicked: sceneColorPicker.openFor(opt.label || opt.key, rgb, (c) => Store.setSceneParam(insp.entry.name, opt.key, c))
+                                implicitWidth: 34; implicitHeight: 24; enabled: Store.editable
+                                rgb: parent.isNull ? null : (Array.isArray(optItem.curVal) ? optItem.curVal : [255, 255, 255])
+                                crossedOut: parent.isNull
+                                tip: parent.isNull ? "Off" : ""
+                                onClicked: sceneColorPicker.openFor(
+                                    opt.label || opt.key,
+                                    parent.isNull ? null : rgb,
+                                    (c) => Store.setSceneParam(insp.entry.name, opt.key, c),
+                                    parent.canDisable
+                                )
                             }
                         }
                     }
                 }
-
-                Hint { text: "Relative to the global brightness in Settings: 100 % follows it, lower dims this scene further. Changes save automatically." }
             }
         }
         ColorPickerPopup { id: sceneColorPicker }

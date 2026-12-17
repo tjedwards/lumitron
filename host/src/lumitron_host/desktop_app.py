@@ -173,6 +173,12 @@ class InProcessTrayActions:
     def grab_image(self) -> None:
         self.dt.submit(lambda: self.dt.daemon.grab_recent_image())
 
+    def paste_image(self) -> None:
+        allow = getattr(self.layer, "allow_foreground", None)
+        if allow is not None:
+            allow()
+        self.dt.submit(lambda: self.dt.daemon.open_image({"clipboard": True, "notify": True}))
+
 
 RESTART_FLAG = "--restart-wait"   # keep in step with packaging/windows/lumitron_app.RESTART_FLAG
 
