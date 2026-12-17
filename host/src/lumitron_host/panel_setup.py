@@ -95,11 +95,79 @@ def default_tz(localtime: Callable[[float], time.struct_time] = time.localtime,
     return (max(-12.0, min(14.0, hours)), bool(us))
 
 
+# --- hardware (profile + power) ------------------------------------------------------------------------
+PROFILES = ("11x16", "21x31", "21x32")
+LEDS = {"11x16": 11 * 16, "21x31": 21 * 32, "21x32": 21 * 33}   # incl. the sacrificial row (firmware devices.py)
+LED_IDLE_MA, ESP_MA = 0.6, 120
+POWER_KEYS = ("sense_pin", "usb_total_ma", "main_total_ma", "rail_default")
+# Presets by box build: the person picks what they have, not GPIO numbers.
+HARDWARE_PRESETS = [
+    {"id": "box-a", "label": "Lumitron box (Molex + USB, sense on GP4)",
+     "detail": "Full brightness on the PC's Molex power, dimmed on USB when the PC sleeps or the Molex is unplugged.",
+     "power": {"sense_pin": 4, "usb_total_ma": 650}},
+    {"id": "usb-only", "label": "USB power only",
+     "detail": "No Molex sense: always stays inside what a USB port can supply.",
+     "power": {"rail_default": "usb", "usb_total_ma": 650}},
+    {"id": "own-supply", "label": "Its own 5 V supply",
+     "detail": "No USB fallback. Set the supply's current below (2.5 A by default).",
+     "power": {"rail_default": "main", "main_total_ma": 2500}},
+]
+
+
+def min_usb_ma(profile: str) -> int:
+    """Below this the LEDs' idle draw plus the ESP32 use the whole USB budget and every frame blanks."""
+    return int(LEDS.get(profile, LEDS["21x32"]) * LED_IDLE_MA + ESP_MA) + 50
+
+
+def check_hardware(hw: Any, current_profile: str | None = None) -> tuple[dict[str, Any] | None, str]:
+    """Validate {"profile": "21x32", "power": {...}} from the Manager. Returns (clean, "") or (None, why).
+    The power dict replaces the board's whole "power" section (a preset is complete on its own)."""
+    if not isinstance(hw, dict):
+        return None, "hardware must be an object"
+    profile = hw.get("profile", current_profile)
+    if profile not in PROFILES:
+        return None, f"profile must be one of {', '.join(PROFILES)}"
+    power = hw.get("power")
+    if not isinstance(power, dict) or not power or set(power) - set(POWER_KEYS):
+        return None, f"power must use only {', '.join(POWER_KEYS)}"
+    clean: dict[str, Any] = {}
+
+    def num(key: str, lo: int, hi: int) -> str | None:
+        v = power.get(key)
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+            return f"{key} must be between {lo} and {hi}"
+        clean[key] = int(v)
+        return None
+
+    sp = power.get("sense_pin")
+    if sp is not None:
+        if isinstance(sp, bool) or not isinstance(sp, int) or not 0 <= sp <= 48 or sp == 1:
+            return None, "sense_pin must be a free GPIO (0-48, not GP1: that's the LED data pin)"
+        clean["sense_pin"] = sp
+    why = num("usb_total_ma", min_usb_ma(profile), 3000) or num("main_total_ma", 500, 20000)
+    if why:
+        return None, why + (f" (a {profile} panel needs at least {min_usb_ma(profile)} mA on USB)"
+                            if why.startswith("usb") else "")
+    rd = power.get("rail_default")
+    if rd is not None:
+        if rd not in ("main", "usb"):
+            return None, 'rail_default must be "main" or "usb"'
+        clean["rail_default"] = rd
+    return {"profile": profile, "power": clean}, ""
+
+
 def merge_device_json(existing: dict[str, Any] | None, ssid: str | None, password: str | None,
-                      tz: tuple[float, bool] | None, token: str | None = None) -> tuple[dict[str, Any], str]:
-    """New device.json: every existing key kept; wifi/tz replaced when given; control_token kept when valid,
+                      tz: tuple[float, bool] | None, token: str | None = None,
+                      hardware: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
+    """New device.json: every existing key kept; wifi/tz replaced when given; ``hardware`` (checked by
+    check_hardware) sets the profile and replaces the power section; control_token kept when valid,
     else ``token`` or a fresh one. Returns (object, token)."""
     out = dict(existing or {})
+    if hardware is not None:
+        out["profile"] = hardware["profile"]
+        out["power"] = dict(hardware["power"])
     if ssid is not None:
         out["wifi"] = {"ssid": ssid, "password": password or ""}
     if tz is not None:
@@ -143,6 +211,7 @@ class SetupRequest:
     password: str | None = field(default=None, repr=False)
     tz: tuple[float, bool] | None = None   # None: keep the panel's timezone
     test_wifi: bool = True
+    hardware: dict[str, Any] | None = None  # None: keep the panel's profile and power settings
 
 
 @dataclass
@@ -166,7 +235,36 @@ def probe(port: str, transport: Any = None, scan: bool = True) -> dict[str, Any]
         nets = panel.scan_wifi() if scan else []
     finally:
         panel.reset()
-    return {"board": info, "networks": nets}
+    return {"board": info, "networks": nets, "hardware": {"presets": HARDWARE_PRESETS, "profiles": list(PROFILES),
+                                                          "min_usb_ma": {p: min_usb_ma(p) for p in PROFILES}}}
+
+
+RESTART_KEYS = ("device_id", "version", "reset_cause", "uptime_ms", "power", "wifi_ssid", "wifi_networks")
+
+
+def restart(port: str, transport: Any = None) -> dict[str, Any]:
+    """"Restart panel" over USB: stop the app, read why it last reset, then reset it. Blocking.
+    Never toggles DTR/RTS (on the S3's native USB that can land in the ROM bootloader). A board that is wedged
+    (USB enumerated, no REPL) raises PanelUsbError: only unplugging it helps then."""
+    panel = Panel.open(port, transport)
+    try:
+        info = panel.info()
+    finally:
+        panel.reset()
+    return {"board": {k: info.get(k) for k in RESTART_KEYS}}
+
+
+def rollback(port: str, transport: Any = None) -> dict[str, Any]:
+    """"Roll back panel" over USB: previous firmware slot, automatic updates held until a manual "Update now"
+    (protocol/OTA.md section 5, the BOOT button's recovery), then reset. Blocking."""
+    panel = Panel.open(port, transport)
+    try:
+        res = panel.rollback()
+    finally:
+        panel.reset()
+    if not res.get("ok"):
+        raise PanelUsbError(str(res.get("problem") or "the panel refused the roll back"))
+    return res
 
 
 def usb_phase(req: SetupRequest, progress: Progress,
@@ -199,7 +297,12 @@ def usb_phase(req: SetupRequest, progress: Progress,
         else:
             progress("wifi", "skipped", "")
         progress("write", "running", "device.json")
-        new, token = merge_device_json(existing, req.ssid, req.password, req.tz)
+        hw = None
+        if req.hardware is not None:   # re-checked against the board's own profile
+            hw, why = check_hardware(req.hardware, (existing or {}).get("profile") or info.get("profile"))
+            if hw is None:
+                raise SetupError(why)
+        new, token = merge_device_json(existing, req.ssid, req.password, req.tz, hardware=hw)
         panel.write_device_json(new)
         progress("write", "done", "device.json saved and verified")
         return panel, info, token, test_ip
@@ -373,6 +476,21 @@ class SetupService:
     def _transport(self, port: str) -> Any:
         return self.transport_factory(port) if self.transport_factory else None
 
+    async def restart_usb_panel(self, ports: Callable[[], list[Any]] | None = None) -> tuple[bool, str]:
+        """Tray "Restart panel": the first Espressif board on USB. Returns (ok, message for the log/toast)."""
+        if self.busy or self._usb.locked():
+            return False, "a panel setup is running"
+        found = [p for p in await asyncio.to_thread(ports or panel_usb.find_ports) if p.espressif]
+        if not found:
+            return False, "no Lumitron panel on USB"
+        async with self._usb:
+            try:
+                res = await asyncio.to_thread(restart, found[0].device, self._transport(found[0].device))
+            except PanelUsbError as e:
+                return False, f"{e}. Unplug the panel's USB cable (or restart the PC) and plug it back in"
+        b = res["board"]
+        return True, f"restarted {b.get('device_id') or 'the panel'} (it last started after a {b.get('reset_cause')} reset)"
+
     async def http(self, method: str, path: str, raw: bytes, headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
         import json
 
@@ -380,7 +498,8 @@ class SetupService:
         if why:
             return 403, {"error": why}
         routes = {"/lumitron/setup/ports": "GET", "/lumitron/setup/status": "GET", "/lumitron/setup/probe": "POST",
-                  "/lumitron/setup/apply": "POST", "/lumitron/setup/pair": "POST"}
+                  "/lumitron/setup/apply": "POST", "/lumitron/setup/pair": "POST",
+                  "/lumitron/setup/restart": "POST", "/lumitron/setup/rollback": "POST"}
         if path not in routes:
             return 404, {"error": f"no such endpoint {path}"}
         if method != routes[path]:
@@ -406,6 +525,30 @@ class SetupService:
                     return 200, await asyncio.to_thread(probe, port, self._transport(port), bool(data.get("scan", True)))
                 except PanelUsbError as e:
                     return 502, {"error": str(e)}
+        if path == "/lumitron/setup/restart":
+            port = data.get("port")
+            if not isinstance(port, str) or not port:
+                return 400, {"error": 'POST {"port": "..."}'}
+            async with self._usb:
+                try:
+                    res = await asyncio.to_thread(restart, port, self._transport(port))
+                except PanelUsbError as e:
+                    logger.warning("Restart panel over USB: %s", e)
+                    return 502, {"error": f"{e}. Unplug the panel's USB cable (or restart the PC) and plug it back in."}
+            logger.info("Restart panel over USB: %s (last reset: %s)", res["board"].get("device_id"),
+                        res["board"].get("reset_cause"))
+            return 200, res
+        if path == "/lumitron/setup/rollback":
+            port = data.get("port")
+            if not isinstance(port, str) or not port:
+                return 400, {"error": 'POST {"port": "..."}'}
+            async with self._usb:
+                try:
+                    res = await asyncio.to_thread(rollback, port, self._transport(port))
+                except PanelUsbError as e:
+                    return 502, {"error": str(e)}
+            logger.info("Roll back panel over USB: %s -> %s (updates held)", res.get("from"), res.get("to"))
+            return 200, res
         if path == "/lumitron/setup/pair":
             device_id, token = self.current_pairing()
             if not device_id or not token:
@@ -437,8 +580,15 @@ class SetupService:
             why = check_wifi(ssid, password)
             if why:
                 return None, why
+        hw = data.get("hardware")
+        if hw is not None:
+            if not isinstance(hw, dict) or not hw.get("profile"):
+                return None, "hardware needs a profile"
+            _, why = check_hardware(hw)
+            if why:
+                return None, why
         return SetupRequest(port, ssid, password if ssid is not None else None, tz,  # type: ignore[arg-type]
-                            bool(data.get("test_wifi", True))), ""
+                            bool(data.get("test_wifi", True)), hw), ""
 
     def _start(self, coro: Awaitable[None]) -> None:
         self.state, self.steps, self.result, self.error = "running", {}, None, ""

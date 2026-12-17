@@ -329,6 +329,18 @@ class ValueTests(unittest.TestCase):
         self.assertTrue(ps.valid_token(tok2))
         self.assertNotIn("wifi", new2)
 
+    def test_check_hardware(self):
+        ok, why = ps.check_hardware({"profile": "21x32", "power": {"sense_pin": 4, "usb_total_ma": 650}})
+        self.assertEqual((ok, why), ({"profile": "21x32", "power": {"sense_pin": 4, "usb_total_ma": 650}}, ""))
+        self.assertIn("at least", ps.check_hardware({"profile": "21x32", "power": {"usb_total_ma": 500}})[1])
+        self.assertEqual(ps.check_hardware({"profile": "11x16", "power": {"usb_total_ma": 500}})[1], "")
+        self.assertTrue(ps.check_hardware({"profile": "9x9", "power": {"usb_total_ma": 900}})[1])
+        self.assertTrue(ps.check_hardware({"profile": "21x32", "power": {"rail_default": "both"}})[1])
+        self.assertTrue(ps.check_hardware({"profile": "21x32", "power": {"sense_pin": True}})[1])
+        self.assertTrue(ps.check_hardware({"profile": "21x32", "power": {}})[1])
+        new, _ = ps.merge_device_json(dict(DEVICE), None, None, None, hardware=ok)
+        self.assertEqual(new["power"], {"sense_pin": 4, "usb_total_ma": 650})
+
     def test_checks(self):
         self.assertIsNone(ps.check_wifi("Home", ""))
         self.assertIsNotNone(ps.check_wifi("Home", "short"))
@@ -482,8 +494,86 @@ class FlowTests(FastSleep):
         self.assertEqual(got["networks"][0]["ssid"], "Home")
         self.assertTrue(b.reset_scheduled)
 
+    def test_restart_reads_info_then_resets(self):
+        b = board()
+        got = ps.restart("x", b)
+        self.assertEqual(got["board"]["device_id"], DID)
+        self.assertIn("reset_cause", got["board"])
+        self.assertNotIn("token_set", got["board"])   # only the restart summary, nothing secret-adjacent
+        self.assertTrue(b.reset_scheduled)
+
+
+class RollbackSnippetTests(unittest.TestCase):
+    """ROLLBACK_CODE against the real frozen boot layer (firmware/slotboot.py) on a temp filesystem."""
+
+    def run_snippet(self, slots, state):
+        import importlib
+        import tempfile
+
+        fw = os.path.join(os.path.dirname(__file__), "..", "..", "firmware")
+        sys.path.insert(0, fw)
+        try:
+            slotboot = importlib.import_module("slotboot")
+            importlib.reload(slotboot)
+        finally:
+            sys.path.remove(fw)
+        tmp = tempfile.mkdtemp()
+        old = slotboot.ROOT
+        slotboot.ROOT = tmp + "/"
+        try:
+            for s, v in slots.items():
+                os.makedirs(os.path.join(tmp, "slot_" + s))
+                with open(os.path.join(tmp, "slot_" + s, "manifest.json"), "w") as f:   # signed-feed envelope
+                    f.write('{"manifest":' + json.dumps({"version": v, "entry": "lumitron_coord"}) + ',"sig":"x"}')
+            with open(os.path.join(tmp, "slot.json"), "w") as f:
+                json.dump(state, f)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                exec(pu.ROLLBACK_CODE.replace("import json, slotboot", "import json"), {"slotboot": slotboot})
+            with open(os.path.join(tmp, "slot.json")) as f:
+                return json.loads(out.getvalue().strip().splitlines()[-1]), json.load(f)
+        finally:
+            slotboot.ROOT = old
+
+    def test_rolls_back_and_holds(self):
+        res, st = self.run_snippet({"a": "0.5.0", "b": "0.5.1"},
+                                   {"active": "b", "prev": "a", "trials_left": None, "bad": [], "event": None,
+                                    "hold": False})
+        self.assertEqual(res, {"ok": True, "rolled_back": True, "from": "0.5.1", "to": "0.5.0", "hold": True})
+        self.assertEqual((st["active"], st["prev"], st["trials_left"], st["hold"]), ("a", None, None, True))
+        self.assertEqual(st["bad"], [])   # a manual recovery doesn't blacklist the version
+
+    def test_no_previous_slot_only_holds(self):
+        res, st = self.run_snippet({"a": "0.5.0"}, {"active": "a", "prev": None, "trials_left": 2, "bad": [],
+                                                    "event": None, "hold": False})
+        self.assertEqual((res["rolled_back"], res["to"]), (False, "0.5.0"))
+        self.assertEqual((st["active"], st["trials_left"], st["hold"]), ("a", None, True))
+
 
 class ServiceTests(FastSleep):
+    def test_rollback_endpoint_validation(self):
+        s = self.svc(board())
+
+        async def go():
+            return (await s.http("POST", "/lumitron/setup/rollback", b"{}", self.H))[0]
+        self.assertEqual(asyncio.run(go()), 400)
+
+    def test_restart_endpoint(self):
+        b = board()
+        s = self.svc(b)
+
+        async def go():
+            return (await s.http("POST", "/lumitron/setup/restart", b'{"port": "x"}', self.H),
+                    await s.http("POST", "/lumitron/setup/restart", b"{}", self.H),
+                    await s.http("GET", "/lumitron/setup/restart", b"", self.H))
+
+        ok, missing, wrong = asyncio.run(go())
+        self.assertEqual(ok[0], 200)
+        self.assertEqual(ok[1]["board"]["device_id"], DID)
+        self.assertTrue(b.reset_scheduled)
+        self.assertEqual(missing[0], 400)
+        self.assertEqual(wrong[0], 405)
+
     H = {"host": "127.0.0.1:49152", "content-type": "application/json"}
 
     def svc(self, b, **kw):
@@ -624,14 +714,43 @@ class ServiceTests(FastSleep):
         self.assertEqual(device_json(b)["tz"], {"offset_hours": -5, "us_dst": True})
         self.assertEqual(s.saved[0][0], DID)
 
+    def test_apply_writes_hardware(self):
+        b = board()
+        s = self.svc(b)
+        hw = {"profile": "21x32", "power": {"sense_pin": 4, "usb_total_ma": 650}}
+        body = json.dumps({"port": "x", "tz_offset": -6, "us_dst": True, "hardware": hw})
+
+        async def go():
+            code, _ = await s.http("POST", "/lumitron/setup/apply", body.encode(), self.H)
+            await s._task
+            return code, s.status()
+
+        code, st = asyncio.run(go())
+        self.assertEqual((code, st["state"]), (202, "done"), st)
+        d = device_json(b)
+        self.assertEqual(d["power"], {"sense_pin": 4, "usb_total_ma": 650})   # replaces the old power section
+        self.assertEqual(d["profile"], "21x32")
+        self.assertEqual(d["name"], "panel-02")                                # other keys kept
+
+    def test_probe_offers_hardware_presets(self):
+        got = ps.probe("x", board(), scan=False)
+        ids = [p["id"] for p in got["hardware"]["presets"]]
+        self.assertIn("box-a", ids)
+        for p in got["hardware"]["presets"]:
+            self.assertEqual(ps.check_hardware({"profile": "21x32", "power": p["power"]})[1], "", p["id"])
+
     def test_apply_validation(self):
         s = self.svc(board())
+        hw = lambda p: {"port": "x", "hardware": {"profile": "21x32", "power": p}}  # noqa: E731
 
         async def go(d):
             return await s.http("POST", "/lumitron/setup/apply", json.dumps(d).encode(), self.H)
         self.assertEqual(asyncio.run(go({"ssid": "Home"}))[0], 400)
         self.assertEqual(asyncio.run(go({"port": "x", "ssid": "Home", "password": "short"}))[0], 400)
         self.assertEqual(asyncio.run(go({"port": "x", "tz_offset": 99}))[0], 400)
+        self.assertEqual(asyncio.run(go(hw({"usb_total_ma": 500})))[0], 400)   # 21x32 blanks at 500 mA
+        self.assertEqual(asyncio.run(go(hw({"sense_pin": 1})))[0], 400)        # GP1 drives the LEDs
+        self.assertEqual(asyncio.run(go(hw({"bogus": 1})))[0], 400)
 
     def test_failed_job_reports_error(self):
         s = self.svc(board(supports_setup=False))

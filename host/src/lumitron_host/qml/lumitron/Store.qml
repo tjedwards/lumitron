@@ -51,6 +51,42 @@ QtObject {
     readonly property string pairing: String(st.pairing || "")
     readonly property bool needsPairing: apiUp && st.enabled === true
         && (pairing === "refused" || (pairing === "none" && !panelOnline))
+    // "Seen on USB, not on the network": an in-PC panel always hangs off USB, so this only counts once the panel has
+    // been silent on the LAN for USB_GRACE_MS (a reboot or an update takes less), and never mid-update.
+    readonly property int usbGraceMs: 60000
+    property string usbPort: ""            // the Espressif port seen while the panel is offline
+    property double offlineSince: 0
+    property double nowMs: 0
+    property bool restarting: false
+    property string restartMessage: ""
+    readonly property bool usbOnly: apiUp && st.enabled === true && !st.suspended && !needsPairing && !panelOnline
+        && !updateBusy && usbPort !== "" && offlineSince > 0 && nowMs - offlineSince >= usbGraceMs
+    onPanelOnlineChanged: {
+        offlineSince = panelOnline ? 0 : Date.now();
+        if (panelOnline) { usbPort = ""; restartMessage = ""; }
+    }
+    function pollUsb() {
+        nowMs = Date.now();
+        if (offlineSince === 0 && !panelOnline) offlineSince = nowMs;
+        request("GET", "/lumitron/setup/ports", null, function(code, body) {
+            if (code !== 200) return;
+            var esp = (body.ports || []).filter((p) => p.espressif);
+            usbPort = esp.length ? esp[0].device : "";
+        });
+    }
+    function restartPanel() {
+        if (restarting || !usbPort) return;
+        restarting = true;
+        restartMessage = "Restarting the panel…";
+        request("POST", "/lumitron/setup/restart", { "port": usbPort }, function(code, body) {
+            restarting = false;
+            if (code !== 200) { restartMessage = errText(code, body); return; }
+            var b = obj(body.board);
+            restartMessage = "Restarted" + (b.reset_cause ? " (it last started after a " + b.reset_cause + " reset)" : "")
+                + ". Give it a minute to rejoin Wi-Fi.";
+            offlineSince = Date.now();   // a fresh grace period while it boots
+        });
+    }
     readonly property bool editable: apiUp && !st.config_error
     readonly property bool clockOn: overlays.clock !== undefined ? Boolean(overlays.clock) : Boolean(obj(reported.overlays).clock)
     readonly property var clockItem: ({ "name": "clock", "title": "Clock", "kind": "overlay", "isOverlay": true,
@@ -69,6 +105,7 @@ QtObject {
         : !st.enabled ? "Panel control disabled"
         : st.suspended ? "Suspended"
         : needsPairing ? (pairing === "refused" ? "Not paired with this panel" : "Not paired yet")
+        : usbOnly ? "Seen on USB, not on the network"
         : !panelOnline ? "Searching for panel…"
         : switching.status === "switching" ? "Switching…"
         : (st.device_id || st.host || "panel") + (push.pending ? " · syncing" : "")
@@ -300,6 +337,11 @@ QtObject {
     readonly property Timer statePoll: Timer {
         interval: (store.switching.status === "switching" || store.updateBusy) ? 250 : 1000
         repeat: true; triggeredOnStart: true; running: store.active; onTriggered: store.poll()
+    }
+    readonly property Timer usbPoll: Timer {      // only while the panel is missing from the network
+        interval: 5000; repeat: true; triggeredOnStart: true
+        running: store.active && store.apiUp && store.st.enabled === true && !store.panelOnline
+        onTriggered: store.pollUsb()
     }
     readonly property Timer screenPoll: Timer {
         interval: 3000; repeat: true; running: store.active && store.apiUp; onTriggered: store.pollScreen()

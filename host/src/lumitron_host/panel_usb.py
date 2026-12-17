@@ -321,6 +321,31 @@ import machine
 machine.Timer(0).init(mode=machine.Timer.ONE_SHOT, period=300, callback=lambda t: machine.reset())
 """
 
+# "Roll back panel" over USB: what the BOOT button does at power-on (slotboot.boot, protocol/OTA.md section 5),
+# without opening the box: previous slot active, never on trial, automatic installs held until a manual update.
+ROLLBACK_CODE = r"""
+import json, slotboot
+def _v(s):
+    m = slotboot.slot_manifest(s) if s else None
+    return m.get('version') if m else None
+st = slotboot.load_state()
+if st is None:
+    print(json.dumps({'ok': False, 'problem': 'this panel has no update slots (older firmware)'}))
+else:
+    cur = _v(st['active'])
+    if st['prev'] and slotboot.slot_manifest(st['prev']) is not None:
+        slotboot.rollback(st, 'recovery')
+        done = True
+    else:
+        st['event'] = {'kind': 'recovery', 'version': None}
+        done = False
+    st['trials_left'] = None
+    st['hold'] = True
+    slotboot.write_state(st)
+    print(json.dumps({'ok': True, 'rolled_back': done, 'from': cur, 'to': _v(st['active']),
+                      'hold': True}))
+"""
+
 INFO_CODE = r"""
 import os, sys, json, binascii
 def _j(p):
@@ -358,6 +383,29 @@ try:
     did = binascii.hexlify(machine.unique_id()).decode()
 except Exception:
     did = None
+rc = None
+try:
+    _c = machine.reset_cause()
+    rc = 'unknown'
+    for _n in ('PWRON_RESET', 'HARD_RESET', 'WDT_RESET', 'DEEPSLEEP_RESET', 'SOFT_RESET', 'BROWN_OUT_RESET'):
+        if getattr(machine, _n, None) == _c:
+            rc = _n[:-6].lower()
+            break
+except Exception:
+    pass
+try:
+    import time
+    up = time.ticks_ms()
+except Exception:
+    up = None
+pw = d.get('power') if isinstance(d.get('power'), dict) else None
+sense = None
+try:   # live Molex sense reading (the app is stopped, so the pin is free): the configured pin, else GP4
+    _sp = pw.get('sense_pin') if pw and isinstance(pw.get('sense_pin'), int) else 4
+    sense = {'pin': _sp, 'high': bool(machine.Pin(_sp, machine.Pin.IN).value()),
+             'configured': bool(pw and pw.get('sense_pin') is not None)}
+except Exception:
+    pass
 s = os.statvfs('/')
 print(json.dumps({'device_id': did, 'micropython': '.'.join(str(x) for x in sys.implementation.version[:3]),
     'build': getattr(sys.implementation, '_build', None), 'mpy': getattr(sys.implementation, '_mpy', None),
@@ -366,6 +414,7 @@ print(json.dumps({'device_id': did, 'micropython': '.'.join(str(x) for x in sys.
     'wifi_in_device_json': bool(w), 'wifi_networks': nets, 'legacy_secrets': ls is not None,
     'token_set': bool(d.get('control_token') or getattr(ls, 'CONTROL_TOKEN', '')),
     'tz': d.get('tz'), 'channel': d.get('channel'), 'auto_update': d.get('auto_update'),
+    'reset_cause': rc, 'uptime_ms': up, 'power': pw, 'sense': sense,
     'free': s[0] * s[3]}))
 """
 
@@ -468,6 +517,10 @@ class Panel:
 
     def info(self) -> dict[str, Any]:
         return self.repl.exec_json(INFO_CODE, "board info")
+
+    def rollback(self) -> dict[str, Any]:
+        """Previous slot + hold automatic updates (the BOOT-button recovery). Takes effect at the next reset."""
+        return self.repl.exec_json(ROLLBACK_CODE, "roll back")
 
     def scan_wifi(self) -> list[dict[str, Any]]:
         """Networks the panel itself sees (2.4 GHz), one per SSID (strongest), strongest first."""

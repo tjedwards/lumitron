@@ -129,6 +129,39 @@ ApplicationWindow {
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#16FFFFFF" }
         }
 
+        Rectangle {      // the panel is on USB but silent on the network: restart it, or set its Wi-Fi up again
+            visible: Store.usbOnly || (Store.restartMessage !== "" && !Store.panelOnline)
+            Layout.fillWidth: true
+            implicitHeight: 36
+            color: "#28F59E0B"
+            RowLayout {
+                anchors { fill: parent; leftMargin: 16; rightMargin: 16 }
+                spacing: 10
+                Text {
+                    Layout.fillWidth: true
+                    text: Store.restartMessage !== "" ? Store.restartMessage
+                        : "The panel is plugged in over USB but isn't answering on the network. It may be stuck, or its Wi-Fi changed."
+                    color: Theme.warn
+                    font { pixelSize: 12; weight: Font.Medium }
+                    elide: Text.ElideRight
+                    verticalAlignment: Text.AlignVCenter
+                }
+                Pill {
+                    text: Store.restarting ? "Restarting…" : "Restart panel"
+                    size: 11; implicitHeight: 24; selected: true
+                    enabled: !Store.restarting && Store.usbPort !== ""
+                    onClicked: Store.restartPanel()
+                }
+                Pill {
+                    text: "Set up Wi-Fi again…"
+                    size: 11; implicitHeight: 24
+                    enabled: !Store.restarting
+                    onClicked: settingsTab.openSetup()
+                }
+            }
+            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#16FFFFFF" }
+        }
+
         Rectangle {      // panel firmware update available / in progress / blocked
             id: updateBanner
             readonly property string uState: Store.updateState

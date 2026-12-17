@@ -26,6 +26,71 @@ Popup {
     property bool keepWifi: false
     property var job: ({})
     property string error: ""
+    // Hardware (profile + power): off = keep the board's own settings
+    property var hwInfo: ({})             // probe's "hardware": presets, profiles, min_usb_ma
+    property bool hwEdit: false
+    property string hwPreset: ""
+    property bool hwExpert: false
+    property string hwProfile: ""
+    property bool sensing: false
+    property bool rbConfirm: false        // "Roll back panel": a second click confirms
+    property bool rbBusy: false
+    property string rbMessage: ""
+    function rollback() {
+        if (!rbConfirm) { rbConfirm = true; return; }
+        rbConfirm = false; rbBusy = true; rbMessage = ""; error = "";
+        Store.request("POST", "/lumitron/setup/rollback", { "port": port }, function(code, body) {
+            rbBusy = false;
+            if (code !== 200) { error = Store.errText(code, body); return; }
+            rbMessage = body.rolled_back
+                ? "Rolled back from " + (body.from || "?") + " to " + (body.to || "?") + ". The panel is restarting; automatic updates are paused until you update it by hand."
+                : "There is no previous version on this panel. Automatic updates are paused until you update it by hand.";
+        });
+    }
+    readonly property var hwPresets: Array.isArray(hwInfo.presets) ? hwInfo.presets : []
+    readonly property var curPower: Store.obj(board.power)
+    readonly property var sense: Store.obj(board.sense)
+    readonly property string powerText: curPower.sense_pin !== undefined
+        ? "Molex sense on GP" + curPower.sense_pin + ", USB " + (curPower.usb_total_ma || 900) + " mA"
+        : curPower.rail_default === "main" ? "own supply, " + (curPower.main_total_ma || 2500) + " mA"
+        : Object.keys(curPower).length ? "USB only, " + (curPower.usb_total_ma || 900) + " mA"
+        : "no power settings (runs on the USB budget)"
+    function presetFor(power) {
+        var p = Store.obj(power);
+        for (var i = 0; i < hwPresets.length; i++)
+            if (JSON.stringify(hwPresets[i].power) === JSON.stringify(p)) return hwPresets[i].id;
+        return "";
+    }
+    function choosePreset(id) {
+        hwPreset = id;
+        var pr = hwPresets.find((x) => x.id === id);
+        if (!pr) return;
+        var pw = pr.power;
+        senseField.text = pw.sense_pin !== undefined ? String(pw.sense_pin) : "";
+        usbField.text = String(pw.usb_total_ma || 650);
+        mainField.text = String(pw.main_total_ma || 2500);
+        railMain.checked = pw.rail_default === "main";
+    }
+    function hardwareRequest() {
+        var pw = {};
+        if (senseField.text.trim() !== "") pw.sense_pin = Number(senseField.text);
+        if (railMain.checked) { pw.rail_default = "main"; pw.main_total_ma = Number(mainField.text); }
+        else {
+            pw.usb_total_ma = Number(usbField.text);
+            if (senseField.text.trim() === "") pw.rail_default = "usb";
+        }
+        return { "profile": hwProfile, "power": pw };
+    }
+    // Re-read the Molex sense pin (the panel restarts after each read): unplug the Molex and check again.
+    function checkSense() {
+        sensing = true;
+        Store.request("POST", "/lumitron/setup/probe", { "port": port, "scan": false }, function(code, body) {
+            sensing = false;
+            if (code !== 200) { error = Store.errText(code, body); return; }
+            var b = Store.obj(body.board);
+            var cur = Object.assign({}, board); cur.sense = b.sense; board = cur;
+        });
+    }
     // the board's Wi-Fi: its "wifi" entry and/or its list of known networks (names only)
     readonly property var knownNets: Array.isArray(board.wifi_networks) ? board.wifi_networks : []
     readonly property bool hasWifi: Boolean(board.wifi_ssid) || knownNets.length > 0
@@ -52,6 +117,18 @@ Popup {
         Store.request("POST", "/lumitron/setup/probe", { "port": port }, function(code, body) {
             if (code !== 200) { error = Store.errText(code, body); stage = "ports"; return; }
             board = body.board || {}; networks = body.networks || [];
+            hwInfo = body.hardware || {}; hwEdit = false; hwExpert = false; rbConfirm = false; rbMessage = "";
+            hwProfile = board.profile || "21x32";
+            var cur = presetFor(board.power);
+            choosePreset(cur || "box-a");
+            if (!cur && board.power) {   // a custom setup: show its numbers as they are
+                var pw = Store.obj(board.power);
+                senseField.text = pw.sense_pin !== undefined ? String(pw.sense_pin) : "";
+                if (pw.usb_total_ma) usbField.text = String(pw.usb_total_ma);
+                if (pw.main_total_ma) mainField.text = String(pw.main_total_ma);
+                railMain.checked = pw.rail_default === "main";
+                hwPreset = "";
+            }
             ssid = board.wifi_ssid || (networks.length ? networks[0].ssid : "");
             // only pairing needed (the app already sees this panel on the network): keep its Wi-Fi
             keepWifi = hasWifi && Boolean(board.device_id) && Store.st.device_id === board.device_id;
@@ -82,6 +159,7 @@ Popup {
         }
         var req = { "port": port, "tz_offset": tzOffset, "us_dst": dstSwitch.checked };
         if (!keepWifi) { req.ssid = ssid; req.password = pw.text; }
+        if (hwEdit) req.hardware = hardwareRequest();
         pw.text = "";
         stage = "running"; job = ({});
         Store.request("POST", "/lumitron/setup/apply", req, function(code, body) {
@@ -189,10 +267,97 @@ Popup {
                 TextField { id: tzField; implicitWidth: 80; validator: DoubleValidator { bottom: -12; top: 14; locale: "C" } }
                 ToggleSwitch { id: dstSwitch; text: "US daylight saving"; onToggled: (next) => checked = next }
             }
+            // Hardware: what the box is built like (profile + power). Off = keep the board's own settings.
+            Text {
+                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.dim; font.pixelSize: 11
+                text: "Hardware: " + (dlg.board.profile || "?") + " · " + dlg.powerText
+                      + (dlg.sense.pin !== undefined ? " · Molex power " + (dlg.sense.high ? "detected" : "not detected")
+                         + " on GP" + dlg.sense.pin + (dlg.sense.configured ? "" : " (not configured)") : "")
+            }
+            ToggleSwitch {
+                text: "Change hardware settings"
+                checked: dlg.hwEdit; onToggled: (next) => dlg.hwEdit = next
+            }
+            ColumnLayout {
+                visible: dlg.hwEdit
+                spacing: 6
+                Caption { text: "How is this panel powered?" }
+                Flow {
+                    Layout.fillWidth: true; spacing: 6
+                    Repeater {
+                        model: dlg.hwPresets
+                        Pill { text: modelData.label; selected: dlg.hwPreset === modelData.id; onClicked: dlg.choosePreset(modelData.id) }
+                    }
+                }
+                Text {
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.faint; font.pixelSize: 11
+                    text: (dlg.hwPresets.find((x) => x.id === dlg.hwPreset) || { "detail": "Custom settings." }).detail
+                }
+                RowLayout {
+                    visible: senseField.text.trim() !== ""
+                    spacing: 8
+                    Text {
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 12
+                        color: dlg.sense.high ? Theme.ok : Theme.warn
+                        text: dlg.sense.pin === undefined ? "Molex sense: no reading yet"
+                            : "Molex power " + (dlg.sense.high ? "detected" : "not detected") + " on GP" + dlg.sense.pin
+                              + ". Unplug the Molex and check again: it should change."
+                    }
+                    Pill { text: dlg.sensing ? "Checking…" : "Check again"; size: 11; enabled: !dlg.sensing; onClicked: dlg.checkSense() }
+                }
+                ToggleSwitch { text: "Expert settings"; checked: dlg.hwExpert; onToggled: (next) => dlg.hwExpert = next }
+                GridLayout {
+                    visible: dlg.hwExpert
+                    columns: 2; columnSpacing: 12; rowSpacing: 6
+                    Caption { text: "Panel size" }
+                    Flow {
+                        Layout.fillWidth: true; spacing: 6
+                        Repeater {
+                            model: dlg.hwInfo.profiles || []
+                            Pill { text: modelData; size: 11; selected: dlg.hwProfile === modelData; onClicked: dlg.hwProfile = modelData }
+                        }
+                    }
+                    Caption { text: "Molex sense GPIO (empty = none)" }
+                    TextField { id: senseField; implicitWidth: 80; validator: IntValidator { bottom: 0; top: 48 }
+                        onTextEdited: dlg.hwPreset = "" }
+                    Caption { text: "Own supply, no USB fallback" }
+                    ToggleSwitch { id: railMain; text: ""; onToggled: (next) => { checked = next; dlg.hwPreset = ""; } }
+                    Caption { text: railMain.checked ? "Supply current (mA)" : "USB current (mA, min " + ((dlg.hwInfo.min_usb_ma || {})[dlg.hwProfile] || 650) + ")" }
+                    TextField {
+                        id: usbField; visible: !railMain.checked; implicitWidth: 80
+                        validator: IntValidator { bottom: (dlg.hwInfo.min_usb_ma || {})[dlg.hwProfile] || 650; top: 3000 }
+                        onTextEdited: dlg.hwPreset = ""
+                    }
+                    TextField {
+                        id: mainField; visible: railMain.checked; implicitWidth: 80
+                        validator: IntValidator { bottom: 500; top: 20000 }
+                        onTextEdited: dlg.hwPreset = ""
+                    }
+                }
+            }
             Pill {
                 text: "Save and restart panel"; selected: enabled
                 enabled: dlg.board.supports_setup === true && tzField.acceptableInput && (dlg.keepWifi || dlg.ssid !== "")
+                    && (!dlg.hwEdit || (railMain.checked ? mainField.acceptableInput : usbField.acceptableInput)
+                        && (senseField.text.trim() === "" || senseField.acceptableInput))
                 onClicked: dlg.apply()
+            }
+            // Recovery: what the BOOT button does at power-on, without opening the box
+            RowLayout {
+                spacing: 8
+                Pill {
+                    text: dlg.rbBusy ? "Rolling back…" : dlg.rbConfirm ? "Click again to roll back" : "Roll back to the previous firmware"
+                    size: 11; flat: !dlg.rbConfirm; enabled: !dlg.rbBusy && dlg.board.slot !== null && dlg.board.slot !== undefined
+                    onClicked: dlg.rollback()
+                }
+                Pill { visible: dlg.rbConfirm; text: "Cancel"; size: 11; flat: true; onClicked: dlg.rbConfirm = false }
+            }
+            Text {
+                visible: dlg.rbConfirm || dlg.rbMessage !== ""
+                Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 11
+                color: dlg.rbMessage !== "" ? Theme.ok : Theme.warn
+                text: dlg.rbMessage !== "" ? dlg.rbMessage
+                    : "Only after an update that misbehaves: the panel goes back to the version before it and pauses automatic updates."
             }
         }
 
