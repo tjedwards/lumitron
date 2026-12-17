@@ -95,12 +95,12 @@ FROZEN_FILES = [("slotboot.py", "slotboot.py"), ("boot.py", "boot.py"), ("slot_m
 
 # The pinned MicroPython build every bundle is compiled for (manifest `mpy` + `micropython`, protocol/OTA.md 4.3).
 # sha256 = the pinned ESP32_GENERIC_S3 .bin; filled in by the release pipeline (wave C2) when it pins the image.
-MICROPYTHON = {"version": "1.29.0", "build": "ESP32_GENERIC_S3", "mpy": 11014, "sha256": "unpinned"}
+MICROPYTHON = {"version": "1.29.0", "build": "ESP32_GENERIC_S3", "mpy": 11014, "sha256": "1dd9dcd27ba2d6a1cb7f7b49a063f46d3d807d68b0151161233920228285e300"}
 
 # The release signing key's public half (64 lowercase hex): tools/make_release_key.py prints it. It goes into
 # every panel's /ota_key.json at provisioning and must equal host_update.RELEASE_PUBLIC_KEY in the host (a host
 # test checks). Empty = no release key yet: tools/release.py refuses to sign a real release.
-RELEASE_PUBLIC_KEY = ""
+RELEASE_PUBLIC_KEY = "abf3aa93c435c6a93e6c16c5bef8e3b8ec6277927c37d8ead1238100a6337b10"
 
 
 def _proto(root=ROOT):

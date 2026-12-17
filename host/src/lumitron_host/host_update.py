@@ -41,7 +41,7 @@ from . import _ed25519
 
 # The release signing key's public half (64 lowercase hex), from tools/make_release_key.py. Must equal
 # RELEASE_PUBLIC_KEY in firmware/tools/bundle.py (a host test checks). Empty = no key yet = updates disabled.
-RELEASE_PUBLIC_KEY = ""
+RELEASE_PUBLIC_KEY = "abf3aa93c435c6a93e6c16c5bef8e3b8ec6277927c37d8ead1238100a6337b10"
 
 FEED_URL = "https://tjedwards.github.io/lumitron"
 REPO_URL = "https://github.com/tjedwards/lumitron"

@@ -20,3 +20,6 @@ screen_restore_token
 
 # Assets waiting on licence confirmation (kept locally, never committed)
 license_limbo/
+
+# MicroPython images for provisioning (downloaded, never committed)
+firmware/mpy-bin/
