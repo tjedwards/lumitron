@@ -507,6 +507,22 @@ class ProvisionTests(unittest.TestCase):
         self.assertIn("  skip   /lumitron.json (unchanged, scene=wordmark)", out)
         self.assertNotIn(("put_bytes", "/lumitron.json"), board.ops)
 
+    def test_power_flags_and_usb_floor(self):
+        board = FakeBoard(files={"/device.json": json.dumps({"profile": "21x32"}).encode()})
+        base = ["--port", board.port, "--version", "0.5.0"]
+        rc, out, err = self._run(base + ["--usb-ma", "500"], board)
+        self.assertEqual(rc, 1)
+        self.assertIn("too low for a 21x32", err)   # 500 mA would blank every frame (2026-12-17)
+        self.assertEqual(json.loads(board.files["/device.json"]), {"profile": "21x32"})
+        rc, out, err = self._run(base + ["--sense-pin", "4", "--usb-ma", "650"], board)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertEqual(json.loads(board.files["/device.json"])["power"], {"sense_pin": 4, "usb_total_ma": 650})
+        rc, out, err = self._run(base + ["--sense-pin", "none", "--rail-default", "main", "--main-ma", "4000"], board)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertEqual(json.loads(board.files["/device.json"])["power"],
+                         {"usb_total_ma": 650, "rail_default": "main", "main_total_ma": 4000})
+        self.assertEqual(self._run(base + ["--main-ma", "100"], board)[0], 1)
+
     SCENE_CFG = {"selection": {"scene": "torch", "overlays": {"clock": {"anchor": "tr"}}},
                  "brightness": {"standard": 0.5}, "scenes": {"torch": {"params": {"flame": "emerald"}}},
                  "status_led": {"level": 0.03}}

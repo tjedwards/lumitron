@@ -552,6 +552,8 @@ def provision(
         raise ProvisionError("--sense-pin must be a GPIO number (0..48) or 'none'")
     if args.usb_ma is not None and not 100 <= args.usb_ma <= 3000:
         raise ProvisionError("--usb-ma must be 100..3000 (total mA the USB port may supply)")
+    if args.main_ma is not None and not 500 <= args.main_ma <= 20000:
+        raise ProvisionError("--main-ma must be 500..20000 (total mA the main 5V supply may deliver)")
     if args.profile is not None and args.profile not in devices.PANEL_PROFILES:
         raise ProvisionError("unknown --profile %r (valid: %s)" % (args.profile, ", ".join(sorted(devices.PANEL_PROFILES))))
     if args.feed is not None and not devices._valid_device_value("feed_url", args.feed):
@@ -826,7 +828,8 @@ def provision(
         dev["name"] = args.name
     if args.profile is not None:
         dev["profile"] = args.profile
-    if args.sense_pin is not None or args.usb_ma is not None:
+    if (args.sense_pin is not None or args.usb_ma is not None or args.main_ma is not None
+            or args.rail_default is not None):
         power = dict(dev.get("power") or {})
         if args.sense_pin is not None:
             pin = _sense_pin(args.sense_pin)
@@ -835,7 +838,16 @@ def provision(
             else:
                 power["sense_pin"] = pin
         if args.usb_ma is not None:
+            floor = _min_usb_ma(dev.get("profile"))
+            if args.usb_ma < floor:
+                raise ProvisionError("--usb-ma %d is too low for a %s panel: its LEDs idle and the ESP32 need ~%d mA, "
+                                     "so every frame would blank (use >= %d, e.g. 650)"
+                                     % (args.usb_ma, dev.get("profile") or "21x32", floor - 50, floor))
             power["usb_total_ma"] = args.usb_ma
+        if args.main_ma is not None:
+            power["main_total_ma"] = args.main_ma
+        if args.rail_default is not None:
+            power["rail_default"] = args.rail_default
         if power:
             dev["power"] = power
         else:
@@ -991,6 +1003,12 @@ def _with_scene(cfg, scene):
     return new_cfg
 
 
+def _min_usb_ma(profile):
+    """USB budget floor: LED idle draw (0.6 mA x every LED incl. the sacrificial row) + ESP32 (120) + 50 margin."""
+    p = devices.PANEL_PROFILES.get(profile or "21x32") or devices.PANEL_PROFILES["21x32"]
+    return int(p["cols"] * p["leds_per_col"] * 0.6 + 120) + 50
+
+
 def _sense_pin(text):
     """--sense-pin value: GPIO int, None for 'none', or False when invalid."""
     if str(text).strip().lower() == "none":
@@ -1024,6 +1042,11 @@ def build_parser():
                     help="Main +5V (Molex) sense pin for USB fallback boards, e.g. 4; 'none' removes it")
     ap.add_argument("--usb-ma", type=int, metavar="MA",
                     help="Total current the USB port may supply on fallback (default 900; USB 2 = 500)")
+    ap.add_argument("--main-ma", type=int, metavar="MA",
+                    help="Total current the main 5V supply may deliver (default 2500)")
+    ap.add_argument("--rail-default", choices=("main", "usb"),
+                    help="Rail assumed at boot without a sense pin (firmware default: usb; 'main' for a board on "
+                         "its own supply)")
     ap.add_argument("--profile", help="Panel profile (%s)" % ", ".join(sorted(devices.PANEL_PROFILES)))
     ap.add_argument("--scene", help="Scene the panel plays (selection in /lumitron.json; other settings kept), "
                                    "e.g. wordmark")
