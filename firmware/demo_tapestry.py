@@ -923,6 +923,18 @@ async def run(ctx):
                 data[o] = ra
                 data[o + 1] = ga
                 data[o + 2] = ba
+            elif k_a == K_GROUND and k_b == K_GROUND:
+                # Ground and its damask lines sit at PWM 0..3, where a blend lights each
+                # channel at a different substep (black/grey lines flash purple, blue ones
+                # cyan). Snap to the nearer column instead: the line steps, never re-hues.
+                if wb < 128:
+                    data[o] = ra
+                    data[o + 1] = ga
+                    data[o + 2] = ba
+                else:
+                    data[o] = rb
+                    data[o + 1] = gb
+                    data[o + 2] = bb
             else:
                 la = (2 * ra + 5 * ga + ba) >> 3
                 lb = (2 * rb + 5 * gb + bb) >> 3
