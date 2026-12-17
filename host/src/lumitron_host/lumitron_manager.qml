@@ -168,7 +168,11 @@ ApplicationWindow {
             readonly property string reason: Store.updateError || Store.updateReason
             readonly property bool blocked: (uState === "available" && Store.updateReason !== "") || uState === "failed" || Store.updateError !== ""
             readonly property var prog: Array.isArray(Store.update.progress) ? Store.update.progress : null
-            readonly property string bannerText: {
+            readonly property string holdText: Store.updateHold ? (Store.updateVersion
+                ? " · automatic updates paused after a rollback: Update now resumes them"
+                : " · automatic updates paused after a rollback") : ""
+            readonly property string bannerText: mainText + (Store.updateBusy || Store.updateRequested ? "" : holdText)
+            readonly property string mainText: {
                 if (uState === "checking" || Store.updateRequested)
                     return Store.updateVersion ? "Checking update v" + Store.updateVersion + "…" : "Checking for panel update…";
                 if (uState === "downloading") {
@@ -177,14 +181,19 @@ ApplicationWindow {
                 }
                 if (uState === "installing")
                     return "Installing update" + (Store.updateVersion ? " v" + Store.updateVersion : "") + " — panel restarting…";
+                if (Store.checkFailed && !Store.updateError)
+                    return "Couldn't check for panel updates" + (reason ? ": " + reason : "");
                 if (uState === "failed")
                     return "Update failed" + (reason ? ": " + reason : "");
                 if (uState === "available" && Store.updateVersion)
                     return "Update available: v" + Store.updateVersion + (reason ? " — " + reason : "");
+                if (!reason && Store.updateHold)
+                    return "Panel rolled back";
                 return reason;
             }
             visible: Store.panelOnline && (
-                (uState === "available" && Store.updateVersion !== "")
+                Store.updateHold
+                || (uState === "available" && Store.updateVersion !== "")
                 || Store.updateBusy
                 || Store.updateRequested
                 || (uState === "failed" && reason !== "")
@@ -208,9 +217,17 @@ ApplicationWindow {
                     visible: !Store.updateBusy && !Store.updateRequested && !Boolean(Store.update.trial)
                         && Store.update.reason !== "abi" && Store.update.reason !== "boot layer too old"
                         && (updateBanner.uState === "available" || updateBanner.uState === "failed")
+                        && Store.updateVersion !== ""       // nothing to install after a failed check
                     text: "Update now"
                     size: 11; implicitHeight: 24; selected: true
                     onClicked: Store.installUpdate()
+                }
+                Pill {      // a failed check, or a rolled-back panel that hasn't found its update yet
+                    visible: !Store.updateBusy && !Store.updateRequested && !Store.panelChecking && Store.updateVersion === ""
+                        && (Store.checkFailed || Store.updateHold)
+                    text: Store.checkFailed ? "Try again" : "Check now"
+                    size: 11; implicitHeight: 24; selected: !Store.checkFailed; flat: Store.checkFailed
+                    onClicked: Store.checkPanelUpdate()
                 }
                 Pill {
                     visible: updateBanner.uState === "failed" && !Store.updateBusy

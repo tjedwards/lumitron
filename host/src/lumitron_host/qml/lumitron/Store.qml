@@ -35,6 +35,10 @@ QtObject {
     readonly property string updateVersion: typeof update.available === "string" ? update.available : ""
     readonly property string updateReason: String(update.reason_text || "")
     readonly property bool updateBusy: updateState === "checking" || updateState === "downloading" || updateState === "installing"
+    // automatic installs paused after a rollback (USB "Roll back" or BOOT); a manual "Update now" resumes them
+    readonly property bool updateHold: update.hold === true
+    // "failed" with no version found: the check itself failed (feed unreachable, bad signature), not an install
+    readonly property bool checkFailed: updateState === "failed" && updateVersion === ""
     // The PC app's own updates (host_update.py via HostUpdateSource), from /lumitron/state.host_update
     readonly property var hostUpdate: obj(st.host_update)
     readonly property bool hostUpdatesOn: hostUpdate.enabled === true

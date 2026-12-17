@@ -188,12 +188,15 @@ ScrollView {
                 if (hu.error) return "Couldn't check: " + hu.error;
                 return hu.last_checked ? "Up to date · " + when(hu.last_checked) : "Not checked yet";
             }
-            readonly property string panelLine: {
+            readonly property string panelLine: panelStatus
+                + (Store.panelOnline && Store.updateHold ? " · automatic updates paused after a rollback" : "")
+            readonly property string panelStatus: {
                 if (!Store.panelOnline) return "Panel offline";
                 if (Store.panelChecking || Store.updateState === "checking") return "Checking…";
                 if (Store.updateBusy) return Store.updateState === "downloading" ? "Downloading…" : "Installing…";
                 if (Store.updateError) return Store.updateError;
                 if (Store.panelUpdateVersion) return "v" + Store.panelUpdateVersion + " available" + (Store.updateReason ? " · " + Store.updateReason : "");
+                if (Store.checkFailed) return "Couldn't check" + (Store.updateReason ? ": " + Store.updateReason : "");
                 if (Store.updateState === "failed") return "Update failed" + (Store.updateReason ? ": " + Store.updateReason : "");
                 return Store.updateState === "unknown" ? "Not set up for updates" : "Up to date";
             }
