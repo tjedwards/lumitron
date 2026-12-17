@@ -88,6 +88,63 @@ ApplicationWindow {
                         color: Store.push.error ? Theme.errText : "#D1D5DB"; font { pixelSize: 11; weight: Font.Medium }
                     }
                 }
+                MouseArea {      // a push error: click for the whole message and ways to fix it
+                    anchors.fill: parent
+                    enabled: Boolean(Store.push.error)
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: pushErrorPopup.open()
+                }
+            }
+            Popup {
+                id: pushErrorPopup
+                parent: Overlay.overlay
+                modal: true; focus: true; padding: 16
+                x: parent ? parent.width - width - 16 : 0; y: 56
+                width: 380
+                property string retryMessage: ""
+                onOpened: retryMessage = ""
+                background: Rectangle { radius: 12; color: Theme.card; border.color: Theme.line }
+                contentItem: ColumnLayout {
+                    spacing: 10
+                    SectionLabel { text: "Couldn't send the settings to the panel" }
+                    TextEdit {      // the whole message, selectable to copy
+                        Layout.fillWidth: true
+                        text: Store.push.error || "Sent: the panel has the current settings now."
+                        readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
+                        color: Store.push.error ? Theme.errText : Theme.ok; font.pixelSize: 12
+                    }
+                    Hint {
+                        text: "The app retries on its own every few seconds, and a brief failure while the panel restarts "
+                              + "or changes scene is normal. If it keeps failing: retry now; if the panel doesn't answer, "
+                              + "restart it over USB; if it's offline, set its Wi-Fi up again."
+                    }
+                    Flow {
+                        Layout.fillWidth: true; spacing: 6
+                        Pill {
+                            text: "Retry now"; size: 11; implicitHeight: 24; selected: true
+                            onClicked: Store.request("POST", "/lumitron", { "action": "push" }, function(code, body) {
+                                pushErrorPopup.retryMessage = code === 200 ? "Retrying…" : Store.errText(code, body);
+                                Store.poll();
+                            })
+                        }
+                        Pill {
+                            text: "Restart panel"; size: 11; implicitHeight: 24
+                            onClicked: Store.request("POST", "/panel-restart", {}, function(code, body) {
+                                pushErrorPopup.retryMessage = code === 200 ? "Restarting the panel over USB…" : Store.errText(code, body);
+                            })
+                        }
+                        Pill {
+                            text: "Set up Wi-Fi again…"; size: 11; implicitHeight: 24; flat: true
+                            onClicked: { pushErrorPopup.close(); win.tab = "settings"; }
+                        }
+                        Pill { text: "Close"; size: 11; implicitHeight: 24; flat: true; onClicked: pushErrorPopup.close() }
+                    }
+                    Text {
+                        visible: pushErrorPopup.retryMessage !== ""
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        text: pushErrorPopup.retryMessage; color: Theme.dim; font.pixelSize: 11
+                    }
+                }
             }
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#16FFFFFF" }
         }

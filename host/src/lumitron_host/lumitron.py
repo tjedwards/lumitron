@@ -466,7 +466,8 @@ class LumitronController(LumitronApiMixin):
         except (LumitronSuspended, asyncio.CancelledError):
             raise
         except (LumitronError, OSError, asyncio.TimeoutError, ValueError) as e:
-            return "error", str(e)
+            return "error", str(e) or ("the panel did not answer the config check in time"
+                                       if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else type(e).__name__)
         if r.get("ok"):
             self.caps["check_config"] = True
             return "ok", ""
@@ -509,6 +510,7 @@ class LumitronController(LumitronApiMixin):
         try:
             status, detail = await self._check_config(host, body)
             if status in ("refused", "error"):
+                detail = detail or "the panel gave no reason"
                 why = f"config push refused by the panel check: {detail}" if status == "refused" else f"config push failed: {detail}"
                 self._push_failed(now, why)
                 return
@@ -519,7 +521,10 @@ class LumitronController(LumitronApiMixin):
                 raise
             return
         except (LumitronError, OSError, asyncio.TimeoutError, ValueError) as e:
-            self._push_failed(now, f"config push failed: {e}")
+            # some errors (a timeout) have no message: name them instead of an empty "failed:"
+            why = str(e) or ("the panel did not answer in time" if isinstance(e, (asyncio.TimeoutError, TimeoutError))
+                             else type(e).__name__)
+            self._push_failed(now, f"config push failed: {why}")
             return
         if not r.get("ok"):
             self._push_failed(now, f"config push refused: {r.get('error')}")
