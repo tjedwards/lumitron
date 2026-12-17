@@ -643,10 +643,6 @@
             "label": "Cycle All"
           },
           {
-            "value": "cradle_classic",
-            "label": "Newton's Cradle"
-          },
-          {
             "value": "coupled_beats",
             "label": "Coupled Beats"
           },

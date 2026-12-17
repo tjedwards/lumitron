@@ -1,6 +1,7 @@
 """demo_newtons_cradle.py -- Multi-Ball Newton's Cradle & Harmonic Wave Engine."""
 
 import math
+import random
 
 import lumitron_run
 
@@ -14,7 +15,7 @@ PAL_HOLD_S = 24.0
 PAL_FADE_S = 3.2
 PAL_SLOT_S = PAL_HOLD_S + PAL_FADE_S
 
-_MODES = ("pendulum_wave", "cradle_classic", "coupled_beats", "impulse_cascade")
+_MODES = ("pendulum_wave", "coupled_beats", "impulse_cascade")
 _PAL_KEYS = ("synthwave", "aurora", "solar", "oceanic", "amethyst", "rainbow", "phosphor")
 _RAINBOW_IDX = 5
 
@@ -100,7 +101,128 @@ def _decay_fb(fb, decay_u8):
             fb[i] = (v * decay_u8) >> 8
 
 
-def _eval_mode(mode, t, dt, rows, cx, amp, col_scale, row_scale, omegas, pos, vel, prev_x, reset_vel):
+class _Cascade:
+    """Impulse Cascade: shock fronts race along the chain of balls and kick each one
+    they pass. Every ball rings as a damped pendulum and bounces off the frame, so each
+    front leaves a ringing wake; fronts reflect off the ends (losing energy), launch
+    at random from either end, and sometimes as a head-on salvo from both ends."""
+
+    W0 = 2.0 * math.pi * 1.05   # ball ringing frequency (rad/s)
+    DAMP = 1.15                 # amplitude halves in ~1.2 s
+    H = 0.012                   # integration substep (s): a front moves < 1 row per step
+    MAX_PULSES = 3
+
+    def __init__(self, rows, amp, row_scale):
+        self.rows = rows
+        self.amp = amp
+        self.row_scale = row_scale
+        self.kick = amp * self.W0 * 0.75
+        self.x = [0.0] * rows
+        self.v = [0.0] * rows
+        self.pulses = []        # [pos (rows), vel (rows/s), strength, sign, zigzag]
+        self.wait = 0.0
+
+    def reset(self):
+        for r in range(self.rows):
+            self.x[r] = 0.0
+            self.v[r] = 0.0
+        self.pulses = []
+        self.wait = 0.0
+
+    def _launch(self, from_top, strength):
+        spd = (8.0 + 7.0 * random.random()) * self.row_scale
+        self.pulses.append([
+            -0.5 if from_top else self.rows - 0.5,
+            spd if from_top else -spd,
+            strength,
+            1.0 if random.random() < 0.5 else -1.0,
+            random.random() < 0.2,    # zigzag: alternate rows kicked opposite ways
+        ])
+
+    def _spawn(self):
+        if len(self.pulses) >= self.MAX_PULSES:
+            self.wait = 0.25
+            return
+        if random.random() < 0.22 and len(self.pulses) <= self.MAX_PULSES - 2:
+            self._launch(True, 0.9)
+            self._launch(False, 0.9)
+            self.wait = 1.6 + 1.4 * random.random()
+        else:
+            self._launch(random.random() < 0.5, 0.75 + 0.35 * random.random())
+            self.wait = 0.9 + 1.6 * random.random()
+
+    def _kick(self, p, k):
+        if 0 <= k < self.rows:
+            s = p[3] * p[2] * self.kick
+            if p[4] and (k & 1):
+                s = -s
+            self.v[k] += s
+            p[2] *= 0.992
+
+    def step(self, dt):
+        if dt <= 0.0:
+            return
+        self.wait -= dt
+        if self.wait <= 0.0:
+            self._spawn()
+        n = int(dt / self.H) + 1
+        h = dt / n
+        rows = self.rows
+        top = rows - 0.5
+        x = self.x
+        v = self.v
+        amp = self.amp
+        w2 = self.W0 * self.W0
+        damp = self.DAMP
+        floor = math.floor
+        for _ in range(n):
+            for p in self.pulses:
+                old = p[0]
+                pos = old + p[1] * h
+                if p[1] > 0.0:
+                    if floor(pos) > floor(old):
+                        self._kick(p, int(floor(pos)))
+                    if pos > top:
+                        pos = 2.0 * top - pos
+                        p[1] = -p[1]
+                        p[2] *= 0.62
+                else:
+                    if floor(pos) < floor(old):
+                        self._kick(p, int(floor(old)))
+                    if pos < -0.5:
+                        pos = -1.0 - pos
+                        p[1] = -p[1]
+                        p[2] *= 0.62
+                p[0] = pos
+            if self.pulses:
+                self.pulses = [p for p in self.pulses if p[2] >= 0.2]
+            for r in range(rows):
+                vr = v[r] - (w2 * x[r] + damp * v[r]) * h
+                xr = x[r] + vr * h
+                if xr > amp:
+                    xr = amp
+                    vr = -0.5 * (vr if vr > 0.0 else -vr)
+                elif xr < -amp:
+                    xr = -amp
+                    vr = 0.5 * (vr if vr > 0.0 else -vr)
+                x[r] = xr
+                v[r] = vr
+
+
+def _diff_vel(pos, vel, prev_x, rows, dt, reset_vel):
+    if reset_vel or dt <= 0.0:
+        for r in range(rows):
+            prev_x[r] = pos[r]
+            vel[r] = 0.0
+    else:
+        inv_dt = 1.0 / dt
+        for r in range(rows):
+            cur = pos[r]
+            vel[r] = (cur - prev_x[r]) * inv_dt
+            prev_x[r] = cur
+
+
+def _eval_mode(mode, t, dt, rows, cx, amp, omegas, pos, vel, prev_x, reset_vel, twin, casc):
     sin = math.sin
     cos = math.cos
     if mode == "pendulum_wave":
@@ -113,61 +235,35 @@ def _eval_mode(mode, t, dt, rows, cx, amp, col_scale, row_scale, omegas, pos, ve
             prev_x[r] = p
         return
 
-    if mode == "cradle_classic":
-        swing_freq = 0.65
-        phase = (t * swing_freq * math.pi) % (2.0 * math.pi)
-        kick_unit = max(1, int(row_scale + 0.5))
-        num_kick = min(rows // 2, ((int(t * swing_freq * 0.5) % 3) + 1) * kick_unit)
+    if mode == "coupled_beats":
+        # Two spring-coupled pendulums per row (left and right half) trade their energy:
+        # x1 = cos(e) cos(wt), x2 = sin(e) sin(wt). The exchange phase e runs down the
+        # rows as a wave whose twist slowly breathes, and each row swings a little faster
+        # than the one above, so the two columns braid in and out of step.
+        pos2, vel2, prev2 = twin
+        half = amp * 0.5
+        a = half * 0.96
+        ca = cx - half
+        cb = cx + half
+        n1 = float(max(1, rows - 1))
+        twist = math.pi * (0.9 + 0.6 * sin(t * 0.045))
+        ex = t * 0.55
         for r in range(rows):
-            pos[r] = cx
-        if phase < math.pi:
-            disp = -amp * sin(phase)
-            for r in range(num_kick):
-                pos[r] = cx + disp
-        else:
-            disp = amp * sin(phase - math.pi)
-            for r in range(rows - num_kick, rows):
-                pos[r] = cx + disp
-    elif mode == "coupled_beats":
-        inv_rows = math.pi / float(max(1, rows - 1))
-        beat_t = 0.28 * t
-        carr_t = 2.0 * t
-        for r in range(rows):
-            k = r * inv_rows
-            pos[r] = cx + amp * sin(beat_t + k) * cos(carr_t - k * 0.5)
+            u = r / n1
+            e = ex - u * twist
+            wt = 5.2 * (1.0 + 0.12 * u) * t
+            pos[r] = ca + a * cos(e) * cos(wt)
+            pos2[r] = cb + a * sin(e) * sin(wt)
+        _diff_vel(pos2, vel2, prev2, rows, dt, reset_vel)
     else:  # impulse_cascade
-        spd = 8.5 * row_scale
-        period = (rows - 1) * 2.0 / spd
-        tb = t % period
-        half = period * 0.5
-        pulse_row = tb * spd if tb < half else (rows - 1) - (tb - half) * spd
-        sigma = 1.0 * row_scale
-        inv_2s2 = -0.5 / (sigma * sigma)
-        cutoff = 2.5 * row_scale
-        amb_amp = 0.3 * col_scale
-        step = 0.3 / row_scale
-        p_sin = sin(t * 6.5)
-        amb_t = t * 1.2
-        exp = math.exp
+        if reset_vel:
+            casc.reset()
+        casc.step(dt)
+        x = casc.x
         for r in range(rows):
-            d = r - pulse_row
-            if d < 0.0:
-                d = -d
-            if d < cutoff:
-                pos[r] = cx + amp * exp(d * d * inv_2s2) * p_sin
-            else:
-                pos[r] = cx + amb_amp * sin(amb_t + r * step)
+            pos[r] = cx + x[r]
 
-    if reset_vel or dt <= 0.0:
-        for r in range(rows):
-            prev_x[r] = pos[r]
-            vel[r] = 0.0
-    else:
-        inv_dt = 1.0 / dt
-        for r in range(rows):
-            cur = pos[r]
-            vel[r] = (cur - prev_x[r]) * inv_dt
-            prev_x[r] = cur
+    _diff_vel(pos, vel, prev_x, rows, dt, reset_vel)
 
 
 def _render_balls(fb, cols, rows, pos, vel, inv_vmax, rad, inv_rad, pal, sim_t):
@@ -260,7 +356,6 @@ async def run(ctx):
     rows = ctx.rows
     fb = ctx.fb
 
-    col_scale = (cols - 1) / 10.0
     row_scale = (rows - 1) / 15.0
     cycle_period = 88.0 if rows > 20 else 54.0
     base_osc = 16 if rows > 20 else 20
@@ -275,6 +370,16 @@ async def run(ctx):
     pos = [cx] * rows
     vel = [0.0] * rows
     prev_x = [cx] * rows
+    twin = ([cx] * rows, [0.0] * rows, [cx] * rows)  # Coupled Beats' right-hand pendulums
+    casc = _Cascade(rows, amp, row_scale)
+
+    def _draw(mode, pal, t):
+        hdr = _render_balls(fb, cols, rows, pos, vel, inv_vmax, rad, inv_rad, pal, t)
+        if mode == "coupled_beats":
+            # the partner pendulum wears the palette's other trail color
+            pal2 = pal[0:3] + pal[6:9] + pal[3:6] + pal[9:]
+            hdr += _render_balls(fb, cols, rows, twin[0], twin[1], inv_vmax, rad, inv_rad, pal2, t + 3.0)
+        return hdr
 
     ctx.out.hue_guard = True
     ctx.out.clear()
@@ -297,15 +402,15 @@ async def run(ctx):
     dt0 = FRAME_MS / 1000.0
     pal0 = _sample_palette(ctx.param("palette", "cycle"), pal_t)
     trails0 = bool(ctx.param("trails", True))
-    _eval_mode(cur_mode, sim_t - 6 * dt0, dt0, rows, cx, amp, col_scale, row_scale, omegas, pos, vel, prev_x, True)
+    _eval_mode(cur_mode, sim_t - 6 * dt0, dt0, rows, cx, amp, omegas, pos, vel, prev_x, True, twin, casc)
     for step in range(5, 0, -1):
         if trails0:
             du8 = int((pal0[12] ** (dt0 * 40.0)) * 256.0 + 0.5)
             _decay_fb(fb, 248 if du8 > 248 else du8)
         else:
             ctx.out.clear()
-        _eval_mode(cur_mode, sim_t - step * dt0, dt0, rows, cx, amp, col_scale, row_scale, omegas, pos, vel, prev_x, False)
-        _render_balls(fb, cols, rows, pos, vel, inv_vmax, rad, inv_rad, pal0, sim_t - step * dt0)
+        _eval_mode(cur_mode, sim_t - step * dt0, dt0, rows, cx, amp, omegas, pos, vel, prev_x, False, twin, casc)
+        _draw(cur_mode, pal0, sim_t - step * dt0)
 
     last_ms = ctx.now_ms()
 
@@ -348,8 +453,8 @@ async def run(ctx):
         else:
             ctx.out.clear()
 
-        _eval_mode(cur_mode, sim_t, dt_sim, rows, cx, amp, col_scale, row_scale, omegas, pos, vel, prev_x, reset_vel)
-        ctx.out.hdr = _render_balls(fb, cols, rows, pos, vel, inv_vmax, rad, inv_rad, pal, sim_t)
+        _eval_mode(cur_mode, sim_t, dt_sim, rows, cx, amp, omegas, pos, vel, prev_x, reset_vel, twin, casc)
+        ctx.out.hdr = _draw(cur_mode, pal, sim_t)
 
         await ctx.present()
 

@@ -249,7 +249,6 @@ SCENES = {
                 "choices": [
                     {"value": "pendulum_wave", "label": "Pendulum Wave"},
                     {"value": "cycle", "label": "Cycle All"},
-                    {"value": "cradle_classic", "label": "Newton's Cradle"},
                     {"value": "coupled_beats", "label": "Coupled Beats"},
                     {"value": "impulse_cascade", "label": "Impulse Cascade"},
                 ],
