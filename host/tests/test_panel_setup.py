@@ -528,7 +528,8 @@ class RollbackSnippetTests(unittest.TestCase):
             with open(os.path.join(tmp, "slot.json"), "w") as f:
                 json.dump(state, f)
             out = io.StringIO()
-            with redirect_stdout(out):
+            # MicroPython's os.rename replaces an existing file (the atomic slot.json write); Windows' doesn't
+            with redirect_stdout(out), mock.patch.object(slotboot.os, "rename", os.replace):
                 exec(pu.ROLLBACK_CODE.replace("import json, slotboot", "import json"), {"slotboot": slotboot})
             with open(os.path.join(tmp, "slot.json")) as f:
                 return json.loads(out.getvalue().strip().splitlines()[-1]), json.load(f)
