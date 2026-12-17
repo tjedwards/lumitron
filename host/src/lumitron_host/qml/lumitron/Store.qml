@@ -12,7 +12,15 @@ QtObject {
     property var scenes: []               // GET /lumitron/scenes, without the hidden `clock` scene
     property string scenesSig: ""
     property string screenState: "off"    // GET /screen .state
-    property string inspectedKey: ""      // a scene name, or "overlay:clock"
+    property bool canGrab: false          // GET /screen .can_grab
+    property bool saveOnClick: false      // GET /screen .save_on_click
+    property int recentKeep: 5            // GET /screen .recent_keep
+    property var recentItems: []          // GET /lumitron/recent .items
+    property string recentSig: ""
+    property string defaultSaveUrl: ""    // GET /lumitron/recent .default_save_url
+    property bool imageBusy: false
+    property string inspectedKey: arg("--scene", "")  // a scene name, or "overlay:clock"
+    property int lastFocusSeq: 0
     property string lastFail: ""          // the switch failure already reported
     property var pollXhr: null            // the state request in flight, its sequence number and start
     property int pollSeq: 0
@@ -22,7 +30,9 @@ QtObject {
     readonly property string corner: typeof pcConfig.corner === "string" ? pcConfig.corner : ""
     property bool updateRequested: false
     property string updateError: ""
+    readonly property bool hasUnrevealed: recentItems.some((it) => it && it.revealed === false)
     signal failed(string text)
+    signal focusRequested(string tab, string scene)
 
     function obj(v) { return v !== null && typeof v === "object" && !Array.isArray(v) ? v : {}; }
     readonly property var reported: obj(st.reported)
@@ -187,6 +197,15 @@ QtObject {
         if (fail || sw.status !== "failed") lastFail = fail;  // a new switch re-arms it
         var cur = obj(body.reported).scene || body.selection || "";
         if (inspectedKey === "" && cur && cur !== "clock") inspectedKey = cur;
+        var uf = obj(body.ui_focus);
+        var fseq = Number(uf.seq || 0);
+        if (fseq > lastFocusSeq) {
+            lastFocusSeq = fseq;
+            if (typeof uf.scene === "string" && uf.scene) inspectedKey = uf.scene;
+            if (typeof uf.tab === "string" && uf.tab) focusRequested(uf.tab, String(uf.scene || ""));
+            if (typeof uf.toast === "string" && uf.toast) failed(uf.toast);
+            if (inspectedKey === "screen") loadRecent();
+        }
         var u = obj(body.update);
         if (u.state === "idle" || u.state === "checking" || u.state === "downloading" || u.state === "installing")
             updateError = "";
@@ -212,7 +231,7 @@ QtObject {
             applyState(body);         // before apiUp: bindings never see "up" with an old state
             apiUp = true;
             if (!wasUp) loadPcConfig();
-            if (!wasUp || (!wasOnline && panelOnline)) { loadScenes(); pollScreen(); }
+            if (!wasUp || (!wasOnline && panelOnline)) { loadScenes(); pollScreen(); loadRecent(); }
         });
         if (!done) pollXhr = x;           // a request that failed at once is not in flight
     }
@@ -227,16 +246,79 @@ QtObject {
         });
     }
 
+    function applyScreen(body) {
+        if (!body || typeof body !== "object") return;
+        if (typeof body.state === "string") screenState = body.state;
+        if (typeof body.can_grab === "boolean") canGrab = body.can_grab;
+        if (typeof body.save_on_click === "boolean") saveOnClick = body.save_on_click;
+        if (typeof body.recent_keep === "number") recentKeep = body.recent_keep;
+    }
     function pollScreen() {
         request("GET", "/screen", null, function(code, body) {
-            if (code === 200 && body && typeof body.state === "string") screenState = body.state;
+            if (code === 200) applyScreen(body);
         });
     }
     function screenAction(action) {
         request("POST", "/screen", { "action": action }, function(code, body) {
-            if (code === 200 && body && typeof body.state === "string") screenState = body.state;
-            else if (code !== 200) failed(errText(code, body));
+            if (code === 200) applyScreen(body);
+            else failed(errText(code, body));
             poll();
+        });
+    }
+    function setScreenConfig(patch) {
+        request("POST", "/screen", Object.assign({ "action": "config" }, patch), function(code, body) {
+            if (code === 200) { applyScreen(body); loadRecent(); }
+            else failed(errText(code, body));
+        });
+    }
+    function applyRecent(body) {
+        if (!body || typeof body !== "object") return;
+        if (typeof body.default_save_url === "string") defaultSaveUrl = body.default_save_url;
+        var list = Array.isArray(body.items) ? body.items : [];
+        var sig = JSON.stringify(list);
+        if (sig !== recentSig) { recentSig = sig; recentItems = list; }
+    }
+    function loadRecent() {
+        request("GET", "/lumitron/recent", null, function(code, body) {
+            if (code === 200) applyRecent(body);
+        });
+    }
+    function grabRecent() {
+        request("POST", "/lumitron/recent/grab", {}, function(code, body) {
+            if (code === 200 && body) { applyRecent(body.recent); pollScreen(); }
+            else failed(errText(code, body));
+        });
+    }
+    function removeRecent(id) {
+        request("DELETE", "/lumitron/recent", { "id": id }, function(code, body) {
+            if (code === 200) applyRecent(body);
+            else failed(errText(code, body));
+        });
+    }
+    function _openImage(payload) {
+        if (imageBusy) return;
+        imageBusy = true;
+        request("POST", "/lumitron/images/open", payload, function(code, body) {
+            imageBusy = false;
+            if (code !== 200) failed(errText(code, body));
+            poll();
+            pollScreen();
+            loadRecent();
+        });
+    }
+    function openRecent(id) { _openImage({ "recent_id": id }); }
+    function openImagePath(path) { inspectedKey = "screen"; _openImage({ "path": String(path) }); }
+    function openImageUrl(url) { inspectedKey = "screen"; _openImage({ "url": String(url) }); }
+    function saveRecent(id, dest, style, surprise, doneCb) {
+        request("POST", "/lumitron/images/save", {
+            "recent_id": id, "dest": String(dest), "style": style, "surprise": Boolean(surprise)
+        }, function(code, body) {
+            if (code !== 200) {
+                failed(errText(code, body));
+                if (doneCb) doneCb(false, body);
+            } else if (doneCb) {
+                doneCb(true, body);
+            }
         });
     }
 
@@ -261,8 +343,9 @@ QtObject {
 
     function selectScene(name) {
         inspectedKey = name;
-        if (name === "screen") {          // the screen tile starts the mirror, which takes the panel
-            if (screenState === "off") screenAction("toggle");
+        if (name === "screen") {          // inspect first; "Start" inside the Screen card opens the selector
+            pollScreen();
+            loadRecent();
             return;
         }
         if (screenState !== "off") screenAction("stop");
@@ -350,7 +433,12 @@ QtObject {
         onTriggered: store.pollUsb()
     }
     readonly property Timer screenPoll: Timer {
-        interval: 3000; repeat: true; running: store.active && store.apiUp; onTriggered: store.pollScreen()
+        interval: 3000; repeat: true; running: store.active && store.apiUp
+        onTriggered: { store.pollScreen(); if (store.inspectedKey === "screen") store.loadRecent(); }
+    }
+    readonly property Timer revealPoll: Timer {
+        interval: 2000; repeat: true; running: store.active && store.apiUp && store.hasUnrevealed
+        onTriggered: store.loadRecent()
     }
     readonly property Timer scenesPoll: Timer {
         interval: 15000; repeat: true; running: store.active && store.apiUp

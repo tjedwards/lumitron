@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -212,6 +213,16 @@ class HomePaths(Paths):
     @property
     def cache_dir(self) -> Path:
         return self.home / ".cache" / "lumitron"
+
+    @property
+    def data_dir(self) -> Path:
+        if self._home is None:
+            xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+            if xdg:
+                p = Path(xdg)
+                if p.is_absolute():
+                    return p / "lumitron"
+        return self.home / ".local" / "share" / "lumitron"
 
 
 class NullLan(LanDiscovery):

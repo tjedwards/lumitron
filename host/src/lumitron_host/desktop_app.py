@@ -163,6 +163,16 @@ class InProcessTrayActions:
     def restart_panel(self) -> None:
         self.dt.submit(lambda: self.dt.daemon.restart_panel_usb())
 
+    def can_grab(self) -> bool:
+        daemon = self.dt.daemon
+        if daemon is None or self.dt.finished.is_set():
+            return False
+        fn = getattr(daemon, "can_grab_screen", None)
+        return bool(fn()) if callable(fn) else False
+
+    def grab_image(self) -> None:
+        self.dt.submit(lambda: self.dt.daemon.grab_recent_image())
+
 
 RESTART_FLAG = "--restart-wait"   # keep in step with packaging/windows/lumitron_app.RESTART_FLAG
 
@@ -229,7 +239,33 @@ def default_daemon_factory() -> Any:
     return LGC6Daemon(AppConfig.load())
 
 
-def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daemon_factory) -> int:
+def schedule_open_path(dt: DaemonThread, open_path: str, timeout_s: float = 10.0) -> Any:
+    """First start with a file argument: wait for HTTP + first panel discovery (up to timeout_s), then open."""
+
+    async def _open() -> None:
+        daemon = dt.daemon
+        if daemon is None:
+            return
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if daemon._stop_event.is_set():
+                return
+            ctl = getattr(daemon, "lumitron", None)
+            if (getattr(daemon, "_http_server", None) is not None
+                    and ctl is not None and ctl.host is not None and ctl.pong is not None):
+                break
+            await asyncio.sleep(0.1)
+        if not daemon._stop_event.is_set():
+            await daemon.open_image({"path": open_path, "notify": True})
+
+    return dt.submit(_open)
+
+
+def run(
+    argv: list[str] | None = None,
+    factory: Callable[[], Any] = default_daemon_factory,
+    open_path: str | None = None,
+) -> int:
     """Tray + in-process daemon until the daemon stops. Needs PySide6 (the ``ui`` extra)."""
     from . import oslayer
 
@@ -320,7 +356,10 @@ def run(argv: list[str] | None = None, factory: Callable[[], Any] = default_daem
         notifier.set_fallback(balloon)
     tray.show()
     tray_shown.set()
-    open_manager_if_unpaired(dt, actions)
+    if open_path is not None:
+        schedule_open_path(dt, open_path)
+    else:
+        open_manager_if_unpaired(dt, actions)
 
     def poll() -> None:
         if dt.should_quit():

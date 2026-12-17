@@ -126,6 +126,9 @@ class PySideLoads(unittest.TestCase):
     def test_manager(self) -> None:
         self._check("manager", ["--api", f"http://127.0.0.1:{_closed_port()}", "--tab", "settings"])
 
+    def test_manager_screen_inspector(self) -> None:
+        self._check("manager", ["--api", f"http://127.0.0.1:{_closed_port()}", "--tab", "scenes", "--scene", "screen"])
+
     def test_corner_hud(self) -> None:
         self._check("corner", ["--port", str(_closed_port())])
 

@@ -22,7 +22,8 @@ from .lumitron_config import (
     LUMITRON_CONFIG_PATH, ConfigStore, ConfigUnreadable, LumitronFile, PcSettings, load_lumitron_file,
 )
 from .lumitron_rules import (
-    BLANK_SCENE, RELEASE_FOR_S, SCREEN_ACTIVE_STATES, Inputs, Intent, LeaseKeeper, PreviewLease, resolve,
+    BLANK_SCENE, LOCK_IDLE_PRESENCE, RELEASE_FOR_S, SCREEN_ACTIVE_STATES, Inputs, Intent, LeaseKeeper, PreviewLease,
+    resolve,
 )
 from .lumitron_state import (
     REPORTED_KEYS, STATE_PATH, LumitronApiMixin, load_state_cache, migrate_legacy_files, save_state_cache,
@@ -138,6 +139,20 @@ class LumitronController(LumitronApiMixin):
         if self.pc.still_hold_s > 0:
             self.still_until = time.monotonic() + self.pc.still_hold_s
             self.kick()
+
+    def hold_screen_still(self, stop_mirror_sync: Callable[[], None] | None = None) -> float:
+        """Synchronously hold the screen scene for a loaded image and end any live mirror state
+        with no await in between (so the control loop never sees 'mirror off, no hold' and blinks)."""
+        hold = float(self.pc.still_hold_s) if self.pc.still_hold_s > 0 else 600.0
+        self.still_until = time.monotonic() + hold
+        if stop_mirror_sync is not None:
+            stop_mirror_sync()
+        self.kick()
+        return self.still_until
+
+    def request_fresh_poll(self) -> None:
+        self._next_poll = 0.0
+        self.kick()
 
     def force_push(self) -> None:
         self._force_push = True
@@ -565,7 +580,7 @@ class LumitronController(LumitronApiMixin):
     def current_inputs(self) -> Inputs:
         inp = self.get_inputs()
         still = time.monotonic() < self.still_until
-        if inp.screen_state in SCREEN_ACTIVE_STATES:
+        if inp.screen_state in SCREEN_ACTIVE_STATES or inp.presence in LOCK_IDLE_PRESENCE:
             self.still_until = 0.0
             still = False
         return Inputs(inp.presence, inp.screen_state, inp.screen_paused, still, inp.away)

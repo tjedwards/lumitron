@@ -285,6 +285,10 @@ class Paths(ABC):
         return self.cache_dir
 
     @property
+    def data_dir(self) -> Path:
+        return self.state_dir
+
+    @property
     def log_dir(self) -> Path:
         return self.cache_dir
 

@@ -60,10 +60,12 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 
 [Tasks]
 Name: "startup"; Description: "Start Lumitron when I sign in"; Flags: checkedonce
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: checkedonce
 
 [Icons]
 ; AppUserModelID: toasts (and their "Update now" button) are attributed to this shortcut's app.
 Name: "{userprograms}\Lumitron"; Filename: "{app}\Lumitron.exe"; AppUserModelID: "Lumitron.App"
+Name: "{userdesktop}\Lumitron"; Filename: "{app}\Lumitron.exe"; AppUserModelID: "Lumitron.App"; Tasks: desktopicon
 
 [Registry]
 ; Same value the tray's "Start at login" writes (oslayer.windows.adapters.RegistryRunAutostart): quoted path.
@@ -75,6 +77,12 @@ Root: HKCU; Subkey: "Software\Classes\lumitron\DefaultIcon"; ValueType: string; 
 Root: HKCU; Subkey: "Software\Classes\lumitron\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Lumitron.exe"" share open ""%1"""
 ; Written by the app at start (toast attribution); removed with it.
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Lumitron.App"; Flags: uninsdeletekey dontcreatekey
+; Open with -> Lumitron for .png (per-user; never becomes the default .png handler; never deletes .png or OpenWithProgids)
+Root: HKCU; Subkey: "Software\Classes\Lumitron.Image"; ValueType: string; ValueName: ""; ValueData: "Lumitron image"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Lumitron.Image\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\Lumitron.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\Lumitron.Image\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Lumitron"
+Root: HKCU; Subkey: "Software\Classes\Lumitron.Image\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Lumitron.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\.png\OpenWithProgids"; ValueType: none; ValueName: "Lumitron.Image"; Flags: uninsdeletevalue
 
 [Run]
 ; First (interactive) install: a "Launch Lumitron" checkbox on the last page.

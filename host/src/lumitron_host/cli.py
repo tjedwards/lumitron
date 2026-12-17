@@ -322,6 +322,11 @@ def _run_lumitron_via_daemon(cfg: AppConfig, args: argparse.Namespace, cmd: str)
             res = _daemon_lumitron_call(cfg, "POST", "/lumitron/dim", {"level": level, "for_s": args.for_s})
             done = f"Manual dim {round(level * 100)}% ({_fmt_duration(args.for_s)}); `lumitron lumitron dim auto` releases it."
     elif cmd == "ui":
+        file_arg = getattr(args, "file", None)
+        if file_arg:
+            from . import image_cmd
+
+            return image_cmd.open_file(cfg, file_arg, notify=True)
         allow = getattr(oslayer.current(), "allow_foreground", None)
         if allow is not None:
             allow()
@@ -387,6 +392,10 @@ async def _run_lumitron(cfg: AppConfig, args: argparse.Namespace) -> int:
 
     view = _daemon_lumitron(cfg)
     if cmd in ("play", "dim", "ui"):
+        if cmd == "ui" and getattr(args, "file", None):
+            from . import image_cmd
+
+            return image_cmd.open_file(cfg, args.file, notify=True)
         via = view is not None and (view.get("enabled") or cmd == "ui") and not (cmd == "play" and args.for_s)
         rc = _run_lumitron_via_daemon(cfg, args, cmd) if via else None
         if rc is not None:
@@ -796,7 +805,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     b_play.add_argument("scene")
     b_play.add_argument("--for", dest="for_s", type=_duration, help="Play once as a lease of this length (90, 15m, 1h) straight on the panel, not saved")
-    bsub.add_parser("ui", help="Open (or raise) the Lumitron Manager window")
+    b_ui = bsub.add_parser("ui", help="Open (or raise) the Lumitron Manager window, or open a PNG on the panel")
+    b_ui.add_argument("file", nargs="?", help="Optional .png image to show on the panel")
     b_dim = bsub.add_parser("dim", help="Manual dim in percent, or 'auto' to release it")
     b_dim.add_argument("level", help="0..100 (%%) or auto")
     b_dim.add_argument("--for", dest="for_s", type=_duration, help="How long: 90, 15m, 1h (default: until auto)")
@@ -813,6 +823,9 @@ def build_parser() -> argparse.ArgumentParser:
     from . import share_cmd
 
     share_cmd.add_parser(sub)
+    from . import image_cmd
+
+    image_cmd.add_parser(sub)
     from . import setup_cmd
 
     setup_cmd.add_parser(sub)
@@ -890,6 +903,10 @@ def main(argv: list[str] | None = None) -> int:
             from . import share_cmd
 
             return share_cmd.run(cfg, args)
+        if args.command == "image":
+            from . import image_cmd
+
+            return image_cmd.run(cfg, args)
         if args.command == "pair":
             return asyncio.run(_run_pair(cfg))
         if args.command == "status":

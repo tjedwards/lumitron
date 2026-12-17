@@ -51,6 +51,13 @@ class WindowsPaths(Paths):
         return self._env_dir("LOCALAPPDATA", "AppData", "Local") / APP
 
     @property
+    def data_dir(self) -> Path:
+        pd = _platformdirs()
+        if pd is not None:
+            return Path(pd.user_data_dir(APP, appauthor=False, roaming=False))
+        return self._env_dir("LOCALAPPDATA", "AppData", "Local") / APP
+
+    @property
     def log_dir(self) -> Path:
         pd = _platformdirs()
         if pd is not None:

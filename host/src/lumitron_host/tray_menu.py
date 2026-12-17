@@ -69,6 +69,7 @@ class TrayMenu:
         self.actions = actions
         self.autostart = autostart
         self._corner: str | None = None
+        self._can_grab: bool = False
         self.items: list[MenuItem] = self._build()
 
     def refresh(self) -> None:
@@ -77,9 +78,24 @@ class TrayMenu:
         except Exception as e:  # noqa: BLE001
             logger.debug("Tray: reading the corner failed: %s", e)
             self._corner = None
+        can_grab = getattr(self.actions, "can_grab", None)
+        if callable(can_grab):
+            try:
+                self._can_grab = bool(can_grab())
+            except Exception as e:  # noqa: BLE001
+                logger.debug("Tray: reading can_grab failed: %s", e)
+                self._can_grab = False
+        else:
+            self._can_grab = False
 
     def _build(self) -> list[MenuItem]:
         items = [MenuItem("Open Lumitron", on_trigger=lambda _c: self.actions.open_manager())]
+        if callable(getattr(self.actions, "grab_image", None)):
+            items.append(MenuItem(
+                "Save image",
+                enabled=lambda: self._can_grab,
+                on_trigger=lambda _c: self.actions.grab_image(),
+            ))
         corner = MenuItem("Hot corner", enabled=lambda: self._corner is not None)
         for value, label in CORNER_CHOICES:
             corner.children.append(MenuItem(
@@ -261,6 +277,17 @@ class HttpTrayActions:
 
     def restart_panel(self) -> None:
         self._fire("POST", "/panel-restart", {}, {"X-Lumitron": "panel-restart"})
+
+    def can_grab(self) -> bool:
+        try:
+            data = self.request("GET", "/screen", timeout=1.5)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Tray: GET /screen failed: %s", e)
+            return False
+        return bool(data.get("can_grab")) if isinstance(data, dict) else False
+
+    def grab_image(self) -> None:
+        self._fire("POST", "/lumitron/recent/grab", {}, {"X-Lumitron": "recent"})
 
     def alive(self) -> bool:
         try:

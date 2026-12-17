@@ -31,6 +31,7 @@ shares it. ``{"cmd": "scope", "hosts": [ip, ...] | null}`` limits streaming to t
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import random
@@ -61,6 +62,8 @@ FLAG_END = 1
 FLAG_FULL = 2
 SETTLE_S = 0.5              # one full refresh this long after the last change
 STILL_RESENDS_S = (0.15, 0.5)
+SHOW_PROBE_INTERVAL_S = 0.15
+SHOW_READY_TIMEOUT_S = 4.0
 PEER_TTL_S = 20.0
 PROBE_INTERVAL_S = 3.0
 SWEEP_INTERVAL_S = 6.0
@@ -572,6 +575,7 @@ class MirrorCore:
         self.last_crop: tuple[int, int, int, int] | None = None
         self._log_next_crop = False
         self.still_resends: list[float] = []
+        self._pending_show: dict | None = None
         self.snapshot: dict[str, bytes | None] = {}
         self.grid: tuple[float, float, float, float] | None = None   # pitch, phase x/y (stream px), score
         self._grid_key = None
@@ -633,6 +637,8 @@ class MirrorCore:
                 log(f"command error: {e!r}")
 
     def _allowed(self, ip: str) -> bool:
+        if self._pending_show is not None and ip == self._pending_show["host"]:
+            return True
         return self.scope is None or ip in self.scope or ip == "127.0.0.1"
 
     def _set_scope(self, hosts) -> None:
@@ -679,10 +685,71 @@ class MirrorCore:
             self.capture_stop()
         elif cmd == "dump":
             self._dump(str(msg.get("path", "/tmp/lumitron-screen-dump.ppm")))
+        elif cmd == "grab":
+            self._cmd_grab(msg)
+        elif cmd == "show":
+            self._cmd_show(msg)
         elif cmd == "scope":
             self._set_scope(msg.get("hosts"))
         elif cmd == "quit":
             self.quit()
+
+    def _probe_one(self, ip: str) -> None:
+        try:
+            self.sock.sendto(b"BPING\n", (ip, self.port))
+        except OSError:
+            pass
+
+    def _cancel_pending_show(self, error: str = "cancelled") -> None:
+        if self._pending_show is not None:
+            ps = self._pending_show
+            self._pending_show = None
+            emit("shown", id=ps["id"], ok=False, error=error)
+
+    def _cmd_grab(self, msg: dict) -> None:
+        req_id = msg.get("id")
+        host = str(msg.get("host") or "").strip()
+        p = self.peers.get(host) if host else None
+        if p is None or p.prev is None:
+            emit("grab", id=req_id, ok=False)
+            return
+        emit("grab", id=req_id, ok=True, cols=p.cols, rows=p.rows,
+             rgb=base64.b64encode(p.prev).decode("ascii"))
+
+    def _cmd_show(self, msg: dict) -> None:
+        req_id = msg.get("id")
+        host = str(msg.get("host") or "").strip()
+        try:
+            cols, rows = int(msg["cols"]), int(msg["rows"])
+            rgb = base64.b64decode(str(msg["rgb"]))
+        except Exception as e:
+            emit("shown", id=req_id, ok=False, error=f"bad show payload: {e}")
+            return
+        if not host or not (1 <= cols <= 64 and 1 <= rows <= 64) or len(rgb) != cols * rows * 3:
+            emit("shown", id=req_id, ok=False, error="bad show dimensions or RGB length")
+            return
+        self.capture_stop()
+        self._cancel_pending_show("superseded")
+        p = self.peers.get(host)
+        if p is None:
+            p = self.peers[host] = Peer(host, cols, rows, -1)
+        else:
+            p.cols, p.rows = cols, rows
+        p.prev = rgb
+        p.need_full = True
+        p.settled = True
+        self.mode = "still"
+        self.still_resends = []
+        now = time.monotonic()
+        self._pending_show = {
+            "id": req_id,
+            "host": host,
+            "cols": cols,
+            "rows": rows,
+            "deadline": now + SHOW_READY_TIMEOUT_S,
+            "next_probe": now + SHOW_PROBE_INTERVAL_S,
+        }
+        self._probe_one(host)
 
     def _check_geometry(self) -> None:
         """
@@ -709,6 +776,7 @@ class MirrorCore:
 
     def _set_mode(self, mode: str) -> None:
         log(f"mode {self.mode} -> {mode} | rect={self.rect} last_crop={self.last_crop}")
+        self._cancel_pending_show("mode changed")
         self._log_next_crop = True
         now = time.monotonic()
         if mode == "still":
@@ -913,6 +981,16 @@ class MirrorCore:
 
     def _tick(self) -> bool:
         now = time.monotonic()
+        if self._pending_show is not None:
+            ps = self._pending_show
+            if now >= ps["deadline"]:
+                self._pending_show = None
+                self.mode = "idle"
+                emit("shown", id=ps["id"], ok=False, error="panel did not answer screen probe")
+            elif now >= ps["next_probe"]:
+                ps["next_probe"] = now + SHOW_PROBE_INTERVAL_S
+                self._probe_one(ps["host"])
+
         if self.capture_state == "started":
             self._pull_frame()
 
@@ -930,8 +1008,11 @@ class MirrorCore:
                     emit("still_done")
 
         # Held image keeper: a rebooted / returning panel gets the last image back
+        pending_host = self._pending_show["host"] if self._pending_show is not None else None
         if self.mode in ("idle", "still"):
             for p in self.peers.values():
+                if p.ip == pending_host:
+                    continue
                 if p.alive and p.need_full and p.prev is not None:
                     self._send(p, encode(None, p.prev, p.cols, p.rows, p.seq, force_full=True))
                     p.need_full = False
@@ -959,7 +1040,33 @@ class MirrorCore:
             if not self._allowed(ip):
                 continue
             p = self.peers.get(ip)
-            if p is None:
+            now = time.monotonic()
+            if self._pending_show is not None and ip == self._pending_show["host"]:
+                ps = self._pending_show
+                self._pending_show = None
+                if p is None:
+                    p = self.peers[ip] = Peer(ip, cols, rows, boot)
+                if (cols, rows) != (ps["cols"], ps["rows"]):
+                    p.cols, p.rows, p.boot = cols, rows, boot
+                    p.prev = None
+                    p.alive = True
+                    p.last_seen = now
+                    self.mode = "idle"
+                    emit("shown", id=ps["id"], ok=False,
+                         error=f"panel size {cols}x{rows} does not match {ps['cols']}x{ps['rows']}")
+                    changed = True
+                else:
+                    p.boot = boot
+                    p.alive = True
+                    p.last_seen = now
+                    p.need_full = False
+                    if p.prev is not None:
+                        self._send(p, encode(None, p.prev, p.cols, p.rows, p.seq, force_full=True))
+                    self.still_resends = [now + d for d in STILL_RESENDS_S]
+                    self.mode = "still"
+                    emit("shown", id=ps["id"], ok=True, boot=boot)
+                    changed = True
+            elif p is None:
                 p = self.peers[ip] = Peer(ip, cols, rows, boot)
                 log(f"panel discovered: {ip} {cols}x{rows}")
                 changed = True
@@ -972,7 +1079,7 @@ class MirrorCore:
                     changed = True
                     log(f"panel {ip} rebooted/returned; resending image")
                 p.alive = True
-                p.last_seen = time.monotonic()
+                p.last_seen = now
             if changed:
                 self._rendered_key = None
         if changed:

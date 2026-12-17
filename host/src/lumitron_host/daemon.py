@@ -18,8 +18,12 @@ REOPEN_WINDOW_S = 120.0   # a "reopen the Manager" marker older than this (a cra
 SYSTEMD_UNIT = "lumitron.service"   # the Linux user unit (cli.SERVICE_NAME); tray "Restart Lumitron" restarts it
 from .audio_sinks import merge_sinks_with_config
 from .lumitron import LumitronController, LumitronSuspended, Inputs
+from .lumitron_rules import LOCK_IDLE_PRESENCE
 from .lumitron_config import ConfigUnreadable
 from .config import AppConfig, corner_choice
+from . import imagefile as img
+from . import image_ops
+from .recent import RecentStore, clamp_keep, default_save_dir, is_valid_id
 from . import ui
 from .oslayer.base import DelayLock, DisplayStateEvents, IdleMonitor, KeepAwake, PowerEvents, ScreenLockMonitor
 from .screen import ScreenMirror
@@ -52,6 +56,12 @@ _SIDE_EFFECT_GET_PATHS = frozenset({
 _CONFIG_WRITE_KEYS = frozenset({
     "dim_percent", "normal_brightness", "idle_screen_off_s", "keep_awake", "corner", "screen_dismiss_hud",
 })
+# Routes guarded with X-Lumitron + no Origin on EVERY method (including GET, which exposes local file:// URLs).
+_CSRF_ALL_METHODS_PATHS = frozenset({
+    "/lumitron/recent", "/lumitron/recent/grab", "/lumitron/images/open", "/lumitron/images/save",
+})
+REVEAL_HOLD_S = 3.0
+REVEAL_POLL_TIMEOUT_S = 6.0
 
 
 def _is_state_changing_request(method: str, path: str, query: dict[str, list[str]]) -> bool:
@@ -77,7 +87,7 @@ def _csrf_problem(method: str, path: str, query: dict[str, list[str]], headers: 
     (QML XMLHttpRequest, Python urllib, PowerShell) send ``X-Lumitron`` and do not send ``Origin``.
     Read-only GET/HEAD routes stay open.
     """
-    if not _is_state_changing_request(method, path, query):
+    if not _is_state_changing_request(method, path, query) and path not in _CSRF_ALL_METHODS_PATHS:
         return None
     if "origin" in headers:
         return "cross-origin requests are not allowed"
@@ -158,6 +168,9 @@ class LGC6Daemon:
             on_select_start=self._on_screen_select_start,
             notify=self._send_desktop_notification,
         )
+        self.recent_store = RecentStore(self.os.paths.data_dir, keep=cfg.screen.recent_keep)
+        self._ui_focus: dict[str, Any] = {"seq": 0, "tab": None, "scene": None, "toast": None}
+        self._reveal_tasks: set[asyncio.Task[None]] = set()
         self.lumitron = LumitronController(self._lumitron_inputs)
         self.panel_updates = PanelUpdateSource(self.lumitron)
         self.update_notifier = UpdateNotifier(self.notifier)
@@ -705,6 +718,8 @@ class LGC6Daemon:
         if getattr(self, "_idle_since", None) is None:
             self._idle_since = time.monotonic()
         self._update_away_timestamp()
+        if getattr(self, "lumitron", None) is not None:
+            self.lumitron.kick()
         if not self.screen_locked and not self.corner_parked and not self.suspending and not self.panel_off_by_daemon:
             await self._turn_panel_off("idle")
 
@@ -1495,6 +1510,30 @@ class LGC6Daemon:
                         screen_state = await sm.commit(action)
                         if action == "still" and was_selecting and sm.state == "off":
                             self.lumitron.note_screen_still()
+                            if self.cfg.screen.save_on_click and self.lumitron.host:
+                                asyncio.create_task(self._capture_recent_after_still(self.lumitron.host))
+                    elif action == "config":
+                        save_on_click = data.get("save_on_click") if "save_on_click" in data else None
+                        recent_keep = data.get("recent_keep") if "recent_keep" in data else None
+                        if save_on_click is not None and not isinstance(save_on_click, bool):
+                            status = HTTP_STATUS[400]
+                            body = (json.dumps({"error": "save_on_click must be a boolean"}) + "\n").encode("utf-8")
+                            ctype = "application/json"
+                            screen_state = None
+                        else:
+                            if recent_keep is not None:
+                                if isinstance(recent_keep, bool) or not isinstance(recent_keep, int):
+                                    status = HTTP_STATUS[400]
+                                    body = (json.dumps({"error": "recent_keep must be an integer 1..5"}) + "\n").encode("utf-8")
+                                    ctype = "application/json"
+                                    screen_state = None
+                                else:
+                                    sm.set_recent_config(save_on_click=save_on_click, recent_keep=recent_keep)
+                                    self.recent_store.set_keep(self.cfg.screen.recent_keep)
+                                    screen_state = sm.get_state()
+                            else:
+                                sm.set_recent_config(save_on_click=save_on_click)
+                                screen_state = sm.get_state()
                     elif action == "cancel":
                         screen_state = await sm.cancel()
                     elif action == "stop":
@@ -1509,7 +1548,9 @@ class LGC6Daemon:
                         screen_state = sm.get_state()
                     if sm.take_save_flag():
                         self.cfg.save()
-                    body = (json.dumps(screen_state) + "\n").encode("utf-8")
+                    if screen_state is not None:
+                        screen_state = {**screen_state, "can_grab": self.can_grab_screen()}
+                        body = (json.dumps(screen_state) + "\n").encode("utf-8")
                 except Exception as e:
                     logger.exception("/screen handler failed")
                     status = "500 Internal Server Error"
@@ -1557,7 +1598,7 @@ class LGC6Daemon:
                     "audio": audio_state,
                     "bluetooth": bt_state,
                     "mouse": self.mouse_tracker.get_state(),
-                    "screen": self.screen_mirror.get_state(),
+                    "screen": {**self.screen_mirror.get_state(), "can_grab": self.can_grab_screen()},
                     "lumitron": self.lumitron.get_state(),
                     "updates": self._updates_summary(),
                     "platform": self.os.name,
@@ -1675,6 +1716,8 @@ class LGC6Daemon:
             "/lumitron/settings": ("PUT",), "/lumitron/orientation-preview": ("POST",),
             "/lumitron/overlay/clock": ("PUT",), "/lumitron/share": ("POST",),
             "/lumitron/update": ("GET", "POST"),
+            "/lumitron/recent": ("GET", "DELETE"), "/lumitron/recent/grab": ("POST",),
+            "/lumitron/images/open": ("POST",), "/lumitron/images/save": ("POST",),
         }
         if path not in routes:
             return 404, {"error": f"no such endpoint {path}"}
@@ -1683,7 +1726,29 @@ class LGC6Daemon:
         try:
             if path == "/lumitron/state":
                 hs = getattr(self, "host_updates", None)
-                return 200, {**b.get_state(), "host_update": hs.status() if hs is not None else {"enabled": False}}
+                focus = getattr(self, "_ui_focus", {"seq": 0, "tab": None, "scene": None, "toast": None})
+                return 200, {
+                    **b.get_state(),
+                    "host_update": hs.status() if hs is not None else {"enabled": False},
+                    "ui_focus": dict(focus),
+                }
+            if path == "/lumitron/recent":
+                if method == "GET":
+                    return 200, await asyncio.to_thread(self._get_recent_store().list_view, default_save_dir())
+                item_id = data.get("id")
+                if not is_valid_id(item_id):
+                    return 400, {"error": 'DELETE {"id": "<recent-id>"}'}
+                removed = await asyncio.to_thread(self._get_recent_store().remove, item_id)
+                if not removed:
+                    return 404, {"error": "recent image not found"}
+                view = await asyncio.to_thread(self._get_recent_store().list_view, default_save_dir())
+                return 200, {"ok": True, **view}
+            if path == "/lumitron/recent/grab":
+                return await self.grab_recent_image()
+            if path == "/lumitron/images/open":
+                return await self.open_image(data)
+            if path == "/lumitron/images/save":
+                return await self.save_recent_image(data)
             if path == "/lumitron/settings":
                 return await b.settings_put(data)
             if path == "/lumitron/overlay/clock":
@@ -1770,9 +1835,12 @@ class LGC6Daemon:
                 return 200, b.get_state()
             if path == "/lumitron/ui":
                 tab = data.get("tab")
+                scene = data.get("scene")
                 if tab is not None and tab not in ("scenes", "settings"):
                     return 400, {"error": "tab must be 'scenes' or 'settings'"}
-                return await self._open_lumitron_ui(tab=tab)
+                if scene is not None and (not isinstance(scene, str) or not scene.strip()):
+                    return 400, {"error": "scene must be a non-empty string"}
+                return await self._open_lumitron_ui(tab=tab, scene=scene)
         except LumitronSuspended as e:
             return 503, {"error": f"panel I/O refused while suspended ({e})"}
         except ConfigUnreadable as e:
@@ -1783,10 +1851,259 @@ class LGC6Daemon:
             logger.exception("%s %s failed", method, path)
             return 500, {"error": str(e) or e.__class__.__name__}
 
-    async def _open_lumitron_ui(self, tab: str | None = None) -> tuple[int, dict[str, Any]]:
+    def _get_recent_store(self) -> RecentStore:
+        store = getattr(self, "recent_store", None)
+        if store is None:
+            layer = getattr(self, "os", None) or oslayer.current()
+            keep = getattr(getattr(self, "cfg", None), "screen", None)
+            store = self.recent_store = RecentStore(layer.paths.data_dir, keep=getattr(keep, "recent_keep", 5))
+        return store
+
+    def can_grab_screen(self) -> bool:
+        """True when the paired panel holds the screen scene lease and the mirror can grab its frame."""
+        ctl = getattr(self, "lumitron", None)
+        sm = getattr(self, "screen_mirror", None)
+        if ctl is None or sm is None:
+            return False
+        pc = getattr(ctl, "pc", None)
+        sc_scene = getattr(pc, "screen_scene", None)
+        if not sc_scene or getattr(ctl, "host", None) is None:
+            return False
+        if getattr(sm, "paused", False) or getattr(sm, "state", "off") in ("starting", "selecting"):
+            return False
+        keeper = getattr(ctl, "keeper", None)
+        sent = keeper.sent.get("scene") if keeper is not None else None
+        if sent is None or sent[0] != sc_scene:
+            return False
+        panel = getattr(ctl, "panel", None)
+        if not isinstance(panel, dict) or panel.get("scene") != sc_scene:
+            return False
+        return True
+
+    async def _capture_recent_after_still(self, host: str) -> None:
+        try:
+            grabbed = await self.screen_mirror.grab(host)
+            if grabbed is None:
+                logger.debug("Save on click: worker had no frame for %s", host)
+                return
+            cols, rows, rgb = grabbed
+            await asyncio.to_thread(self._get_recent_store().add, cols, rows, rgb, source="click")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Save on click failed: %s", e)
+
+    async def grab_recent_image(self) -> tuple[int, dict[str, Any]]:
+        if not self.can_grab_screen():
+            return 409, {"error": "the panel is not showing a screen mirror image right now"}
+        host = self.lumitron.host
+        assert host is not None
+        grabbed = await self.screen_mirror.grab(host)
+        if grabbed is None:
+            return 409, {"error": "no screen mirror frame is available to save"}
+        cols, rows, rgb = grabbed
+        item = await asyncio.to_thread(self._get_recent_store().add, cols, rows, rgb, source="save-now")
+        view = await asyncio.to_thread(self._get_recent_store().list_view, default_save_dir())
+        return 200, {"ok": True, "item": item, "recent": view}
+
+    async def save_recent_image(self, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        recent_id = data.get("recent_id")
+        dest = data.get("dest")
+        style = str(data.get("style") or "plain10x")
+        surprise = bool(data.get("surprise", False))
+        if not is_valid_id(recent_id):
+            return 400, {"error": "recent_id is required"}
+        if not isinstance(dest, str) or not dest.strip():
+            return 400, {"error": "dest is required"}
+        if style not in ("plain1x", "plain10x", "sendable"):
+            return 400, {"error": "style must be 'plain1x', 'plain10x', or 'sendable'"}
+        found = await asyncio.to_thread(self._get_recent_store().get_rgb, recent_id)
+        if found is None:
+            return 404, {"error": "recent image not found"}
+        item, rgb = found
+        try:
+            png_bytes = await asyncio.to_thread(
+                img.render_style, item["w"], item["h"], rgb, style, surprise=surprise
+            )
+            saved = await asyncio.to_thread(image_ops.save_png_atomic, dest, png_bytes)
+        except (img.ImageFileError, ValueError) as e:
+            return 400, {"error": str(e)}
+        except OSError as e:
+            return 500, {"error": f"could not save PNG: {e.strerror or e}"}
+        return 200, {"ok": True, "path": str(saved), "bytes": len(png_bytes)}
+
+    def _request_ui_focus(
+        self, tab: str | None = None, scene: str | None = None, toast: str | None = None
+    ) -> None:
+        cur = getattr(self, "_ui_focus", None)
+        seq = int(cur["seq"]) + 1 if isinstance(cur, dict) else 1
+        self._ui_focus = {"seq": seq, "tab": tab, "scene": scene, "toast": toast}
+
+    async def _report_open_error(self, notify: bool, err: str) -> None:
+        if not notify:
+            return
+        self._request_ui_focus(tab="scenes", scene="screen", toast=err)
+        try:
+            await self._open_lumitron_ui(tab="scenes", scene="screen", record_focus=False)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Raise Manager on image open error failed: %s", e)
+        await self._send_desktop_notification("Lumitron", err)
+
+    async def _watch_reveal(self, item_id: str, shown_at: float, still_until: float) -> None:
+        """Reveal a surprise item only after a fresh panel poll confirms the screen scene and the hold lasts 3 s."""
+        ctl = self.lumitron
+        sc_scene = ctl.pc.screen_scene
+        ctl.request_fresh_poll()
+        deadline = time.monotonic() + REVEAL_POLL_TIMEOUT_S
+        confirmed = False
+        while time.monotonic() < deadline:
+            if time.monotonic() >= ctl.still_until or ctl.suspended:
+                return
+            if (ctl._state_at > shown_at
+                    and ctl.panel.get("scene") == sc_scene
+                    and not ctl.panel.get("pending")):
+                confirmed = True
+                break
+            await asyncio.sleep(0.1)
+        if not confirmed:
+            return
+        if REVEAL_HOLD_S > 0:
+            await asyncio.sleep(REVEAL_HOLD_S)
+        if (time.monotonic() < ctl.still_until
+                and ctl.still_until >= still_until - 0.1
+                and not ctl.suspended
+                and ctl.panel.get("scene") == sc_scene
+                and not ctl.panel.get("pending")):
+            await asyncio.to_thread(self._get_recent_store().mark_revealed, item_id)
+
+    async def open_image(self, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """POST /lumitron/images/open {path | url | recent_id, notify?}."""
+        notify = bool(data.get("notify", False))
+
+        async def fail(code: int, msg: str) -> tuple[int, dict[str, Any]]:
+            await self._report_open_error(notify, msg)
+            return code, {"error": msg}
+
+        ctl = self.lumitron
+        if ctl.suspended:
+            return await fail(503, "the PC is suspending")
+        host, pong = ctl.host, ctl.pong
+        if host is None or pong is None:
+            return await fail(503, "no panel found yet")
+        if not ctl.pc.screen_scene:
+            return await fail(409, "screen scene is not configured on this panel")
+
+        sources = [k for k in ("path", "url", "recent_id") if data.get(k) is not None]
+        if len(sources) != 1:
+            return await fail(400, 'POST {"path": ...} | {"url": ...} | {"recent_id": ...}')
+        src_kind = sources[0]
+
+        from_recent = False
+        recent_item: dict[str, Any] | None = None
+        surprise = False
+        if src_kind == "recent_id":
+            rid = data.get("recent_id")
+            if not is_valid_id(rid):
+                return await fail(400, "invalid recent_id")
+            found = await asyncio.to_thread(self._get_recent_store().get_rgb, rid)
+            if found is None:
+                return await fail(404, "recent image not found")
+            recent_item, rgb = found
+            w, h = int(recent_item["w"]), int(recent_item["h"])
+            surprise = bool(recent_item.get("surprise", False))
+            from_recent = True
+        elif src_kind == "path":
+            try:
+                p = image_ops.resolve_local_path(data["path"])
+                dec = await asyncio.to_thread(img.read_png_file, p, target_size=(pong.cols, pong.rows))
+            except (img.ImageFileError, ValueError) as e:
+                return await fail(400, str(e))
+            w, h, rgb, surprise = dec.w, dec.h, dec.rgb, dec.surprise
+        else:
+            try:
+                raw_bytes = await asyncio.to_thread(image_ops.fetch_https_png, data["url"])
+                dec = await asyncio.to_thread(img.decode_png_bytes, raw_bytes, target_size=(pong.cols, pong.rows))
+            except (img.ImageFileError, ValueError) as e:
+                return await fail(400, str(e))
+            w, h, rgb, surprise = dec.w, dec.h, dec.rgb, dec.surprise
+
+        try:
+            fitted = img.fit_rgb(w, h, rgb, pong.cols, pong.rows)
+        except img.ImageFileError as e:
+            return await fail(400, str(e))
+
+        if self.get_presence_info()["presence"] in LOCK_IDLE_PRESENCE:
+            return await fail(409, "unlock first")
+
+        was_selecting = False
+
+        def _stop_mirror_sync() -> None:
+            nonlocal was_selecting
+            was_selecting, _ = self.screen_mirror.force_off_sync()
+
+        still_until = ctl.hold_screen_still(_stop_mirror_sync)
+        await self.screen_mirror.cleanup_after_force_off(was_selecting)
+
+        try:
+            shown = await self.screen_mirror.show(host, pong.cols, pong.rows, fitted)
+        except Exception as e:  # noqa: BLE001 - worker startup failure (e.g. missing system python3/numpy)
+            ctl.still_until = 0.0
+            ctl.kick()
+            return await fail(503, f"screen worker could not start: {e}")
+        if not shown.get("ok"):
+            ctl.still_until = 0.0
+            ctl.kick()
+            return await fail(502, str(shown.get("error") or "panel did not answer screen scene"))
+        shown_at = time.monotonic()
+
+        if not from_recent and (self.cfg.screen.save_on_click or surprise):
+            recent_item = await asyncio.to_thread(
+                self._get_recent_store().add,
+                pong.cols,
+                pong.rows,
+                fitted,
+                source="loaded",
+                surprise=surprise,
+                revealed=not surprise,
+            )
+
+        if recent_item is not None and not recent_item.get("revealed", True):
+            tasks = getattr(self, "_reveal_tasks", None)
+            if tasks is None:
+                tasks = self._reveal_tasks = set()
+            task = asyncio.create_task(self._watch_reveal(recent_item["id"], shown_at, still_until))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
+        if notify or not from_recent:
+            try:
+                await self._open_lumitron_ui(tab="scenes", scene="screen")
+            except Exception as e:  # noqa: BLE001
+                logger.debug("Raise Manager after image open failed: %s", e)
+
+        return 200, {
+            "ok": True,
+            "w": pong.cols,
+            "h": pong.rows,
+            "surprise": surprise,
+            "item": recent_item,
+        }
+
+    async def _open_lumitron_ui(
+        self, tab: str | None = None, scene: str | None = None, *, record_focus: bool = True
+    ) -> tuple[int, dict[str, Any]]:
         """Spawn the Lumitron Manager as a transient user unit (single instance), or raise it."""
         if not LUMITRON_UI_QML.exists():
             return 404, {"error": "the Lumitron Manager window is not installed yet", "path": str(LUMITRON_UI_QML)}
+        if record_focus:
+            if tab is not None or scene is not None:
+                self._request_ui_focus(tab=tab, scene=scene)
+            elif isinstance(getattr(self, "_ui_focus", None), dict):
+                self._ui_focus["toast"] = None
+
+        extra_args: list[str] = []
+        if tab:
+            extra_args += ["--tab", tab]
+        if scene:
+            extra_args += ["--scene", scene]
 
         async def run(*argv: str) -> tuple[int, str]:
             proc = await asyncio.create_subprocess_exec(
@@ -1797,23 +2114,30 @@ class LGC6Daemon:
 
         layer = getattr(self, "os", None) or oslayer.current()
         if layer.name != "linux":
-            return await self._open_lumitron_ui_process(tab)
+            return await self._open_lumitron_ui_process(tab, scene)
 
         rc, _ = await run("systemctl", "--user", "is-active", "--quiet", LUMITRON_UI_UNIT)
         if rc == 0:
             ok = await self.os.activate_window(LUMITRON_UI_CAPTION)
             return 200, {"ok": True, "action": "activated" if ok else "running", "unit": LUMITRON_UI_UNIT}
-        argv = ui.systemd_unit_argv(LUMITRON_UI_UNIT, "manager", ["--tab", tab] if tab else [])
+        argv = ui.systemd_unit_argv(LUMITRON_UI_UNIT, "manager", extra_args)
         rc, err = await run(*argv)
         if rc != 0:
             return 500, {"error": f"systemd-run failed: {err or rc}", "unit": LUMITRON_UI_UNIT}
         logger.info("Started the Lumitron Manager (%s)", LUMITRON_UI_UNIT)
         return 200, {"ok": True, "action": "spawned", "unit": LUMITRON_UI_UNIT}
 
-    async def _open_lumitron_ui_process(self, tab: str | None = None) -> tuple[int, dict[str, Any]]:
+    async def _open_lumitron_ui_process(
+        self, tab: str | None = None, scene: str | None = None
+    ) -> tuple[int, dict[str, Any]]:
         """No systemd (Windows): one Manager process owned by the daemon; raise it if it is still running."""
         if getattr(self, "_ui_lock", None) is None:
             self._ui_lock = asyncio.Lock()
+        extra_args: list[str] = []
+        if tab:
+            extra_args += ["--tab", tab]
+        if scene:
+            extra_args += ["--scene", scene]
         async with self._ui_lock:
             stop_ev = getattr(self, "_stop_event", None)
             if stop_ev is not None and stop_ev.is_set():
@@ -1822,7 +2146,7 @@ class LGC6Daemon:
             if proc is not None and proc.returncode is None:
                 ok = await self.os.activate_window(LUMITRON_UI_CAPTION, pid=proc.pid)
                 return 200, {"ok": True, "action": "activated" if ok else "running", "pid": proc.pid}
-            argv = ui.qml_argv("manager", ["--tab", tab] if tab else [])
+            argv = ui.qml_argv("manager", extra_args)
             try:
                 self._ui_proc = await asyncio.create_subprocess_exec(
                     *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
@@ -2005,6 +2329,8 @@ class LGC6Daemon:
         if getattr(self, "_update_task", None) is not None:
             self._update_task.cancel()
         await self.mouse_tracker.stop()
+        for task in list(getattr(self, "_reveal_tasks", ())):
+            task.cancel()
         await self.screen_mirror.shutdown()
         if self._idle_monitor:
             self._idle_monitor.stop()

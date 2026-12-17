@@ -13,6 +13,7 @@ Pill Pill.qml
 SceneInspector SceneInspector.qml
 SceneThumb SceneThumb.qml
 SceneTile SceneTile.qml
+ScreenRecentSection ScreenRecentSection.qml
 ScreenSelector ScreenSelector.qml
 SectionLabel SectionLabel.qml
 SegmentedChoice SegmentedChoice.qml

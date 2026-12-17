@@ -12,7 +12,7 @@ datas = collect_data_files("lumitron_host")      # QML, assets
 datas += copy_metadata("lumitron")               # importlib.metadata.version("lumitron") -> update checks
 binaries = []
 hiddenimports = ["lumitron_host.cli", "lumitron_host.ui.pyside_host", "lumitron_host.host_update",
-                 "lumitron_host.desktop_app", "PySide6.QtWidgets"]
+                 "lumitron_host.desktop_app", "lumitron_host.image_cmd", "PySide6.QtWidgets"]
 hiddenimports += collect_submodules("lumitron_host.oslayer.windows")
 # Toasts: windows-toasts sits on pywinrt (PEP 420 `winrt` namespace, .pyd extensions + runtime DLLs), all imported
 # lazily, so PyInstaller's analysis can't see them; mss is lazy too.

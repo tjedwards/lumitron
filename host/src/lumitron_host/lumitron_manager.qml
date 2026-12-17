@@ -30,6 +30,66 @@ ApplicationWindow {
         settingsTab.openSetup();
     }
     Connections { target: Store; function onNeedsPairingChanged() { win.offerSetup(); } }
+    Connections {
+        target: Store
+        function onFocusRequested(tabName, sceneName) {
+            win.tab = tabName === "settings" ? "settings" : "scenes";
+        }
+    }
+
+    DropArea {
+        id: dropArea
+        parent: Overlay.overlay
+        anchors.fill: parent
+        z: 180
+        onEntered: (drag) => {
+            if (drag.hasUrls) drag.accept();
+            else drag.accepted = false;
+        }
+        onDropped: (drop) => {
+            if (!drop.hasUrls || !drop.urls || drop.urls.length === 0) return;
+            var fileUrl = "";
+            var httpsUrl = "";
+            for (var i = 0; i < drop.urls.length; i++) {
+                var u = String(drop.urls[i]);
+                var low = u.toLowerCase();
+                if (!fileUrl && low.indexOf("file:") === 0) fileUrl = u;
+                else if (!httpsUrl && low.indexOf("https://") === 0) httpsUrl = u;
+            }
+            if (fileUrl) {
+                win.tab = "scenes";
+                Store.openImagePath(fileUrl);
+            } else if (httpsUrl) {
+                win.tab = "scenes";
+                Store.openImageUrl(httpsUrl);
+            } else {
+                Store.failed("Drop a .png file or an https:// image link");
+            }
+        }
+        Rectangle {
+            anchors.fill: parent
+            visible: dropArea.containsDrag
+            color: "#CC0B101A"
+            Rectangle {
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 80, 360); height: 120; radius: 14
+                color: Theme.card; border.color: Theme.accent; border.width: 2
+                ColumnLayout {
+                    anchors.centerIn: parent; spacing: 6
+                    Text {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: "Drop a Lumitron image"
+                        color: Theme.strong; font { pixelSize: 16; weight: Font.DemiBold }
+                    }
+                    Text {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: "Shows on your panel right away"
+                        color: Theme.dim; font.pixelSize: 12
+                    }
+                }
+            }
+        }
+    }
 
     Rectangle {      // error toast, bottom centre
         id: toast

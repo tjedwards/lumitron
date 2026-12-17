@@ -14,6 +14,7 @@ The heavy lifting (capture, resampling, UDP) happens in a worker process speakin
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -112,6 +113,9 @@ class ScreenMirror:
         self._overlay_watch: asyncio.Task[None] | None = None
         self._capture_waiter: asyncio.Future[dict[str, Any]] | None = None
         self._still_waiter: asyncio.Future[dict[str, Any]] | None = None
+        self._req_seq = 0
+        self._pending_grabs: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_shows: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._busy = asyncio.Lock()
 
         self.capture_state = "stopped"
@@ -212,12 +216,25 @@ class ScreenMirror:
             elif kind == "still_done":
                 if self.state == "off":
                     await self._send({"cmd": "capture_stop"})
+            elif kind == "grab":
+                fut = self._pending_grabs.pop(ev.get("id"), None)
+                if fut is not None and not fut.done():
+                    fut.set_result(ev)
+            elif kind == "shown":
+                fut = self._pending_shows.pop(ev.get("id"), None)
+                if fut is not None and not fut.done():
+                    fut.set_result(ev)
             elif kind == "log":
                 logger.info("screen worker: %s", ev.get("msg"))
         logger.info("Screen worker exited (rc=%s)", proc.returncode)
         self.capture_state = "stopped"
         if self._capture_waiter is not None and not self._capture_waiter.done():
             self._capture_waiter.set_result({"state": "failed", "error": "worker exited"})
+        for pending in (self._pending_grabs, self._pending_shows):
+            for fut in pending.values():
+                if not fut.done():
+                    fut.set_result({"ok": False, "error": "worker exited"})
+            pending.clear()
 
     async def _send(self, msg: dict[str, Any]) -> None:
         proc = self._worker
@@ -580,6 +597,81 @@ class ScreenMirror:
             self._save_cfg = True
         return self.get_state()
 
+    async def grab(self, host: str, timeout: float = 1.0) -> tuple[int, int, bytes] | None:
+        """Grab the last sRGB frame sent to ``host`` from the running worker (None if unavailable)."""
+        if not host or self._worker is None or self._worker.returncode is not None:
+            return None
+        self._req_seq += 1
+        req_id = self._req_seq
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending_grabs[req_id] = fut
+        await self._send({"cmd": "grab", "id": req_id, "host": host})
+        try:
+            ev = await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._pending_grabs.pop(req_id, None)
+            return None
+        if not ev.get("ok"):
+            return None
+        try:
+            cols, rows = int(ev["cols"]), int(ev["rows"])
+            rgb = base64.b64decode(str(ev["rgb"]))
+        except Exception:
+            return None
+        if len(rgb) != cols * rows * 3:
+            return None
+        return cols, rows, rgb
+
+    async def show(self, host: str, cols: int, rows: int, rgb: bytes, timeout: float = 5.0) -> dict[str, Any]:
+        """Push a panel-sized sRGB frame to ``host`` via the worker, waiting for BPONG S readiness."""
+        await self._ensure_worker()
+        await self._push_scope()
+        self._req_seq += 1
+        req_id = self._req_seq
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending_shows[req_id] = fut
+        await self._send({
+            "cmd": "show",
+            "id": req_id,
+            "host": host,
+            "cols": cols,
+            "rows": rows,
+            "rgb": base64.b64encode(rgb).decode("ascii"),
+        })
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._pending_shows.pop(req_id, None)
+            return {"ok": False, "error": "timed out waiting for the panel screen scene"}
+
+    def force_off_sync(self) -> tuple[bool, bool]:
+        """Synchronously set mirror state to 'off' without awaiting (for hold_screen_still handoff).
+        Returns ``(was_selecting, was_active)`` so the caller can tear down overlay/capture after."""
+        was_selecting = self.state == "selecting"
+        was_active = self.state != "off"
+        self._abort_starting()
+        self.state = "off"
+        return was_selecting, was_active
+
+    async def cleanup_after_force_off(self, was_selecting: bool) -> None:
+        if was_selecting:
+            await self._kill_overlay()
+            await self.restore_dim()
+
+    def set_recent_config(self, *, save_on_click: bool | None = None, recent_keep: int | None = None) -> bool:
+        changed = False
+        if save_on_click is not None and bool(save_on_click) != self.cfg.save_on_click:
+            self.cfg.save_on_click = bool(save_on_click)
+            changed = True
+        if recent_keep is not None:
+            k = max(1, min(5, int(recent_keep)))
+            if k != self.cfg.recent_keep:
+                self.cfg.recent_keep = k
+                changed = True
+        if changed:
+            self._save_cfg = True
+        return changed
+
     async def dump(self) -> dict[str, Any]:
         """Diagnostics: write the current captured frame (with the crop drawn) to DUMP_PATH."""
         DUMP_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -646,5 +738,7 @@ class ScreenMirror:
             "stats": self.stats,
             "grid": self.grid,
             "dismiss_hud_on_select": self.cfg.dismiss_hud_on_select,
+            "save_on_click": self.cfg.save_on_click,
+            "recent_keep": self.cfg.recent_keep,
             "ts": time.time(),
         }

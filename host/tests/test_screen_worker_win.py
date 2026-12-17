@@ -175,6 +175,77 @@ class WinWorkerTests(unittest.TestCase):
         self.w.step(0.0, 1e9, 1e9)
         self.assertFalse(self.w._running)
 
+    def test_grab_names_host_and_ignores_localhost(self):
+        import base64
+
+        self.announce(cols=4, rows=2, boot=7)
+        self.w.peers["127.0.0.1"].prev = bytes([1] * (4 * 2 * 3))
+        self.w.peers["192.0.2.50"] = self.sw.Peer("192.0.2.50", 4, 2, 9)
+        self.w.peers["192.0.2.50"].prev = bytes([9] * (4 * 2 * 3))
+
+        # Requesting the paired host returns its prev, not 127.0.0.1
+        self.events.clear()
+        self.cmd(cmd="grab", id=1, host="192.0.2.50")
+        ev, kw = self.events[-1]
+        self.assertEqual((ev, kw["id"], kw["ok"], kw["cols"], kw["rows"]), ("grab", 1, True, 4, 2))
+        self.assertEqual(base64.b64decode(kw["rgb"]), bytes([9] * (4 * 2 * 3)))
+
+        # Requesting an unknown host returns ok=False even though 127.0.0.1 has a prev
+        self.cmd(cmd="grab", id=2, host="192.0.2.99")
+        ev, kw = self.events[-1]
+        self.assertEqual((ev, kw["id"], kw["ok"]), ("grab", 2, False))
+
+    def test_show_probes_waits_for_bpong_sends_resends_and_stops_capture(self):
+        import base64
+        import time
+
+        # Start capture first to confirm show stops it
+        self.cmd(cmd="capture_start")
+        self.assertEqual(self.w.capture_state, "started")
+        rgb = bytes((10, 20, 30)) * (4 * 2)
+        self.events.clear()
+        self.cmd(cmd="show", id=7, host="127.0.0.1", cols=4, rows=2, rgb=base64.b64encode(rgb).decode("ascii"))
+        self.assertEqual(self.w.capture_state, "stopped")
+
+        # Worker probed our fake panel socket with BPING before sending any frame
+        pkt, _ = self.panel.recvfrom(256)
+        self.assertEqual(pkt, b"BPING\n")
+        # Not shown yet (waiting for BPONG S)
+        self.assertFalse(any(ev == "shown" for ev, _ in self.events))
+
+        # Reply with BPONG S -> worker sends full frame + schedules resends + emits shown
+        self.panel.sendto(b"BPONG S 4 2 42\n", ("127.0.0.1", self.w.sock.getsockname()[1]))
+        deadline = time.monotonic() + 2.0
+        while not any(ev == "shown" for ev, _ in self.events) and time.monotonic() < deadline:
+            self.w._on_udp()
+        shown_ev = [kw for ev, kw in self.events if ev == "shown"][-1]
+        self.assertEqual(shown_ev, {"id": 7, "ok": True, "boot": 42})
+        frame = self.recv_frame(cols=4)
+        self.assertEqual(frame.tobytes(), rgb)
+        self.assertEqual(len(self.w.still_resends), len(self.sw.STILL_RESENDS_S))
+
+        # Boot-id change triggers resend of prev
+        self.panel.sendto(b"BPONG S 4 2 43\n", ("127.0.0.1", self.w.sock.getsockname()[1]))
+        deadline = time.monotonic() + 2.0
+        while self.w.peers["127.0.0.1"].boot != 43 and time.monotonic() < deadline:
+            self.w._on_udp()
+        self.w.still_resends.clear()
+        self.w._tick()
+        self.assertEqual(self.recv_frame(cols=4).tobytes(), rgb)
+
+    def test_show_timeout_emits_ok_false(self):
+        import base64
+
+        rgb = bytes((1, 2, 3)) * (4 * 2)
+        self.events.clear()
+        self.cmd(cmd="show", id=9, host="127.0.0.1", cols=4, rows=2, rgb=base64.b64encode(rgb).decode("ascii"))
+        # Force deadline expired
+        self.w._pending_show["deadline"] = 0.0
+        self.w._tick()
+        shown_ev = [kw for ev, kw in self.events if ev == "shown"][-1]
+        self.assertEqual(shown_ev["id"], 9)
+        self.assertFalse(shown_ev["ok"])
+
 
 @needs_numpy
 class SamplerTests(unittest.TestCase):

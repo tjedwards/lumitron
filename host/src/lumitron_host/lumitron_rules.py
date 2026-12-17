@@ -43,7 +43,7 @@ def resolve(
     scene: str | None = None
     dim: float | None = None
     why = ""
-    if pc.screen_scene and (screen_active(inp) or inp.still_active):
+    if pc.screen_scene and (screen_active(inp) or (inp.still_active and inp.presence not in LOCK_IDLE_PRESENCE)):
         scene = pc.screen_scene
         why = "screen mirror" + ("" if screen_active(inp) else " (held still)")
     elif inp.presence in LOCK_IDLE_PRESENCE:

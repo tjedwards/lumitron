@@ -163,6 +163,10 @@ class ScreenConfig:
     sampler: str = "linear"
     # Contrast steps about mid-grey, -8..+8 (Ctrl+wheel in the selector; saved on commit)
     contrast: int = 0
+    # Save every still capture (left-click in the selector) to the recent list
+    save_on_click: bool = False
+    # Number of recent captures kept on disk (1..5)
+    recent_keep: int = 5
     # Interpreter with PyGObject (Gst/GstVideo) + numpy for the capture worker
     python: str = "/usr/bin/python3"
 
@@ -319,6 +323,8 @@ class AppConfig:
                 undim_while_selecting=bool(sc.get("undim_while_selecting", cfg.screen.undim_while_selecting)),
                 sampler=sampler if sampler in ("linear", "detail", "sharp", "pixel", "outline") else "linear",
                 contrast=max(-8, min(8, int(sc.get("contrast", cfg.screen.contrast)))),
+                save_on_click=bool(sc.get("save_on_click", cfg.screen.save_on_click)),
+                recent_keep=max(1, min(5, int(sc.get("recent_keep", cfg.screen.recent_keep)))),
                 python=str(sc.get("python", cfg.screen.python)),
             )
 
@@ -435,6 +441,10 @@ undim_while_selecting = {b(self.screen.undim_while_selecting)}
 sampler = "{self.screen.sampler}"
 # Contrast steps about mid-grey, -8..+8 (Ctrl+wheel in the selector, or `lumitron screen contrast +1`)
 contrast = {self.screen.contrast}
+# Save every still capture (left-click in the selector) to the recent list
+save_on_click = {b(self.screen.save_on_click)}
+# Number of recent captures kept on disk (1..5)
+recent_keep = {max(1, min(5, int(self.screen.recent_keep)))}
 # Interpreter with PyGObject (Gst/GstVideo) + numpy for the capture worker
 python = "{self.screen.python}"
 

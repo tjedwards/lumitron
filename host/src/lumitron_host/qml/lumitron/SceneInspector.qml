@@ -108,6 +108,11 @@ Card {
                     }
                 }
 
+                ScreenRecentSection {
+                    visible: insp.entry.name === "screen"
+                    Layout.fillWidth: true
+                }
+
                 Repeater {       // per-scene brightness / HDR, relative to the global level (panel: scene x global)
                     model: [{ "key": "brightness", "label": "Brightness" }, { "key": "hdr", "label": "HDR" }]
                     BrightnessSlider {

@@ -9,6 +9,8 @@
     Lumitron.exe <cli args>            the `lumitron` CLI (never installs updates)
 """
 
+import json
+import os
 import sys
 import time
 
@@ -85,10 +87,66 @@ def _raise_running_app():
         pass
 
 
+def _notify_non_png(path):
+    """Best-effort toast when a non-PNG file is dropped onto Lumitron.exe."""
+    try:
+        import asyncio
+
+        from lumitron_host import oslayer
+
+        layer = oslayer.current()
+        prepare = getattr(layer, "prepare_app", None)
+        if prepare is not None:
+            prepare()
+        asyncio.run(layer.notifier().notify("Lumitron", "Lumitron opens .png images only"))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _forward_open_image(path, timeout_s=10.0):
+    """Forward a dropped/opened .png file to the running daemon (POST /lumitron/images/open)."""
+    import urllib.error
+    import urllib.request
+
+    try:
+        from lumitron_host.oslayer.windows.adapters import allow_foreground
+
+        allow_foreground()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from lumitron_host.config import AppConfig
+
+        port = AppConfig.load().corner.http_port
+    except Exception:  # noqa: BLE001
+        port = 49152
+    payload = json.dumps({"path": os.path.abspath(path), "notify": True}).encode("utf-8")
+    url = f"http://127.0.0.1:{port}/lumitron/images/open"
+    deadline = time.monotonic() + timeout_s
+    while True:
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json", "X-Lumitron": "open"},
+        )
+        try:
+            urllib.request.urlopen(req, timeout=5).close()
+            return True
+        except urllib.error.HTTPError:
+            # The daemon answered and handled notify=True itself; do not retry.
+            return True
+        except Exception:  # noqa: BLE001 - daemon may still be starting
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
+
+
 SELFCHECK_MODULES = (
     "serial", "serial.tools.list_ports", "serial.tools.list_ports_windows",   # "Set up panel over USB"
     "monitorcontrol", "monitorcontrol.vcp.vcp_windows",                       # DDC/CI brightness
     "lumitron_host.panel_usb", "lumitron_host.displays.ddc_enum", "lumitron_host.host_update",
+    "lumitron_host.imagefile", "lumitron_host.recent", "lumitron_host.image_ops", "lumitron_host.image_cmd",
     "windows_toasts", "mss",
 )
 
@@ -136,7 +194,15 @@ def main(argv=None):
     restarting = len(argv) > 1 and argv[1] == RESTART_FLAG   # tray "Restart Lumitron": the old copy is exiting
     if restarting:
         argv = [argv[0], *argv[2:]]
-    if len(argv) > 1 and argv[1:] != ["--debug"]:
+
+    # Drop onto Lumitron.exe / shortcut, or Windows "Open with": a single existing regular file path
+    open_path = None
+    if not restarting and len(argv) == 2 and not argv[1].startswith("-") and os.path.isfile(argv[1]):
+        if not argv[1].lower().endswith(".png"):
+            _notify_non_png(argv[1])
+            return 1
+        open_path = os.path.abspath(argv[1])
+    elif len(argv) > 1 and argv[1:] != ["--debug"]:
         from lumitron_host.cli import main as cli_main
         return cli_main(argv[1:])
 
@@ -148,18 +214,22 @@ def main(argv=None):
         handle, primary = _hold_app_mutex()
     if not primary:
         _release_mutex(handle)
-        _raise_running_app()
+        if open_path is not None:
+            _forward_open_image(open_path)
+        else:
+            _raise_running_app()
         return 0
-    from lumitron_host import host_update
-    try:
-        host_update.prune()
-        res = host_update.apply_pending_at_startup(is_primary=True)
-    except Exception:  # noqa: BLE001 - an update problem must never stop the app from starting
-        res = None
-    if res is not None and res.kind == "restarting":
-        # Exit at once. The mutex is released by the kernel when this process is gone (not before), which is
-        # what the installer waits for before it replaces files; it then relaunches us.
-        return 0
+    if open_path is None:
+        from lumitron_host import host_update
+        try:
+            host_update.prune()
+            res = host_update.apply_pending_at_startup(is_primary=True)
+        except Exception:  # noqa: BLE001 - an update problem must never stop the app from starting
+            res = None
+        if res is not None and res.kind == "restarting":
+            # Exit at once. The mutex is released by the kernel when this process is gone (not before), which is
+            # what the installer waits for before it replaces files; it then relaunches us.
+            return 0
     from lumitron_host import desktop_app
 
     # Returns when the daemon stops: tray Quit, an "Update now" that started the installer
@@ -167,6 +237,8 @@ def main(argv=None):
     # gone (the kernel releases it): closing it earlier would let the installer start replacing files while
     # interpreter shutdown still waits on worker threads (an update check can take 15 s).
     _HARD_EXIT[0] = True
+    if open_path is not None:
+        return desktop_app.run([], open_path=open_path)
     return desktop_app.run(argv[1:])
 
 
