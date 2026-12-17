@@ -388,6 +388,7 @@ async def run(ctx):
 
     def draw_hud(board, next_pid, mid, fw, fh, has_rail, has_rim, has_side, warn_h, crit_h):
         max_h = _max_height(board, fw, fh)
+        has_rail = has_rail and bool(ctx.param("hint", True))   # right column: next piece + stack height
         if has_rail:
             rc = cols - 1
             div_row = rows - 5

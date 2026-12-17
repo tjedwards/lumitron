@@ -640,6 +640,7 @@ async def run(ctx):
     ticks_diff = lumitron_run.ticks_diff
     last_ms = ctx.now_ms()
     sim_t = 0.0
+    sky_t = 0.0             # the day cycle's own clock ("sky_speed"); waves, clouds and meteors use sim_t
     sky_accum = SKY_REFRESH_S
     last_phase_opt = None
     st = None
@@ -664,9 +665,17 @@ async def run(ctx):
         elif spd > 4.0:
             spd = 4.0
 
+        sky_spd = ctx.param("sky_speed", 1.0)
+        if sky_spd < 0.1:
+            sky_spd = 0.1
+        elif sky_spd > 4.0:
+            sky_spd = 4.0
+
         dt_s = (dt_ms / 1000.0) * spd
+        sky_dt = (dt_ms / 1000.0) * sky_spd
         sim_t += dt_s
-        sky_accum += dt_s
+        sky_t += sky_dt
+        sky_accum += sky_dt
 
         if phase_opt != last_phase_opt:
             last_phase_opt = phase_opt
@@ -678,7 +687,7 @@ async def run(ctx):
             if locked is not None:
                 phase_pos = locked
             else:
-                day_s = (sim_t + auto_offset_s) % DAY_CYCLE_S
+                day_s = (sky_t + auto_offset_s) % DAY_CYCLE_S
                 phase_pos = (day_s / DAY_CYCLE_S) * len(SKY_PHASES)
             st = _compute_phase_state(phase_pos, sky_r, sky_g, sky_b, cols, sky_rows, center_x, hi)
             _render_sky_base(

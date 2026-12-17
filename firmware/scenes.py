@@ -81,7 +81,8 @@ SCENES = {
             },
             {"key": "clouds", "label": "Clouds", "type": "bool", "default": True},
             {"key": "meteors", "label": "Shooting stars", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            {"key": "speed", "label": "Water speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            {"key": "sky_speed", "label": "Sun & moon speed", "type": "number", "min": 0.1, "max": 4.0, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
     "torch": {
@@ -194,6 +195,7 @@ SCENES = {
             {"key": "ghost", "label": "Ghost piece", "type": "bool", "default": True},
             {"key": "hud", "label": "Side HUD", "type": "bool", "default": True},
             {"key": "bevel", "label": "3D blocks", "type": "bool", "default": True},
+            {"key": "hint", "label": "Hint column", "type": "bool", "default": True},
         ],
     },
     "breakout": {
@@ -609,6 +611,58 @@ SCENES = {
     "mouse": {
         "module": "demo_mouse", "params": {}, "title": "Mouse", "kind": "live",
         "max_brightness": 0.12, "hdr": True, "needs_pc": True,
+        "options": [
+            {
+                "key": "palette", "label": "Theme", "type": "choice",
+                "choices": [
+                    {"value": "starlight", "label": "Starlight"},
+                    {"value": "aurora", "label": "Aurora"},
+                    {"value": "ember", "label": "Ember"},
+                    {"value": "prism", "label": "Prism"},
+                    {"value": "pixie", "label": "Pixie Dust"},
+                    {"value": "sakura", "label": "Sakura"},
+                    {"value": "cyber", "label": "Cyber Neon"},
+                    {"value": "ocean", "label": "Bioluminescent"},
+                ],
+                "default": "starlight",
+            },
+            {
+                "key": "trail_style", "label": "Trail style", "type": "choice",
+                "choices": [
+                    {"value": "stardust", "label": "Stardust"},
+                    {"value": "falling_dust", "label": "Falling Dust"},
+                    {"value": "embers", "label": "Rising Embers"},
+                    {"value": "ribbon", "label": "Silk Ribbon"},
+                    {"value": "confetti", "label": "Confetti"},
+                ],
+                "default": "stardust",
+            },
+            {
+                "key": "click_effect", "label": "Click sparkle", "type": "choice",
+                "choices": [
+                    {"value": "starburst", "label": "Starburst"},
+                    {"value": "shockwave", "label": "Shockwave"},
+                    {"value": "fountain", "label": "Fountain"},
+                    {"value": "supernova", "label": "Supernova"},
+                    {"value": "cross", "label": "Star Cross"},
+                    {"value": "off", "label": "Off"},
+                ],
+                "default": "starburst",
+            },
+            {
+                "key": "mirror", "label": "Symmetry", "type": "choice",
+                "choices": [
+                    {"value": "none", "label": "Off"},
+                    {"value": "horiz", "label": "Mirror"},
+                    {"value": "quad", "label": "Quad"},
+                ],
+                "default": "none",
+            },
+            {"key": "persistence", "label": "Trail persistence", "type": "number", "min": 0, "max": 100, "step": 5, "unit": "%", "default": 50},
+            {"key": "sparkles", "label": "Sparkle amount", "type": "number", "min": 0.0, "max": 2.0, "step": 0.25, "unit": "x", "default": 1.0},
+            {"key": "idle_bounce", "label": "Idle bounce", "type": "number", "min": 0, "max": 300, "step": 5, "unit": "s", "default": 60},
+            {"key": "sens", "label": "Sensitivity", "type": "number", "min": 0.25, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+        ],
     },
     "wordmark": {
         "module": "demo_wordmark", "params": {}, "title": "Lumitron", "kind": "ambient",
@@ -636,6 +690,27 @@ SCENES = {
                     {"value": "vertical", "label": "Vertical"},
                 ],
                 "default": "alternate",
+            },
+        ],
+    },
+    "static_color": {
+        "module": "demo_static_color", "params": {}, "title": "Static color", "kind": "ambient",
+        "max_brightness": 0.10, "hdr": False, "needs_pc": False,
+        "options": [
+            {"key": "color", "label": "Color", "type": "color", "default": [255, 140, 60]},
+            {"key": "h_grad", "label": "Horizontal gradient", "type": "bool", "default": False},
+            {"key": "h_color", "label": "Right edge", "type": "color", "default": [60, 120, 255], "show_if": ["h_grad"]},
+            {"key": "v_grad", "label": "Vertical gradient", "type": "bool", "default": False},
+            {"key": "v_color", "label": "Bottom edge", "type": "color", "default": [255, 60, 160], "show_if": ["v_grad"]},
+            {
+                "key": "blend", "label": "Blend", "type": "choice",
+                "choices": [
+                    {"value": "average", "label": "Average"},
+                    {"value": "multiply", "label": "Multiply"},
+                    {"value": "screen", "label": "Screen"},
+                    {"value": "add", "label": "Add"},
+                ],
+                "default": "average", "show_if": ["h_grad", "v_grad"],
             },
         ],
     },

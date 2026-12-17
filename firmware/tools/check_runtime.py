@@ -268,6 +268,8 @@ def check_mouse():
         check(st["over"] <= 0.0, "%s mouse USB budget %d mA held at brightness 0.9 (worst overshoot %.1f mA)"
               % (profile, budget, st["over"]))
     check_mouse_offline()
+    check_mouse_idle_bounce()
+    check_mouse_options()
     check_mouse_udp()
 
 
@@ -279,29 +281,34 @@ class QuietMouse:
         self.packets_received = 0
         self.i = 0
         self.script = QuietMouse.script
+        self.keepalive_every = QuietMouse.keepalive_every
 
     script = {}
+    keepalive_every = 0
 
     def poll(self):
         self.i += 1
         pkt = self.script.get(self.i)
-        if pkt is None:
-            return 0, 0, 0, 0, 0, 0
-        self.packets_received += 1
-        return pkt[0], pkt[1], 0, 0, 0, 1
+        if pkt is not None:
+            self.packets_received += 1
+            return pkt[0], pkt[1], 0, 0, 0, 1
+        if self.keepalive_every and self.i % self.keepalive_every == 0:
+            self.packets_received += 1
+            return 0, 0, 0, 0, 0, 1
+        return 0, 0, 0, 0, 0, 0
 
     def close(self):
         pass
 
 
-def run_mouse_quiet(profile, frames, script):
-    """Returns (positions per frame as (x, y, offline), edge-spark count, lit pixels, cols, rows)."""
+def run_mouse_quiet(profile, frames, script, params=None, keepalive_every=0):
+    """Returns (positions per frame as (x, y, offline, idle), edge-spark count, lit pixels, cfg)."""
     saved_env = {k: os.environ.get(k) for k in MOUSE_ENV}
     os.environ["LUMITRON_RAIL"] = "main"
     os.environ["LUMITRON_SEED"] = "7"
     lumitron_run._NP = None
     cfg = devices.get_device_config(profile)
-    ctx = lumitron_run.make_ctx("check", demo_mouse.BRIGHTNESS, demo_mouse.FRAME_MS, params=None,
+    ctx = lumitron_run.make_ctx("check", demo_mouse.BRIGHTNESS, demo_mouse.FRAME_MS, params=params,
                              cfg=cfg, power=Power(cfg))
     ctx.max_frames = frames
     pos = []
@@ -309,9 +316,9 @@ def run_mouse_quiet(profile, frames, script):
 
     def present(raw=False):
         r = orig(raw)
-        seg = ctx.status_text.split("|")[1]  # " pos x,y[ OFFLINE] "
+        seg = ctx.status_text.split("|")[1]  # " pos x,y[ OFFLINE| IDLE] "
         x, y = seg.split()[1].split(",")
-        pos.append((float(x), float(y), "OFFLINE" in seg))
+        pos.append((float(x), float(y), "OFFLINE" in seg, "IDLE" in seg))
         return r
 
     ctx.out.present = present
@@ -326,6 +333,7 @@ def run_mouse_quiet(profile, frames, script):
     real = demo_mouse.lumitron_mouse.MouseReceiver
     demo_mouse.lumitron_mouse.MouseReceiver = QuietMouse
     QuietMouse.script = script
+    QuietMouse.keepalive_every = keepalive_every
     try:
         asyncio.run(demo_mouse.run(ctx))
     except lumitron_run.StopRun:
@@ -333,6 +341,7 @@ def run_mouse_quiet(profile, frames, script):
     finally:
         demo_mouse.lumitron_mouse.MouseReceiver = real
         demo_mouse.Canvas.edge_sparks = real_hit
+        QuietMouse.keepalive_every = 0
         restore_env(saved_env)
     lit = sum(1 for v in ctx.out.nb if v)
     return pos, hits[0], lit, cfg
@@ -371,6 +380,96 @@ def check_mouse_offline():
         moved_x = abs(pos[254][0] - after[0])
         check(0.0 < moved_x < 3.0 and abs(pos[254][1] - after[1]) < 1e-9 and not pos[254][2],
               "%s mouse motion continues from the bounce position (dx %.2f cells)" % (profile, moved_x))
+
+
+def check_mouse_idle_bounce():
+    """Keepalives keep PC online, but inactivity >= idle_bounce starts bouncing; real input resumes seamlessly."""
+    # keepalive every 20 frames (0.5 s) keeps offline=False; idle_bounce=2 s (~80 frames)
+    pos, hits, lit, cfg = run_mouse_quiet("21x31", 320, {}, params={"idle_bounce": 2}, keepalive_every=20)
+    cols, rows = cfg["cols"], cfg["rows"]
+    check(not any(p[2] for p in pos), "mouse idle bounce stays online while keepalives arrive")
+    still = all(abs(p[0] - pos[0][0]) < 1e-9 and abs(p[1] - pos[0][1]) < 1e-9 for p in pos[:70])
+    check(still and not any(p[3] for p in pos[:70]), "mouse holds still before idle_bounce delay (<2 s)")
+    first = next((i for i, p in enumerate(pos) if p[3]), -1)
+    check(75 <= first <= 85, "mouse starts idle bounce after ~2 s (frame %d)" % first)
+    moved = len(set((round(p[0], 3), round(p[1], 3)) for p in pos[first:]))
+    check(moved > 100 and all(p[3] for p in pos[first:]),
+          "mouse keeps bouncing across keepalives (%d distinct positions)" % moved)
+    check(all(0.0 <= p[0] <= cols - 1 and 0.0 <= p[1] <= rows - 1 for p in pos),
+          "mouse idle bounce stays inside the panel")
+    check(hits >= 1 and lit > 0, "mouse idle bounce sparks on edges and stays lit (%d hits, %d LEDs)" % (hits, lit))
+
+    # Real motion at frame 200 hands control back from the bounce position (keepalives do not re-trigger bounce)
+    pos, _, _, _ = run_mouse_quiet("21x31", 230, {200: (40, 0)}, params={"idle_bounce": 2}, keepalive_every=20)
+    before = pos[198]
+    at = pos[199]
+    after = pos[210]
+    check(before[3] and (not at[3]) and (not after[3]), "mouse real motion exits idle bounce cleanly")
+    dx = abs(at[0] - before[0])
+    check(0.0 < dx < 3.0 and abs(at[1] - before[1]) < 1e-9,
+          "mouse motion resumes from idle bounce position without jumping (dx %.2f cells)" % dx)
+    check(abs(after[0] - at[0]) < 1e-9 and abs(after[1] - at[1]) < 1e-9,
+          "mouse stays still under PC control after resuming from idle bounce")
+
+    # idle_bounce=0 disables idle bounce completely while keepalives arrive
+    pos, _, _, _ = run_mouse_quiet("21x31", 180, {}, params={"idle_bounce": 0}, keepalive_every=20)
+    check(not any(p[2] or p[3] for p in pos), "mouse idle_bounce=0 never starts bouncing under keepalives")
+
+
+def check_mouse_options():
+    """All themes, trail styles, click effects, persistence, mirror modes, sparkle density, and bad params."""
+    # Themes
+    pal_hashes = set()
+    for pal in demo_mouse.PALETTES:
+        name = pal[0]
+        h, st, _ = run_mouse("21x31", "main", frames=80, params={"palette": name})
+        check(st["lit"] > 0, "mouse theme %s renders lit (%08x)" % (name, h))
+        pal_hashes.add(h)
+    check(len(pal_hashes) == len(demo_mouse.PALETTES),
+          "mouse: all %d themes produce distinct output" % len(demo_mouse.PALETTES))
+
+    # Trail styles
+    style_hashes = set()
+    for st_name in demo_mouse.TRAIL_STYLES:
+        h, st, _ = run_mouse("21x31", "main", frames=90, params={"trail_style": st_name})
+        check(st["lit"] > 0, "mouse trail style %s renders lit (%08x)" % (st_name, h))
+        style_hashes.add(h)
+    check(len(style_hashes) == len(demo_mouse.TRAIL_STYLES),
+          "mouse: all %d trail styles produce distinct output" % len(demo_mouse.TRAIL_STYLES))
+
+    # Click effects
+    eff_hashes = set()
+    for eff in demo_mouse.CLICK_EFFECTS:
+        h, st, _ = run_mouse("21x31", "main", frames=90, params={"click_effect": eff})
+        if eff == "off":
+            check(st["hdr_frames"] == 0, "mouse click_effect=off spawns no HDR click bursts")
+        else:
+            check(st["hdr_frames"] > 0, "mouse click_effect=%s produces HDR sparks (%d frames)" % (eff, st["hdr_frames"]))
+        eff_hashes.add(h)
+    check(len(eff_hashes) == len(demo_mouse.CLICK_EFFECTS),
+          "mouse: all %d click effects produce distinct output" % len(demo_mouse.CLICK_EFFECTS))
+
+    # Trail persistence: 100% leaves much more lit area / energy than 0%
+    _, st_short, _ = run_mouse("21x31", "main", frames=90, params={"persistence": 0})
+    _, st_long, _ = run_mouse("21x31", "main", frames=90, params={"persistence": 100})
+    check(st_long["avg"] > st_short["avg"] * 1.4,
+          "mouse persistence 100%% lingers longer than 0%% (%.1f vs %.1f mA avg)" % (st_long["avg"], st_short["avg"]))
+
+    # Mirror modes + USB budget
+    for mode in demo_mouse.MIRROR_MODES:
+        _, st, budget = run_mouse("21x31", "usb", frames=90, params={"mirror": mode, "brightness": 0.9, "sparkles": 2.0})
+        check(st["over"] <= 0.0 and st["lit"] > 0,
+              "mouse mirror=%s stays within USB budget %d mA (overshoot %.1f mA)" % (mode, budget, st["over"]))
+
+    # Sparkle amount 0 vs 2 + bad params gracefully fall back
+    h0, _, _ = run_mouse("21x31", "main", frames=80, params={"sparkles": 0.0})
+    h2, _, _ = run_mouse("21x31", "main", frames=80, params={"sparkles": 2.0})
+    check(h0 != h2, "mouse sparkles slider changes output (0x %08x vs 2x %08x)" % (h0, h2))
+    _, st_bad, _ = run_mouse("21x31", "main", frames=60, params={
+        "palette": "nonexistent", "trail_style": "bogus", "click_effect": "bogus",
+        "mirror": "bogus", "persistence": "long", "sparkles": "lots", "idle_bounce": "never", "sens": "fast",
+    })
+    check(st_bad["lit"] > 0, "mouse malformed params fall back cleanly without failing")
 
 
 def check_mouse_udp():

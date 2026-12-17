@@ -43,6 +43,7 @@
           "clock",
           "mouse",
           "wordmark",
+          "static_color",
           "blank"
         ],
         "rail": "main",
@@ -124,6 +125,7 @@
           "clock",
           "mouse",
           "wordmark",
+          "static_color",
           "blank"
         ],
         "rail": "main",
@@ -206,6 +208,7 @@
           "clock",
           "mouse",
           "wordmark",
+          "static_color",
           "blank"
         ],
         "rail": "main",
@@ -618,6 +621,7 @@
           "clock",
           "mouse",
           "wordmark",
+          "static_color",
           "blank"
         ],
         "rail": "main",

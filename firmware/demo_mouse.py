@@ -7,11 +7,11 @@ leaving luminous trails and twinkling stardust that fade slowly.
 
 Controls (on the PC's mouse):
   - Move:         steer the comet head (trail + sparkles in its wake)
-  - Left click:   radiant sparkle starburst at the cursor, with a few HDR core sparks
-                  (pinpoints far above the scene's brightness) lingering at its center
-  - Right click:  next color palette (Starlight, Aurora, Ember, Prism)
+  - Left click:   configurable click effect at the cursor (starburst, shockwave, fountain,
+                  supernova, star cross, or off), with HDR core sparks lingering at its center
+  - Right click:  next color theme
   - Middle click: clear the trails
-  - Scroll wheel: shift the trail hue along the palette
+  - Scroll wheel: shift the trail hue along the theme
 
 Mouse protocol (UDP port 5005, lumitron_mouse.MouseReceiver):
   PC -> panel   b"M dx dy wheel buttons clicks\\n"  (evdev counts, +dy = down)
@@ -20,11 +20,13 @@ Mouse protocol (UDP port 5005, lumitron_mouse.MouseReceiver):
                 BPONG; the coordinator's own "BPONG C ..." lives on UDP 5007)
 The socket is closed in `finally:`, so switching scenes frees the port.
 
-Offline fallback: when no mouse packet has arrived for OFFLINE_MS (3 s: PC asleep or
-link lost) the cursor detaches and drifts around the panel, bouncing off the edges and
-throwing a small spark burst at each hit; trail and stardust keep decaying as usual and
-the cursor stays lit (no fade to a dark panel). The first packet that arrives hands
-control straight back to the PC from the current bounce position (no jump).
+Offline & idle bounce: when no mouse packet has arrived for OFFLINE_MS (3 s: PC asleep or
+link lost), or when no mouse motion/click/scroll has arrived for `idle_bounce` seconds
+(default 60 s; 0 = disabled), the cursor detaches and drifts around the panel, bouncing off
+the edges and throwing a small spark burst at each hit; trail and stardust keep decaying as
+usual and the cursor stays lit (no fade to a dark panel). The first packet after offline, or
+the first real mouse input after idle bounce, hands control straight back to the PC from the
+current bounce position (no jump).
 
 Pixel work: the persistent trail is Q8 fixed point (0..65280 per channel). Two
 kernels (@micropython.viper, each self-tested against its Python twin) decay it
@@ -39,8 +41,11 @@ desktop it listens on 127.0.0.1:5005) or as the coordinator scene "mouse".
 Needs WiFi (lumitron_net; instant if the coordinator is already connected).
 
 Params (ctx.params): brightness (0.12), gamma (2.2), port (5005), palette (index
-or name, 0), sens (mouse sensitivity multiplier, 1.0), decay (trail decay per
-frame in 1/256, 246), offline_ms (silence before the bounce fallback, 3000; 0 = never).
+or name, "starlight"), trail_style ("stardust"), click_effect ("starburst"),
+mirror ("none"), persistence (0..100 %, 50), sparkles (0..2.0x, 1.0),
+idle_bounce (seconds before idle bounce, 60; 0 = off), sens (mouse sensitivity
+multiplier, 1.0), decay (legacy trail decay per frame in 1/256, 246),
+offline_ms (silence before the offline bounce fallback, 3000; 0 = never).
 """
 
 import math
@@ -69,14 +74,16 @@ TRAIL_DECAY_Q8 = 246       # 246/256 ~= 0.961 per frame (~2.5-3.5 s slow fade)
 TRAIL_MAX = 65280          # 255 << 8
 CURSOR_IDLE_FADE_MS = 2800
 OFFLINE_MS = 3000          # no packet for this long -> the cursor bounces on its own
-BOUNCE_VX = 0.085          # offline drift in cells per frame on an 11x16 panel (scaled to the panel)
+IDLE_BOUNCE_S = 60         # no mouse input for this long (seconds) -> start bouncing; 0 = off
+BOUNCE_VX = 0.085          # offline/idle drift in cells per frame on an 11x16 panel (scaled to the panel)
 BOUNCE_VY = 0.062          # (different per axis so the path does not retrace itself)
 WIFI_RECHECK_FRAMES = 80   # re-check a failed WiFi link (red dot) every ~2 s
 
 HDR_SPARK_PEAK = 230       # PWM level (0..255, linear) of an HDR core spark's brightest channel
 HDR_BURST = (3, 5)         # HDR core sparks per left-click burst (low-res, high-res panels)
-HDR_SPARKS_MAX = 12        # live HDR sparks at most (rapid clicks drop the oldest)
+HDR_SPARKS_MAX = 14        # live HDR sparks at most (rapid clicks drop the oldest)
 HDR_DRAG = 0.93            # velocity kept per frame: they drift under a cell from the center
+RINGS_MAX = 6              # live shockwave rings at most
 
 SIN_LUT_Q8 = array("i", [int(round(math.sin(i * 2.0 * math.pi / 256.0) * 256.0)) for i in range(256)])
 
@@ -146,7 +153,102 @@ PALETTES = (
         )),
         (255, 255, 255),              # Pure White Prism Glint
     ),
+    (
+        "pixie",
+        _build_gradient((
+            (0.00, (255, 215, 90)),   # Champagne Gold
+            (0.35, (255, 155, 55)),   # Honey Amber
+            (0.70, (255, 130, 175)),  # Soft Fairy Rose
+            (1.00, (255, 215, 90)),
+        )),
+        (255, 250, 220),              # Warm Starlight Gold Glint
+    ),
+    (
+        "sakura",
+        _build_gradient((
+            (0.00, (255, 115, 170)),  # Blossom Pink
+            (0.35, (255, 165, 145)),  # Peach Coral
+            (0.70, (195, 135, 255)),  # Soft Lavender
+            (1.00, (255, 115, 170)),
+        )),
+        (255, 235, 245),              # Petal Pearl Glint
+    ),
+    (
+        "cyber",
+        _build_gradient((
+            (0.00, (255, 35, 185)),   # Hot Magenta
+            (0.35, (25, 235, 255)),   # Electric Cyan
+            (0.70, (145, 255, 45)),   # Acid Lime
+            (1.00, (255, 35, 185)),
+        )),
+        (235, 255, 255),              # Neon White Glint
+    ),
+    (
+        "ocean",
+        _build_gradient((
+            (0.00, (20, 165, 215)),   # Deep Sea Teal
+            (0.35, (30, 245, 210)),   # Electric Turquoise
+            (0.70, (65, 115, 255)),   # Abyssal Sapphire
+            (1.00, (20, 165, 215)),
+        )),
+        (215, 255, 250),              # Seafoam Glint
+    ),
 )
+
+# Trail physics & deposition presets:
+# (grav_q12, drag_q8, sparkle_rate, splat_k, halo, vx_jit, vy_bias, vy_jit, hue_jit, life_min, life_max)
+TRAIL_STYLES = {
+    "stardust": (0, 241, 1.0, 1.0, False, 0.045, 0.010, 0.045, 5.0, 38, 88),
+    "falling_dust": (-18, 246, 1.65, 0.85, False, 0.055, -0.025, 0.030, 6.0, 48, 108),
+    "embers": (14, 245, 1.50, 0.90, False, 0.060, 0.030, 0.030, 4.0, 46, 102),
+    "ribbon": (0, 238, 0.35, 1.25, True, 0.025, 0.005, 0.025, 2.5, 32, 68),
+    "confetti": (-24, 248, 1.85, 0.70, False, 0.110, 0.040, 0.075, 24.0, 50, 110),
+}
+DEFAULT_TRAIL_STYLE = "stardust"
+
+CLICK_EFFECTS = ("starburst", "shockwave", "fountain", "supernova", "cross", "off")
+DEFAULT_CLICK_EFFECT = "starburst"
+
+MIRROR_MODES = ("none", "horiz", "quad")
+DEFAULT_MIRROR = "none"
+
+
+def _float_param(val, default, lo, hi):
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return default
+    if v != v:  # NaN
+        return default
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+def _persistence_to_decay(p):
+    """Map user-facing persistence 0..100 % to Q8 decay 210..255 (50 % -> 246)."""
+    v = _float_param(p, 50.0, 0.0, 100.0)
+    if v <= 0.0:
+        return 210
+    if v >= 100.0:
+        return 255
+    return 255 - int(45.0 * ((1.0 - v * 0.01) ** 2.32) + 0.5)
+
+
+def _mirror_coords(x, y, max_x, max_y, mode):
+    """Return tuple of (x, y, sx_sign, sy_sign) for the active symmetry mode."""
+    if mode == "horiz":
+        return ((x, y, 1.0, 1.0), (max_x - x, y, -1.0, 1.0))
+    if mode == "quad":
+        return (
+            (x, y, 1.0, 1.0),
+            (max_x - x, y, -1.0, 1.0),
+            (x, max_y - y, 1.0, -1.0),
+            (max_x - x, max_y - y, -1.0, -1.0),
+        )
+    return ((x, y, 1.0, 1.0),)
 
 
 def palette_index(p):
@@ -277,18 +379,21 @@ DECAY, KERNEL_NAME = _build_decay()
 # Sparkle kernel: advance every live sparkle and add it (saturating) on top of fb.
 # Integer state (no float boxing on the board): one array("i") pool, SP_NF ints per slot:
 #   0 life (0 = free)  1 65536 // max_life  2 x  3 y  4 vx  5 vy (Q12 cells)
-#   6 twinkle phase  7 twinkle speed  8 r  9 g  10 b  11 glint flag
-# par  = array("i", [slots, cols, rows])
+#   6 twinkle phase  7 twinkle speed  8 r  9 g  10 b  11 flags (bit 0=glint, bit 1=fountain grav)
+# par  = array("i", [slots, cols, rows, grav_q12, drag_q8])
 # bufs = (pool, SIN_LUT_Q8, fb)
 # =============================================================================
 SP_NF = 12
 SP_DRAG_Q8 = 241           # 241/256 ~= 0.94 velocity kept per frame (gentle air drag)
+SP_FOUNTAIN_GRAV_Q12 = -28  # downward arc for fountain clicks even when trail style is weightless
 
 
 def _sparkle_py(par, bufs):
     m = par[0]
     cols = par[1]
     rows = par[2]
+    grav = par[3]
+    drag = par[4]
     sp, sl, fb = bufs
     i = 0
     while i < m:
@@ -304,9 +409,13 @@ def _sparkle_py(par, bufs):
                 y = sp[b + 3] + vy
                 sp[b + 2] = x
                 sp[b + 3] = y
+                flags = sp[b + 11]
                 # drag rounds toward zero, so negative velocities settle at 0 too
-                sp[b + 4] = (vx * SP_DRAG_Q8) >> 8 if vx >= 0 else -((-vx * SP_DRAG_Q8) >> 8)
-                sp[b + 5] = (vy * SP_DRAG_Q8) >> 8 if vy >= 0 else -((-vy * SP_DRAG_Q8) >> 8)
+                vx = (vx * drag) >> 8 if vx >= 0 else -((-vx * drag) >> 8)
+                vy = (vy * drag) >> 8 if vy >= 0 else -((-vy * drag) >> 8)
+                g = SP_FOUNTAIN_GRAV_Q12 if (flags & 2) and grav >= 0 else grav
+                sp[b + 4] = vx
+                sp[b + 5] = vy + g
                 ph = (sp[b + 6] + sp[b + 7]) & 255
                 sp[b + 6] = ph
                 sx = (x + 2048) >> 12
@@ -315,7 +424,7 @@ def _sparkle_py(par, bufs):
                     frac = (life * sp[b + 1]) >> 8                    # 0..256
                     env = (frac * (115 + ((141 * frac) >> 8))) >> 8   # f * (0.45 + 0.55 f)
                     t = (sl[ph] + 256) >> 1                           # twinkle 0..256
-                    if sp[b + 11]:
+                    if flags & 1:
                         tw = 64 + ((192 * ((t * t) >> 8)) >> 8)       # glints flash sharper
                     else:
                         tw = 115 + ((141 * t) >> 8)
@@ -343,6 +452,8 @@ def _build_sparkle():
             m = int(par[0])
             cols = int(par[1])
             rows = int(par[2])
+            grav = int(par[3])
+            drag = int(par[4])
             sp = ptr32(bufs[0])  # noqa: F821
             sl = ptr32(bufs[1])  # noqa: F821
             fb = ptr8(bufs[2])  # noqa: F821
@@ -360,14 +471,21 @@ def _build_sparkle():
                         y = int(sp[b + 3]) + vy
                         sp[b + 2] = x
                         sp[b + 3] = y
+                        flags = int(sp[b + 11])
                         if vx >= 0:
-                            sp[b + 4] = (vx * 241) >> 8
+                            vx = (vx * drag) >> 8
                         else:
-                            sp[b + 4] = 0 - (((0 - vx) * 241) >> 8)
+                            vx = 0 - (((0 - vx) * drag) >> 8)
                         if vy >= 0:
-                            sp[b + 5] = (vy * 241) >> 8
+                            vy = (vy * drag) >> 8
                         else:
-                            sp[b + 5] = 0 - (((0 - vy) * 241) >> 8)
+                            vy = 0 - (((0 - vy) * drag) >> 8)
+                        if (flags & 2) != 0 and grav >= 0:
+                            vy -= 28
+                        else:
+                            vy += grav
+                        sp[b + 4] = vx
+                        sp[b + 5] = vy
                         ph = (int(sp[b + 6]) + int(sp[b + 7])) & 255
                         sp[b + 6] = ph
                         sx = (x + 2048) >> 12
@@ -376,7 +494,7 @@ def _build_sparkle():
                             frac = (life * int(sp[b + 1])) >> 8
                             env = (frac * (115 + ((141 * frac) >> 8))) >> 8
                             t = (int(sl[ph]) + 256) >> 1
-                            if int(sp[b + 11]) != 0:
+                            if (flags & 1) != 0:
                                 tw = 64 + ((192 * ((t * t) >> 8)) >> 8)
                             else:
                                 tw = 115 + ((141 * t) >> 8)
@@ -398,7 +516,7 @@ def _build_sparkle():
                 i += 1
 
         # Self-test against the Python kernel: drift both ways, drag of negative
-        # velocities, off-panel sparkles, glints, expiry and saturation over a bright fb
+        # velocities, gravity + fountain flag, off-panel sparkles, glints, expiry and saturation
         cols, rows, m = 5, 7, 10
         init = []
         for i in range(m):
@@ -406,13 +524,13 @@ def _build_sparkle():
             init += [life if i != 4 else 0, 65536 // max(1, life), (i * 2333) % (cols * 4096),
                      (i * 3121) % (rows * 4096) if i != 7 else -3000,  # 7: below the panel
                      (i * 97) % 600 - 300, 250 - (i * 61) % 500, (i * 37) & 255,
-                     14 + i, (i * 53) & 255, (i * 101) & 255, 255 - i, i & 1]
+                     14 + i, (i * 53) & 255, (i * 101) & 255, 255 - i, i & 3]
         runs = []
         for _ in range(2):
             runs.append((array("i", init), SIN_LUT_Q8,
                          bytearray([(j * 29) & 255 for j in range(cols * rows * 3)])))
-        par = array("i", [m, cols, rows])
-        for _ in range(3):
+        for grav, drag in ((0, SP_DRAG_Q8), (-18, 246), (14, 245)):
+            par = array("i", [m, cols, rows, grav, drag])
             _sparkle_viper(par, runs[0])
             _sparkle_py(par, runs[1])
         if runs[0][0] != runs[1][0] or runs[0][2] != runs[1][2]:
@@ -442,10 +560,12 @@ class Canvas:
         self.tb = array("H", [0] * n)
         self.max_sparkles = 64 if self.high_res else 32
         self.sp = array("i", [0] * (self.max_sparkles * SP_NF))  # see the sparkle kernel
-        self.sp_par = array("i", [self.max_sparkles, cols, rows])
+        self.sp_par = array("i", [self.max_sparkles, cols, rows, 0, SP_DRAG_Q8])
         self.cursor = 0
         # HDR core sparks: [x, y, vx, vy, life, 1/max_life, phase, speed, pwm r, g, b, srgb r, g, b]
         self.hdr_sp = []
+        # Shockwave rings: [cx, cy, radius, max_r, speed, r, g, b]
+        self.rings = []
 
     def clear(self):
         for i in range(self.n):
@@ -455,6 +575,65 @@ class Canvas:
         for i in range(0, self.max_sparkles * SP_NF, SP_NF):
             self.sp[i] = 0
         self.hdr_sp = []
+        self.rings = []
+
+    def splat_halo(self, fx, fy, r, g, b, strength):
+        """Softer wider glow used by the Silk Ribbon trail style."""
+        self.splat(fx, fy, r, g, b, strength)
+        hs = strength * 0.24
+        self.splat(fx - 0.7, fy, r, g, b, hs)
+        self.splat(fx + 0.7, fy, r, g, b, hs)
+        self.splat(fx, fy - 0.7, r, g, b, hs)
+        self.splat(fx, fy + 0.7, r, g, b, hs)
+
+    def spawn_ring(self, cx, cy, max_r, speed, rgb):
+        rs = self.rings
+        if len(rs) >= RINGS_MAX:
+            del rs[0]
+        r, g, b = rgb
+        rs.append([cx, cy, 0.35, max_r, speed, r, g, b])
+
+    def draw_rings(self, fb):
+        """Advance expanding shockwave rings, depositing a soft wake and bright leading edge."""
+        rs = self.rings
+        if not rs:
+            return
+        cols = self.cols
+        rows = self.rows
+        keep = []
+        for rg in rs:
+            rad = rg[2] + rg[4]
+            max_r = rg[3]
+            if rad >= max_r:
+                continue
+            rg[2] = rad
+            keep.append(rg)
+            f = 1.0 - rad / max_r
+            k = f * (0.45 + 0.55 * f)
+            cx, cy = rg[0], rg[1]
+            r, g, b = rg[5], rg[6], rg[7]
+            n_pts = int(rad * 6.5)
+            if n_pts < 10:
+                n_pts = 10
+            elif n_pts > 48:
+                n_pts = 48
+            step = 6.283185 / n_pts
+            er = int(r * k * 0.65)
+            eg = int(g * k * 0.65)
+            eb = int(b * k * 0.65)
+            sw = 0.20 * k
+            for i in range(n_pts):
+                ang = i * step
+                rx = cx + math.cos(ang) * rad
+                ry = cy + math.sin(ang) * rad
+                if rx < -0.5 or ry < -0.5:
+                    continue
+                self.splat(rx, ry, r, g, b, sw)
+                sx = int(rx + 0.5)
+                sy = int(ry + 0.5)
+                if 0 <= sx < cols and 0 <= sy < rows:
+                    add_px(fb, (sy * cols + sx) * 3, er, eg, eb)
+        self.rings = keep
 
     def splat(self, fx, fy, r, g, b, strength):
         """Sub-pixel bilinear deposit of weighted glow into the Q8 trail (integer weights)."""
@@ -528,14 +707,129 @@ class Canvas:
         sp[o + 10] = b
         sp[o + 11] = is_glint
 
-    def burst(self, cx, cy, pal, glint_rgb, hue_f):
+    def burst(self, cx, cy, pal, glint_rgb, hue_f, effect=DEFAULT_CLICK_EFFECT, scale=1.0):
+        if effect == "off":
+            return
         pr, pg, pb = pal
-        count = 20 if self.high_res else 12
         gr, gg, gb = glint_rgb
+        ci0 = int(hue_f) & 63
+        tint = ((gr + pr[ci0]) >> 1, (gg + pg[ci0]) >> 1, (gb + pb[ci0]) >> 1)
+        pal_rgb = (pr[ci0], pg[ci0], pb[ci0])
+        spd_k = 1.25 if self.high_res else 0.9
+
+        if effect == "shockwave":
+            max_r = 10.5 if self.high_res else 6.5
+            r_spd = 0.38 if self.high_res else 0.26
+            self.spawn_ring(cx, cy, max_r, r_spd, tint)
+            count = max(6, int((14 if self.high_res else 8) * scale))
+            for i in range(count):
+                ang = (i / float(count)) * 6.283185 + random.uniform(-0.10, 0.10)
+                spd = r_spd * random.uniform(0.65, 1.05)
+                ci = int((hue_f + i * 3.0) % 64) & 63
+                if i % 3 == 0:
+                    self.spawn(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd, gr, gg, gb,
+                               life_min=32, life_max=64, is_glint=1)
+                else:
+                    self.spawn(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd, pr[ci], pg[ci], pb[ci],
+                               life_min=32, life_max=64, is_glint=0)
+            self.splat(cx, cy, gr, gg, gb, 0.85)
+            hdr_n = max(1, int((3 if self.high_res else 2) * scale))
+            for i in range(hdr_n):
+                if i == 0:
+                    self.hdr_spawn(cx, cy, 0.0, 0.0, random.randint(14, 22), glint_rgb)
+                else:
+                    ang = random.uniform(0.0, 6.283185)
+                    self.hdr_spawn(cx, cy, math.cos(ang) * 0.04 * spd_k, math.sin(ang) * 0.04 * spd_k,
+                                   random.randint(24, 46), tint)
+            return
+
+        if effect == "fountain":
+            count = max(7, int((22 if self.high_res else 13) * scale))
+            for i in range(count):
+                ang = 1.570796 + random.uniform(-0.85, 0.85)  # upward fan (+Y is up)
+                spd = random.uniform(0.18, 0.44) * spd_k
+                ci = int((hue_f + i * 2.5) % 64) & 63
+                flags = 3 if i % 3 == 0 else 2  # bit 1 = fountain gravity
+                if i % 3 == 0:
+                    self.spawn(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd, gr, gg, gb,
+                               life_min=44, life_max=98, is_glint=flags)
+                else:
+                    self.spawn(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd, pr[ci], pg[ci], pb[ci],
+                               life_min=44, life_max=98, is_glint=flags)
+            self.splat(cx, cy, gr, gg, gb, 0.90)
+            hdr_n = max(1, int((4 if self.high_res else 3) * scale))
+            for i in range(hdr_n):
+                if i == 0:
+                    self.hdr_spawn(cx, cy, 0.0, 0.02, random.randint(16, 22), glint_rgb)
+                else:
+                    ang = 1.570796 + random.uniform(-0.6, 0.6)
+                    spd = random.uniform(0.03, 0.09) * spd_k
+                    self.hdr_spawn(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd,
+                                   random.randint(28, 56), glint_rgb if i & 1 else tint)
+            return
+
+        if effect == "supernova":
+            self.spawn_ring(cx, cy, 11.5 if self.high_res else 7.0, 0.44 if self.high_res else 0.30, glint_rgb)
+            self.spawn_ring(cx, cy, 7.5 if self.high_res else 4.8, 0.24 if self.high_res else 0.17, pal_rgb)
+            count = max(10, int((28 if self.high_res else 16) * scale))
+            for i in range(count):
+                ang = (i / float(count)) * 6.283185 + random.uniform(-0.15, 0.15)
+                spd = random.uniform(0.10, 0.36) * spd_k
+                ci = int((hue_f + i * 2.2) % 64) & 63
+                if i % 2 == 0:
+                    self.spawn(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd, gr, gg, gb,
+                               life_min=46, life_max=104, is_glint=1)
+                else:
+                    self.spawn(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd, pr[ci], pg[ci], pb[ci],
+                               life_min=46, life_max=104, is_glint=0)
+            self.splat_halo(cx, cy, gr, gg, gb, 1.0)
+            hdr_n = max(2, int((7 if self.high_res else 4) * scale))
+            for i in range(hdr_n):
+                if i == 0:
+                    self.hdr_spawn(cx, cy, 0.0, 0.0, random.randint(20, 28), glint_rgb)
+                else:
+                    ang = (i / float(hdr_n)) * 6.283185 + random.uniform(-0.2, 0.2)
+                    spd = random.uniform(0.025, 0.085) * spd_k
+                    self.hdr_spawn(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd,
+                                   random.randint(32, 64), glint_rgb if i & 1 else tint)
+            return
+
+        if effect == "cross":
+            # 4 cardinal rays (long) + 4 diagonal rays (medium) -> diamond lens flare
+            per_ray = max(2, int((3 if self.high_res else 2) * scale))
+            for arm in range(8):
+                ang = arm * 0.785398  # 45 deg steps
+                ca = math.cos(ang)
+                sa = math.sin(ang)
+                diag = (arm & 1) != 0
+                base_spd = (0.14 if diag else 0.26) * spd_k
+                for k in range(per_ray):
+                    spd = base_spd * (0.45 + 0.32 * k) + random.uniform(-0.02, 0.02)
+                    ci = int((hue_f + arm * 5.0 + k * 2.0) % 64) & 63
+                    if (not diag and k == per_ray - 1) or (arm % 2 == 0 and k == 0):
+                        self.spawn(cx, cy, ca * spd, sa * spd, gr, gg, gb,
+                                   life_min=36, life_max=78, is_glint=1)
+                    else:
+                        self.spawn(cx, cy, ca * spd, sa * spd, pr[ci], pg[ci], pb[ci],
+                                   life_min=36, life_max=78, is_glint=0)
+            self.splat(cx, cy, gr, gg, gb, 1.0)
+            hdr_n = max(1, int((5 if self.high_res else 3) * scale))
+            for i in range(hdr_n):
+                if i == 0:
+                    self.hdr_spawn(cx, cy, 0.0, 0.0, random.randint(16, 24), glint_rgb)
+                else:
+                    ang = ((i - 1) % 4) * 1.570796
+                    spd = 0.055 * spd_k
+                    self.hdr_spawn(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd,
+                                   random.randint(24, 48), glint_rgb if i & 1 else tint)
+            return
+
+        # Default: "starburst"
+        count = max(6, int((20 if self.high_res else 12) * scale))
         for i in range(count):
             ang = (i / float(count)) * 6.283185 + random.uniform(-0.18, 0.18)
-            spd = random.uniform(0.08, 0.28) * (1.25 if self.high_res else 0.9)
-            ci = int((hue_f + i * 2.5) % 64)
+            spd = random.uniform(0.08, 0.28) * spd_k
+            ci = int((hue_f + i * 2.5) % 64) & 63
             if i % 3 == 0:
                 self.spawn(cx, cy, math.cos(ang) * spd, math.sin(ang) * spd, gr, gg, gb,
                            life_min=42, life_max=96, is_glint=1)
@@ -546,10 +840,8 @@ class Canvas:
 
         # HDR core: a short flash on the epicenter plus a few pinpoints that drift slowly
         # and twinkle out near the center (depth and contrast against the dim cloud)
-        ci = int(hue_f) & 63
-        tint = ((gr + pr[ci]) >> 1, (gg + pg[ci]) >> 1, (gb + pb[ci]) >> 1)
-        spd_k = 1.25 if self.high_res else 0.9
-        for i in range(HDR_BURST[1] if self.high_res else HDR_BURST[0]):
+        hdr_n = max(1, int((HDR_BURST[1] if self.high_res else HDR_BURST[0]) * scale))
+        for i in range(hdr_n):
             if i == 0:
                 self.hdr_spawn(cx, cy, 0.0, 0.0, random.randint(14, 20), glint_rgb)
             else:
@@ -648,10 +940,10 @@ async def run(ctx):
     rows = ctx.rows
     fb = ctx.fb
     cv = Canvas(cols, rows)
-    sens = float(ctx.param("sens", 1.0))
-    sens_x = SENS * (cols / 11.0) * sens
-    sens_y = SENS * (rows / 16.0) * sens
-    pal_idx = palette_index(ctx.param("palette", 0))
+    base_sens_x = SENS * (cols / 11.0)
+    base_sens_y = SENS * (rows / 16.0)
+    last_pal_param = ctx.param("palette", "starlight")
+    pal_idx = palette_index(last_pal_param)
     high_res = cv.high_res
     rand = random.random
     uniform = random.uniform
@@ -674,12 +966,12 @@ async def run(ctx):
         cursor_on = True  # cleared once faded, so ticks wraparound can never re-light it
         sparkle_accum = 0.0
         tick = 0
-        decay = int(ctx.param("decay", TRAIL_DECAY_Q8))
-        par = array("i", [cv.n, 0 if decay < 0 else (255 if decay > 255 else decay)])
+        par = array("i", [cv.n, TRAIL_DECAY_Q8])
         bufs = (cv.tr, cv.tg, cv.tb, fb)
-        offline_ms = int(ctx.param("offline_ms", OFFLINE_MS))
+        offline_ms = int(_float_param(ctx.param("offline_ms", OFFLINE_MS), OFFLINE_MS, 0.0, 3600000.0))
         last_pkt = last_active  # a panel nobody talks to starts bouncing after offline_ms
         offline = False
+        idle_bouncing = False
         bvx = BOUNCE_VX * (cols / 11.0) * (1.0 if rand() < 0.5 else -1.0)
         bvy = BOUNCE_VY * (rows / 16.0) * (1.0 if rand() < 0.5 else -1.0)
         err_o = ((rows - 1) * cols + cols - 1) * 3  # top-right pixel
@@ -688,41 +980,82 @@ async def run(ctx):
             now = ctx.now_ms()
             tick = (tick + 1) & 0xFFFF
 
+            # 0. Poll live scene options (safe fallback on malformed values)
+            pal_param = ctx.param("palette", "starlight")
+            if pal_param != last_pal_param:
+                last_pal_param = pal_param
+                pal_idx = palette_index(pal_param)
+
+            style_name = ctx.param("trail_style", DEFAULT_TRAIL_STYLE)
+            style = TRAIL_STYLES.get(style_name, TRAIL_STYLES[DEFAULT_TRAIL_STYLE])
+            grav_q12, drag_q8, st_sp_rate, st_splat_k, st_halo, vx_jit, vy_bias, vy_jit, hue_jit, l_min, l_max = style
+            cv.sp_par[3] = grav_q12
+            cv.sp_par[4] = drag_q8
+
+            click_effect = ctx.param("click_effect", DEFAULT_CLICK_EFFECT)
+            if click_effect not in CLICK_EFFECTS:
+                click_effect = DEFAULT_CLICK_EFFECT
+
+            mirror_mode = ctx.param("mirror", DEFAULT_MIRROR)
+            if mirror_mode not in MIRROR_MODES:
+                mirror_mode = DEFAULT_MIRROR
+
+            if "persistence" in ctx.params:
+                decay = _persistence_to_decay(ctx.params.get("persistence"))
+            elif "decay" in ctx.params:
+                decay = int(_float_param(ctx.params.get("decay"), TRAIL_DECAY_Q8, 0.0, 255.0))
+            else:
+                decay = TRAIL_DECAY_Q8
+            par[1] = 0 if decay < 0 else (255 if decay > 255 else decay)
+
+            sp_amount = _float_param(ctx.param("sparkles", 1.0), 1.0, 0.0, 2.5)
+            sens = _float_param(ctx.param("sens", 1.0), 1.0, 0.1, 4.0)
+            sens_x = base_sens_x * sens
+            sens_y = base_sens_y * sens
+            idle_s = _float_param(ctx.param("idle_bounce", IDLE_BOUNCE_S), IDLE_BOUNCE_S, 0.0, 3600.0)
+            idle_ms = int(idle_s * 1000.0)
+            if idle_ms <= 0:
+                idle_bouncing = False
+
             # 1. Drain all pending mouse datagrams (also answers BPING)
             dx, dy, wheel, _buttons, clicks, npkt = receiver.poll()
             if npkt:
                 last_pkt = now
                 if offline:  # the PC is back: it takes over from the current bounce position
                     offline = False
+                    idle_bouncing = False
                     last_active = now
                     cursor_on = True
             elif not offline and offline_ms > 0 and ticks_diff(now, last_pkt) >= offline_ms:
                 offline = True
 
+            has_input = bool(dx or dy or wheel or clicks)
+            if has_input:
+                last_active = now
+                idle_bouncing = False
+                cursor_on = True
+            elif not offline and not idle_bouncing and idle_ms > 0 and ticks_diff(now, last_active) >= idle_ms:
+                idle_bouncing = True
+
             if wheel:
                 hue_f = (hue_f + wheel * 4.0) % 64.0
-                last_active = now
-                cursor_on = True
             if clicks & lumitron_mouse.BTN_RIGHT:
                 pal_idx = (pal_idx + 1) % len(PALETTES)
-                last_active = now
-                cursor_on = True
             if clicks & lumitron_mouse.BTN_MIDDLE:
                 cv.clear()
-                last_active = now
-                cursor_on = True
 
             pal_name, pal, glint_rgb = PALETTES[pal_idx]
             pr, pg, pb = pal
 
             if clicks & lumitron_mouse.BTN_RIGHT:
                 ci = int(hue_f) & 63
-                cv.splat(cx, cy, pr[ci], pg[ci], pb[ci], 0.9)
+                for mx, my, _, _ in _mirror_coords(cx, cy, max_x, max_y, mirror_mode):
+                    cv.splat(mx, my, pr[ci], pg[ci], pb[ci], 0.9)
 
-            # 2. Relative motion (or the offline bounce) -> virtual cursor, continuous trail + stardust wake
+            # 2. Relative motion (or offline/idle bounce) -> virtual cursor, continuous trail + stardust wake
+            bouncing = offline or idle_bouncing
             moving = False
-            if offline:
-                last_active = now
+            if bouncing:
                 cursor_on = True
                 moving = True
                 ox = cx
@@ -750,10 +1083,9 @@ async def run(ctx):
                 cx = 0.0 if cx < 0.0 else (max_x if cx > max_x else cx)  # tiny panels / huge speeds
                 cy = 0.0 if cy < 0.0 else (max_y if cy > max_y else cy)
                 if hx_ or hy_:
-                    cv.edge_sparks(cx, cy, hx_, hy_, pal, glint_rgb, hue_f)
+                    for mx, my, sx_s, sy_s in _mirror_coords(cx, cy, max_x, max_y, mirror_mode):
+                        cv.edge_sparks(mx, my, hx_ * sx_s, hy_ * sy_s, pal, glint_rgb, hue_f)
             elif dx or dy:
-                last_active = now
-                cursor_on = True
                 moving = True
                 ox = cx
                 oy = cy
@@ -771,52 +1103,68 @@ async def run(ctx):
                     if steps > 14:
                         steps = 14
                     inv = 1.0 / steps
-                    strength = 0.65 if dist < 1.5 else (0.80 / (1.0 + dist * 0.06))
+                    strength = (0.65 if dist < 1.5 else (0.80 / (1.0 + dist * 0.06))) * st_splat_k
+                    splat_fn = cv.splat_halo if st_halo else cv.splat
                     for i in range(1, steps + 1):
                         t = i * inv
                         hue_f = (hue_f + dist * inv * 0.9) % 64.0
                         ci = int(hue_f) & 63
-                        cv.splat(ox + sdx * t, oy + sdy * t, pr[ci], pg[ci], pb[ci], strength)
+                        px = ox + sdx * t
+                        py = oy + sdy * t
+                        for mx, my, _, _ in _mirror_coords(px, py, max_x, max_y, mirror_mode):
+                            splat_fn(mx, my, pr[ci], pg[ci], pb[ci], strength)
 
-                    sparkle_accum += dist * (1.25 if high_res else 0.95)
-                    max_spawn = 5 if high_res else 3
-                    spawned = 0
-                    gr, gg, gb = glint_rgb
-                    while sparkle_accum >= 0.80 and spawned < max_spawn:
-                        sparkle_accum -= 0.80
-                        spawned += 1
-                        u = rand()
-                        sx = ox + sdx * u + uniform(-0.45, 0.45)
-                        sy = oy + sdy * u + uniform(-0.45, 0.45)
-                        svx = sdx * 0.03 + uniform(-0.045, 0.045)
-                        svy = sdy * 0.03 + uniform(-0.035, 0.055)
-                        if rand() < 0.45:
-                            cv.spawn(sx, sy, svx, svy, gr, gg, gb, 38, 88, 1)
-                        else:
-                            ci = int((hue_f + uniform(-5.0, 5.0)) % 64.0) & 63
-                            cv.spawn(sx, sy, svx, svy, pr[ci], pg[ci], pb[ci], 38, 88, 0)
-                    if sparkle_accum > 4.0:
-                        sparkle_accum = 4.0  # fast flicks: don't bank a backlog of sparkles
+                    if sp_amount > 0.0:
+                        m_div = 1.0 if mirror_mode == "none" else (1.5 if mirror_mode == "horiz" else 2.2)
+                        sparkle_accum += dist * (1.25 if high_res else 0.95) * st_sp_rate * sp_amount / m_div
+                        max_spawn = 6 if high_res else 4
+                        spawned = 0
+                        gr, gg, gb = glint_rgb
+                        while sparkle_accum >= 0.80 and spawned < max_spawn:
+                            sparkle_accum -= 0.80
+                            spawned += 1
+                            u = rand()
+                            sx = ox + sdx * u + uniform(-0.45, 0.45)
+                            sy = oy + sdy * u + uniform(-0.45, 0.45)
+                            svx = sdx * 0.03 + uniform(-vx_jit, vx_jit)
+                            svy = sdy * 0.03 + vy_bias + uniform(-vy_jit, vy_jit)
+                            is_gl = 1 if rand() < 0.45 else 0
+                            if is_gl:
+                                sr, sg, sb = gr, gg, gb
+                            else:
+                                ci = int((hue_f + uniform(-hue_jit, hue_jit)) % 64.0) & 63
+                                sr, sg, sb = pr[ci], pg[ci], pb[ci]
+                            for mx, my, sx_s, sy_s in _mirror_coords(sx, sy, max_x, max_y, mirror_mode):
+                                cv.spawn(mx, my, svx * sx_s, svy * sy_s, sr, sg, sb, l_min, l_max, is_gl)
+                        if sparkle_accum > 4.0:
+                            sparkle_accum = 4.0  # fast flicks: don't bank a backlog of sparkles
                 else:
                     ci = int(hue_f) & 63
-                    cv.splat(cx, cy, pr[ci], pg[ci], pb[ci], 0.35)  # pushing against an edge
+                    for mx, my, _, _ in _mirror_coords(cx, cy, max_x, max_y, mirror_mode):
+                        cv.splat(mx, my, pr[ci], pg[ci], pb[ci], 0.35 * st_splat_k)  # pushing against an edge
 
             if clicks & lumitron_mouse.BTN_LEFT:
-                last_active = now
-                cursor_on = True
-                cv.burst(cx, cy, pal, glint_rgb, hue_f)
+                pts = _mirror_coords(cx, cy, max_x, max_y, mirror_mode)
+                b_scale = 1.0 if len(pts) == 1 else (0.7 if len(pts) == 2 else 0.5)
+                for mx, my, _, _ in pts:
+                    cv.burst(mx, my, pal, glint_rgb, hue_f, click_effect, b_scale)
 
             hue_f = (hue_f + 0.08) % 64.0  # gentle ambient hue drift
 
-            # 3. Decay the trail and seed ctx.fb from it (kernel), then sparkles on top
+            # 3. Decay the trail and seed ctx.fb from it (kernel), then rings, sparkles & HDR on top
             DECAY(par, bufs)
+            cv.draw_rings(fb)
             cv.draw_sparkles(fb)
             hl = cv.draw_hdr(fb)
             if hl:
                 ctx.out.hdr = hl  # raised above the LUT peak by present(), within the budget
 
-            # 4. Cursor head: bright pearl-tinted beacon that fades out when idle
-            idle = ticks_diff(now, last_active) if cursor_on else CURSOR_IDLE_FADE_MS
+            # 4. Cursor head: bright pearl-tinted beacon that fades out when idle (stays lit while bouncing)
+            if bouncing:
+                idle = 0
+                cursor_on = True
+            else:
+                idle = ticks_diff(now, last_active) if cursor_on else CURSOR_IDLE_FADE_MS
             if idle < 0 or idle >= CURSOR_IDLE_FADE_MS:
                 cursor_on = False
             else:
@@ -824,12 +1172,14 @@ async def run(ctx):
                 k = (1.0 - idle / float(CURSOR_IDLE_FADE_MS)) * pulse
                 ci = int(hue_f) & 63
                 gr, gg, gb = glint_rgb
-                hx = int(cx + 0.5)
-                hy = int(cy + 0.5)
-                add_px(fb, (hy * cols + hx) * 3,
-                       int((pr[ci] * 0.45 + gr * 0.55) * k),
-                       int((pg[ci] * 0.45 + gg * 0.55) * k),
-                       int((pb[ci] * 0.45 + gb * 0.55) * k))
+                hr = int((pr[ci] * 0.45 + gr * 0.55) * k)
+                hg = int((pg[ci] * 0.45 + gg * 0.55) * k)
+                hb = int((pb[ci] * 0.45 + gb * 0.55) * k)
+                for mx, my, _, _ in _mirror_coords(cx, cy, max_x, max_y, mirror_mode):
+                    hx = int(mx + 0.5)
+                    hy = int(my + 0.5)
+                    if 0 <= hx < cols and 0 <= hy < rows:
+                        add_px(fb, (hy * cols + hx) * 3, hr, hg, hb)
 
             # 5. Red top-right dot while WiFi is down (re-checked: the coordinator reconnects)
             if tick % WIFI_RECHECK_FRAMES == 0:
@@ -840,8 +1190,9 @@ async def run(ctx):
                 fb[err_o + 2] = 0
 
             if not IS_MICROPYTHON:  # desktop status line only (the board ignores it)
+                mode_tag = " OFFLINE" if offline else (" IDLE" if idle_bouncing else "")
                 ctx.status("UDP :%d (%s) | pos %.2f,%.2f%s | %s | %s kernel | pkts %d"
-                           % (receiver.port, net.ip or "127.0.0.1", cx, cy, " OFFLINE" if offline else "",
+                           % (receiver.port, net.ip or "127.0.0.1", cx, cy, mode_tag,
                               pal_name, KERNEL_NAME,
                               receiver.packets_received))
             await ctx.present()

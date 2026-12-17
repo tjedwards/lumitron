@@ -76,6 +76,7 @@ SCENE_MODULES = [
     "demo_aquarium.py",
     "demo_falling.py",
     "demo_wordmark.py",
+    "demo_static_color.py",
     "demo_screenshot.py",
     "demo_clock.py",
     "demo_mouse.py",

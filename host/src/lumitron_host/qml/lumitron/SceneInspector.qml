@@ -16,6 +16,15 @@ Card {
     function hasParam(key) { return sceneParams[key] !== null && sceneParams[key] !== undefined; }
     function paramVal(opt) { return hasParam(opt.key) ? sceneParams[opt.key] : opt["default"]; }
     function hasAnyParam() { return Object.keys(sceneParams).length > 0; }
+    // An option with "show_if": [keys] shows only while every one of those (bool) options is on.
+    function shown(opt) {
+        var keys = Array.isArray(opt.show_if) ? opt.show_if : (opt.show_if ? [opt.show_if] : []);
+        for (var i = 0; i < keys.length; i++) {
+            var dep = sceneOptions.find((o) => o.key === keys[i]);
+            if (!dep || !Boolean(paramVal(dep))) return false;
+        }
+        return true;
+    }
     function shortChoices(choices) {
         if (!Array.isArray(choices) || choices.length > 4) return false;
         for (var i = 0; i < choices.length; i++) {
@@ -146,6 +155,7 @@ Card {
                         required property var modelData
                         readonly property var opt: modelData
                         readonly property var curVal: insp.paramVal(opt)
+                        visible: insp.shown(opt)
                         Layout.fillWidth: true; spacing: 6
 
                         // choice: segmented control for <=4 short items, wrapping pills otherwise
