@@ -15,12 +15,12 @@ Rail state comes from, in priority order:
      Molex 5V -> 10k -> pin -> 15k -> GND (~3.0 V when Molex is present).
   2. Events from the PC daemon (set_rail("usb", "pc") before suspend,
      set_rail("main", "pc") on resume) -- early warning, before the rail switches.
-  3. The device default ("rail_default"). Today's hardware has no USB fallback
-     circuit and is always on main, so the default is "main"; set "usb" for
-     builds with the fallback circuit so a panel booting on USB never overdraws.
+  3. The device default ("rail_default"), "usb" when unset so a board missing its
+     power settings never overdraws a USB port (2026-12-17 brownout). Boards on
+     their own supply with no sense pin set "main" explicitly.
 
 Device config (optional, in devices.DEVICES[id]["power"] or the profile):
-  rail_default   "main" | "usb"        (default "main")
+  rail_default   "main" | "usb"        (default "usb")
   sense_pin      GPIO number or None   (default None)
   main_total_ma  total 5V budget on main (default 2500, matches MAX_CURRENT_MA)
   usb_total_ma   total 5V budget on USB  (default 900, USB 3 port)
@@ -66,7 +66,10 @@ class Power:
         self.main_total_ma = float(p.get("main_total_ma", 2500))
         self.usb_total_ma = float(p.get("usb_total_ma", 900))
         self.usb_esp_ma = float(p.get("usb_esp_ma", 120))
-        default = p.get("rail_default", RAIL_MAIN)
+        # No rail_default: fail safe on the USB budget (a board without its power settings must never
+        # draw main-rail current from a USB port). Main comes from the sense pin, the PC's resume event,
+        # or an explicit "rail_default": "main" for boards on their own supply.
+        default = p.get("rail_default", RAIL_USB)
         if not IS_MICROPYTHON and hasattr(os, "environ"):
             default = os.environ.get("LUMITRON_RAIL", default)
         self.rail = RAIL_USB if default == RAIL_USB else RAIL_MAIN

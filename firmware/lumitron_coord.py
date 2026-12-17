@@ -1294,12 +1294,17 @@ def _unit(v):
 
 def main(config=None):
     coord = Coordinator(config)  # lights the status LED (boot)
+    stopped = False
     try:
         asyncio.run(coord.run())
     except KeyboardInterrupt:
+        stopped = True
         print("\n[coord] stopped")
     finally:
         coord.out.blank()
         if hasattr(coord.np, "close"):
             coord.np.close()
-        coord.led.off()  # dark LED = coordinator not running (Ctrl-C, mpremote, crash)
+        if stopped:
+            coord.led.repl()  # steady dim white: stopped at the REPL (Ctrl-C, mpremote, USB setup)
+        else:
+            coord.led.off()  # dark LED = coordinator not running (crash; slotboot resets or shows red)

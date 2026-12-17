@@ -15,6 +15,7 @@ Two-layer model:
        boot    white  x1   coordinator starting
        rolled_back magenta x2  an OTA update failed its trial and was rolled back (until dismissed)
        abi     violet x3   an OTA update needs a different MicroPython (USB reflash)
+  Stopped: steady dim white (`repl`) once Ctrl-C / a USB tool stops the coordinator at the REPL.
   3. On top:
        - One-shot single white flash on command received (`cmd`) or config reload (`config`).
        - PC debug override (`led` command, with a lease).
@@ -62,6 +63,7 @@ DEFAULT_STATES = {
     "abi":         {"color": (150, 0, 255), "n": 3},  # violet x3: an update needs another MicroPython
     "cmd":    {"color": (255, 255, 255)},         # white, one-shot single flash
     "config": {"color": (255, 255, 255)},         # white, one-shot config flash
+    "repl":   {"color": (255, 255, 255)},         # white, steady: stopped at the REPL (Ctrl-C / USB tools)
 }
 FLASH_MS = {"cmd": 120, "config": 250}
 PC_PATTERNS = ("solid", "blink", "breathe", "flash")
@@ -276,6 +278,13 @@ class StatusLed:
     def off(self):
         try:
             self._write(b"\x00\x00\x00")
+        except Exception:
+            pass
+
+    def repl(self):
+        """Steady dim white: the coordinator was stopped and the board sits at the REPL (dev/USB mode)."""
+        try:
+            self._write(encode(self.colors.get("repl", DEFAULT_STATES["repl"]["color"]), self.level, self.order))
         except Exception:
             pass
 

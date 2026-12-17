@@ -483,6 +483,23 @@ def check_fade_black():
             check(sum(ctx.out.nb) > 0, "dark grey is lifted at full level")
 
 
+def check_power_default():
+    """No power settings -> USB rail (fail safe, 2026-12-17 brownout); explicit main still honoured."""
+    saved = os.environ.pop("LUMITRON_RAIL", None)
+    try:
+        cfg = dict(devices.get_device_config("21x32"))
+        cfg.pop("power", None)
+        p = Power(cfg)
+        check(p.rail == "usb" and p.source == "default", "power: no power settings boots on the USB rail")
+        cfg["power"] = {"rail_default": "main"}
+        check(Power(cfg).rail == "main", "power: explicit rail_default main is kept")
+        p.set_rail("main", "pc")
+        check(p.rail == "main", "power: the PC's resume still raises the budget without a sense pin")
+    finally:
+        if saved is not None:
+            os.environ["LUMITRON_RAIL"] = saved
+
+
 def check_power_hold():
     """A PC 'usb' warning must survive while the main-rail sense pin still reads high."""
     import lumitron_power
@@ -1237,6 +1254,17 @@ def check_status_led():
     off.set_override((1, 2, 3), ("solid",), 5)
     check(off.name() is None and off._flash is None and off._override is None,
           "led: a device without a status LED reports led null and keeps no state")
+
+    # Stopped at the REPL: steady dim white at the configured level, distinct from dark (off)
+    rp = L.StatusLed({"status_led": {"pin": 21, "order": "rgb"}})
+    rp.repl()
+    check(rp.last == L.encode((255, 255, 255), L.DEFAULT_LEVEL) and rp.last != bytes(3),
+          "led: repl() writes steady dim white")
+    rp.configure({"repl": {"color": [0, 0, 40]}})
+    rp.repl()
+    check(rp.last == L.encode((0, 0, 40), L.DEFAULT_LEVEL), "led: repl colour is configurable")
+    rp.off()
+    check(rp.last == bytes(3), "led: off() still writes dark")
 
 
 def check_scene_catalog():
@@ -3031,6 +3059,7 @@ if __name__ == "__main__":
     check_wordmark()
     check_mouse()
     check_fade_black()
+    check_power_default()
     check_power_hold()
     check_power_fast_drop()
     check_coordinator()
