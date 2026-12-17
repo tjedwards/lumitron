@@ -2773,6 +2773,29 @@ def check_tcp_1a():
     ctl.close()
 
 
+def check_networks():
+    """Several known Wi-Fi networks: validation, order (Set up panel's "wifi" first) and picking one in range."""
+    import lumitron_net
+    a = {"ssid": "Home", "password": "Password1"}
+    b = {"ssid": "Cafe", "password": ""}
+    c = {"ssid": "Dads", "password": "Password3"}
+    check(devices.valid_networks([a, b]) and not devices.valid_networks([]) and not devices.valid_networks([a] * 9)
+          and not devices.valid_networks([{"ssid": "x", "password": "short"}]) and not devices.valid_networks(a),
+          "networks: 1-8 valid entries accepted, empty / too many / bad password / not a list refused")
+    d = devices.sanitize_device_entry({"wifi": c, "networks": [a, c, b]})
+    check(devices.known_networks(d) == [("Dads", "Password3"), ("Home", "Password1"), ("Cafe", "")]
+          and devices.known_networks({"networks": [b]}) == [("Cafe", "")] and devices.known_networks({}) == [],
+          "networks: \"wifi\" first, then the list, no SSID twice; a list alone works")
+    bad = devices.sanitize_device_entry({"wifi": a, "networks": [a, {"ssid": ""}]})
+    check("networks" not in bad and bad["wifi"] == a, "networks: a bad list is dropped, the single wifi kept")
+    known = devices.known_networks({"networks": [a, b, c]})
+    pick = lumitron_net.pick_network
+    check(pick(known, [("Neighbour", -40), ("Cafe", -70), ("Dads", -55)])[0] == "Dads"
+          and pick(known, [("Neighbour", -30)])[0] == "Home" and pick(known, [])[0] == "Home"
+          and pick(known, [("Cafe", -80)]) == ("Cafe", ""),
+          "networks: joins the strongest known network in range, else tries the first")
+
+
 def check_device_json():
     """device.json: valid keys applied, bad values dropped, corrupt/missing files never fatal."""
     import json
@@ -3025,6 +3048,7 @@ if __name__ == "__main__":
     check_clock_scene_options()
     check_tcp_1a()
     check_device_json()
+    check_networks()
     check_device_settings()
     check_protocol_fixtures()
     check_bundle_allowlist()

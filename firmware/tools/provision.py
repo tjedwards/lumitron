@@ -46,6 +46,54 @@ import ota_dev  # noqa: E402
 import ota_manifest as om  # noqa: E402
 
 BACKUP_DIR = os.path.expanduser("~/.config/lumitron/backup")
+# Known Wi-Fi networks for every board (never in the repo): name line, password line, blank line between pairs;
+# a password line of "-" means an open network. Read when it exists unless --keep-wifi.
+NETWORKS_FILE = os.path.expanduser("~/.config/lumitron/networks.txt")
+
+
+def parse_networks(text):
+    """[{"ssid", "password"}] from the networks file text. Raises ProvisionError naming the entry, never a
+    password. Lines are kept exactly (Wi-Fi names and passwords may start or end with spaces)."""
+    nets, seen = [], set()
+    blocks, cur = [], []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if line.strip() == "":   # blank (or spaces only) separates entries
+            if cur:
+                blocks.append(cur)
+                cur = []
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append(cur)
+    for i, b in enumerate(blocks, 1):
+        if len(b) != 2:
+            raise ProvisionError("networks file: entry %d has %d line(s); expected a name line then a password "
+                                 "line (\"-\" for an open network)" % (i, len(b)))
+        w = {"ssid": b[0], "password": "" if b[1] == "-" else b[1]}
+        if not devices.valid_wifi(w):
+            raise ProvisionError("networks file: entry %d (%r) is not valid: name 1-32 bytes, password 8-64 "
+                                 "characters or \"-\"" % (i, b[0]))
+        if w["ssid"] in seen:
+            raise ProvisionError("networks file: %r appears twice" % w["ssid"])
+        seen.add(w["ssid"])
+        nets.append(w)
+    if not 1 <= len(nets) <= devices.MAX_NETWORKS:
+        raise ProvisionError("networks file: %d networks; 1-%d fit on a board" % (len(nets), devices.MAX_NETWORKS))
+    return nets
+
+
+def load_networks(path):
+    try:
+        st = os.stat(path)
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as e:
+        raise ProvisionError("cannot read networks file %s: %s" % (path, e.strerror or e))
+    except UnicodeDecodeError:
+        raise ProvisionError("networks file %s is not UTF-8 text" % path)
+    if st.st_mode & 0o077:
+        print("WARNING: %s is readable by other users (chmod 600 it)" % path, file=sys.stderr)
+    return parse_networks(text)
 BACKUP_FILES = ("/device.json", "/local_secrets.py", "/slot.json", "/ota_key.json")
 SECRET_BOARD_PATHS = ("/device.json", "/local_secrets.py")
 ESPRESSIF_VID = 0x303A
@@ -241,6 +289,10 @@ def _format_device_summary(dev):
     if isinstance(dev.get("wifi"), dict):
         w = dev["wifi"]
         parts.append("wifi=%r(%s)" % (w.get("ssid", ""), "pw" if w.get("password") else "open"))
+    if isinstance(dev.get("networks"), list):
+        parts.append("networks=[%s]" % ", ".join(
+            "%r(%s)" % (w.get("ssid", ""), "pw" if w.get("password") else "open")
+            for w in dev["networks"] if isinstance(w, dict)))
     if isinstance(dev.get("tz"), dict):
         tz = dev["tz"]
         parts.append("tz=%s%s" % (tz.get("offset_hours"), "+dst" if tz.get("us_dst") else ""))
@@ -480,6 +532,7 @@ def provision(
     build_fn=None,
     seed_fn=None,
     getpass_fn=getpass.getpass,
+    networks_file=NETWORKS_FILE,
     input_fn=input,
     run_cmd=subprocess.run,
     esptool_cmd=None,
@@ -777,6 +830,10 @@ def provision(
         dev.pop("feed_url", None)
         dev["dev_feed"] = False
 
+    nets_path = args.networks or (networks_file if not args.keep_wifi and os.path.exists(networks_file) else None)
+    if nets_path:
+        dev["networks"] = load_networks(nets_path)
+
     ssid = None
     password = None
     force_write_dev = False
@@ -885,7 +942,11 @@ def build_parser():
     ap.add_argument("--profile", help="Panel profile (%s)" % ", ".join(sorted(devices.PANEL_PROFILES)))
     wifi_grp = ap.add_mutually_exclusive_group()
     wifi_grp.add_argument("--ssid", help="Wi-Fi SSID (password prompted via getpass)")
-    wifi_grp.add_argument("--keep-wifi", action="store_true", help="Keep existing Wi-Fi credentials")
+    wifi_grp.add_argument("--keep-wifi", action="store_true",
+                          help="Keep existing Wi-Fi credentials (and don't read %s)" % NETWORKS_FILE)
+    ap.add_argument("--networks", metavar="FILE",
+                   help="Known Wi-Fi networks for the board to join whichever is in range: name line, password "
+                        "line ('-' = open), blank line between (default: %s when it exists)" % NETWORKS_FILE)
     ap.add_argument("--tz-offset", type=float, default=None, help="Standard-time UTC offset in hours (e.g. -6)")
     dst_grp = ap.add_mutually_exclusive_group()
     dst_grp.add_argument("--us-dst", dest="us_dst", action="store_true", default=None, help="Enable US DST")

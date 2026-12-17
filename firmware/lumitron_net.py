@@ -6,7 +6,8 @@ lumitron_net.py -- Async WiFi + NTP for the coordinator and scenes (never blocks
   await net.sync_time()         # async SNTP (no blocking ntptime.settime())
   asyncio.create_task(net.maintain())   # reconnect with backoff, NTP resync every 6 h
 
-Credentials from device.json "wifi" (devices.local_settings; legacy fallback: local_secrets.py). On desktop Python every
+Credentials from device.json "wifi" plus "networks" (devices.local_settings; legacy fallback: local_secrets.py).
+With more than one known network, each connect scans and joins the strongest one in range. On desktop Python every
 call succeeds immediately (the OS already has the network and the clock).
 
 Only DNS (socket.getaddrinfo) can block briefly; it runs at boot and on resync.
@@ -30,6 +31,7 @@ import devices
 _S = devices.local_settings()
 WIFI_SSID = _S["wifi_ssid"]
 WIFI_PASS = _S["wifi_pass"]
+NETWORKS = _S["networks"]   # [(ssid, password)], the first is WIFI_SSID
 NTP_HOST = _S["ntp_host"]
 del _S
 
@@ -43,6 +45,19 @@ HEALTH_CHECK_MS = 5000
 BACKOFF_MAX_MS = 120000
 
 
+def pick_network(known, seen):
+    """The known (ssid, password) with the strongest signal among `seen` [(ssid, rssi)]; the first known one
+    when none is in range (it may be hidden, or the scan missed it)."""
+    best, best_rssi = None, None
+    for ssid, rssi in seen:
+        if best_rssi is None or rssi > best_rssi:
+            for k in known:
+                if k[0] == ssid:
+                    best, best_rssi = k, rssi
+                    break
+    return best or known[0]
+
+
 def _ntp_delta():
     # Seconds between the NTP epoch (1900) and this port's time epoch (1970 or 2000)
     return 2208988800 if time.gmtime(0)[0] == 1970 else 3155673600
@@ -52,6 +67,7 @@ class Net:
     def __init__(self):
         self.wlan = None
         self.ip = ""
+        self.ssid = WIFI_SSID         # the network last tried / joined
         self.connected = not IS_MICROPYTHON
         self.last_sync_ms = None
         self.synced = not IS_MICROPYTHON
@@ -71,7 +87,24 @@ class Net:
         w = self.wlan
         w.active(True)
         if not w.isconnected():
-            w.connect(WIFI_SSID, WIFI_PASS)
+            ssid, pw = NETWORKS[0] if len(NETWORKS) < 2 else pick_network(NETWORKS, self._scan())
+            self.ssid = ssid
+            w.connect(ssid, pw)
+
+    def _scan(self):
+        """[(ssid str, rssi)] in range; [] if the scan fails (blocks ~2 s, only when connecting)."""
+        try:
+            found = self.wlan.scan()
+        except Exception as e:
+            print("[net] scan failed: %s" % e)
+            return []
+        out = []
+        for ap in found:
+            try:
+                out.append((ap[0].decode(), ap[3]))
+            except Exception:
+                pass
+        return out
 
     def _on_connected(self):
         w = self.wlan
@@ -95,9 +128,9 @@ class Net:
             if not self.connected:
                 self._on_connected()
             return True
-        print("[net] Connecting to WiFi: %s..." % WIFI_SSID)
         try:
             self._start_connect()
+            print("[net] Connecting to WiFi: %s..." % self.ssid)
         except Exception as e:
             print("[net] connect error: %s" % e)
             return False

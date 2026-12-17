@@ -212,6 +212,7 @@ class ProvisionTests(unittest.TestCase):
             backup_root=self.backup_root,
             build_fn=self._build_fn(),
             seed_fn=lambda: TEST_DEV_SEED,
+            networks_file=os.path.join(self.tmp.name, "no-networks.txt"),   # never the real one
         )
         defaults.update(kw)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -728,6 +729,64 @@ class ProvisionTests(unittest.TestCase):
         self.assertIsInstance(board.read_device_json(), dict)
 
     # --- Secrets never in stdout/stderr + ota_dev redaction ---
+    # --- Known networks file ---
+    def _nets_file(self, text, mode=0o600):
+        path = os.path.join(self.tmp.name, "networks.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(path, mode)
+        return path
+
+    def test_networks_file_parsed_written_and_never_printed(self):
+        path = self._nets_file("Home Net\nHomePassword1\n\nCafe\n-\n\n\n Spacey \n pass word 9 \n")
+        board = FakeBoard(files={"/device.json": json.dumps({"profile": "21x32"}).encode()})
+        rc, out, err = self._run(["--port", board.port, "--version", "0.5.0"], board, networks_file=path)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertEqual(board.read_device_json()["networks"], [
+            {"ssid": "Home Net", "password": "HomePassword1"},
+            {"ssid": "Cafe", "password": ""},
+            {"ssid": " Spacey ", "password": " pass word 9 "},
+        ])
+        for secret in ("HomePassword1", "pass word 9"):
+            self.assertNotIn(secret, out + err)
+        self.assertIn("networks=['Home Net'(pw), 'Cafe'(open), ' Spacey '(pw)]", out)
+        self.assertNotIn("WARNING", err)
+        dumped = json.dumps(ota_dev.redact_device_json(board.read_device_json()))
+        self.assertNotIn("HomePassword1", dumped)
+        self.assertIn("Home Net", dumped)
+
+        # --keep-wifi ignores the default file; an explicit --networks still applies
+        board2 = FakeBoard(files={"/device.json": json.dumps({"profile": "21x32"}).encode()})
+        rc, out, err = self._run(["--port", board2.port, "--version", "0.5.0", "--keep-wifi"], board2,
+                                 networks_file=path)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertNotIn("networks", board2.read_device_json())
+
+    def test_networks_file_errors_name_the_entry_not_the_password(self):
+        cases = [
+            ("Home\nHomePassword1\nextra\n", "entry 1 has 3 line(s)"),
+            ("Home\nshort\n", "entry 1 ('Home') is not valid"),
+            ("A\nPassword123\n\nA\nPassword456\n", "'A' appears twice"),
+            ("\n\n", "0 networks"),
+            ("".join("N%d\nPassword%02d\n\n" % (i, i) for i in range(9)), "9 networks"),
+        ]
+        for text, why in cases:
+            with self.subTest(why=why):
+                path = self._nets_file(text)
+                board = FakeBoard(files={"/device.json": b"{}"})
+                rc, out, err = self._run(["--port", board.port, "--version", "0.5.0", "--networks", path], board)
+                self.assertEqual(rc, 1)
+                self.assertIn(why, err)
+                self.assertNotIn("short", err.replace("'Home') is not valid", ""))
+                self.assertNotIn("device.json", [op[1] for op in board.ops if op[0] == "write"])
+
+    def test_networks_file_readable_by_others_warns(self):
+        path = self._nets_file("Home\nHomePassword1\n", mode=0o644)
+        board = FakeBoard(files={"/device.json": b"{}"})
+        rc, out, err = self._run(["--port", board.port, "--version", "0.5.0", "--networks", path], board)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertIn("chmod 600", err)
+
     def test_secrets_never_in_stdout_and_ota_dev_redaction(self):
         secret_pw = "UltraSecretWifiPass42!"
         secret_tok = "TokenSecretValue987654321WXYZ"

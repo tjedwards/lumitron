@@ -441,6 +441,10 @@ def redact_device_json(dev):
             out["wifi"] = "<redacted>"
     if "control_token" in out:
         out["control_token"] = "<redacted>" if out["control_token"] else ""
+    if "networks" in out:
+        nets = out["networks"] if isinstance(out["networks"], list) else []
+        out["networks"] = [{"ssid": w.get("ssid", ""), "password": "<redacted>" if w.get("password") else ""}
+                           if isinstance(w, dict) else "<redacted>" for w in nets]
     return out
 
 

@@ -96,8 +96,10 @@ PANEL_PROFILES = {
 DEVICE_JSON = "/device.json"   # absolute: the app may later run from an OTA slot directory
 DEVICE_KEYS = ("name", "profile", "pin", "notes", "status_led", "power",
                "channel", "auto_update", "feed_url", "dev_feed",  # OTA keys: protocol/OTA.md section 7
-               "wifi", "tz", "control_token")                     # provisioning (lumitron setup)
-SECRET_KEYS = ("wifi", "control_token")  # never printed, not even when invalid
+               "wifi", "tz", "control_token",                    # provisioning (lumitron setup)
+               "networks")                                        # more known Wi-Fi (provision.py --networks)
+SECRET_KEYS = ("wifi", "control_token", "networks")  # never printed, not even when invalid
+MAX_NETWORKS = 8
 TOKEN_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 DEVICES = {}
 
@@ -125,6 +127,8 @@ def _valid_device_value(key, v):
         return isinstance(v, bool)
     if key == "wifi":
         return valid_wifi(v)
+    if key == "networks":
+        return valid_networks(v)
     if key == "tz":
         return valid_tz(v)
     if key == "control_token":
@@ -145,6 +149,23 @@ def valid_wifi(v):
         return False
     n, m = len(v["ssid"].encode()), len(pw.encode())
     return 1 <= n <= 32 and (m == 0 or 8 <= m <= 64)
+
+
+def valid_networks(v):
+    """A list of 1..MAX_NETWORKS valid_wifi entries (the board joins whichever is in range)."""
+    return isinstance(v, list) and 1 <= len(v) <= MAX_NETWORKS and all(valid_wifi(w) for w in v)
+
+
+def known_networks(d):
+    """[(ssid, password)] from a device.json dict: "wifi" first (what Set up panel wrote), then "networks",
+    without repeating an SSID."""
+    out = []
+    seen = set()
+    for w in ([d["wifi"]] if d.get("wifi") else []) + list(d.get("networks") or ()):
+        if w["ssid"] not in seen:
+            seen.add(w["ssid"])
+            out.append((w["ssid"], w.get("password", "")))
+    return out
 
 
 def valid_tz(v):
@@ -188,12 +209,15 @@ def local_settings(path=None):
         import local_secrets as ls
     except ImportError:
         ls = None
-    wifi = d.get("wifi")
+    nets = known_networks(d)
+    if not nets and getattr(ls, "WIFI_SSID", ""):
+        nets = [(ls.WIFI_SSID, getattr(ls, "WIFI_PASS", ""))]
     tz = d.get("tz")
     tok = d.get("control_token")
     return {
-        "wifi_ssid": wifi["ssid"] if wifi else getattr(ls, "WIFI_SSID", ""),
-        "wifi_pass": wifi.get("password", "") if wifi else getattr(ls, "WIFI_PASS", ""),
+        "wifi_ssid": nets[0][0] if nets else "",
+        "wifi_pass": nets[0][1] if nets else "",
+        "networks": nets,
         "tz_hours": tz["offset_hours"] if tz else getattr(ls, "TIMEZONE_OFFSET_HOURS", -6),
         "us_dst": tz["us_dst"] if tz else getattr(ls, "USE_US_DST", True),
         "token": tok if tok else getattr(ls, "CONTROL_TOKEN", ""),
