@@ -129,13 +129,15 @@ jobs:
         run: |
           $want = "6.7.1"
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          $have = if (Test-Path $iscc) { (Get-Item $iscc).VersionInfo.ProductVersion } else { "" }
-          if (-not "$have".StartsWith($want)) {
+          # ISCC.exe carries no usable version stamp (reads 0.0.0.0): ask Chocolatey what it installed.
+          function InnoVersion { ((choco list innosetup --exact --limit-output) -split '\|')[1] }
+          $have = if (Test-Path $iscc) { InnoVersion } else { "" }
+          if ("$have" -ne $want) {
             # The Chocolatey package checks the upstream installer's sha256 itself.
             choco install innosetup --version $want --force --allow-downgrade --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit 1 }
-            $have = (Get-Item $iscc).VersionInfo.ProductVersion
-            if (-not "$have".StartsWith($want)) { Write-Error "Inno Setup is $have, want $want"; exit 1 }
+            $have = InnoVersion
+            if ("$have" -ne $want -or -not (Test-Path $iscc)) { Write-Error "Inno Setup is '$have', want $want"; exit 1 }
           }
           & $iscc /Q "/DAppVersion=$env:VERSION" "/DAppNumVersion=$env:NUMVERSION" "/DSourceDir=$PWD\dist\Lumitron" "/O$PWD\dist" packaging\windows\lumitron.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
