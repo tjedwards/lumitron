@@ -16,7 +16,7 @@ sections below where they conflict.
 | B | UI host: isolate `org.kde.layershell` into Linux-only QML wrappers; a PySide6 `QQmlApplicationEngine` host so the same QML runs on Windows | done |
 | B | Share codes (format below) | done |
 | C | OTA design + manifest schema, release pipeline + Pages feed + Windows installer, updater code | done |
-| D | Windows port: Win32 adapters, tray app with the daemon in-process, CI on windows-latest (screen-mirror worker, mouse scene, hot corner still to do) | in progress |
+| D | Windows port: Win32 adapters, tray app with the daemon in-process, CI on windows-latest, screen mirror, mouse scene, hot corner, audio outputs; still to do: a full install and self-update run on a real Windows 11 PC | in progress |
 | D | DDC/CI backend (`displays/ddcci.py`): brightness on Linux + Windows, profiles, `lumitron displays`; OMEN 27q profile is an unprobed draft | done |
 | D | "Set up panel" over USB + dev `tools/provision.py` | done (D3) |
 
@@ -96,8 +96,8 @@ sections below where they conflict.
 
 **Also added**: a "Copy diagnostics" button (panel state + update status, host logs, EDID/VCP probe).
 
-**Deferred**: Cloudflare mailbox (until share codes prove insufficient), DDC 0xD6, zxing QR decode, Windows hot
-corner, BT/audio on Windows, Linux self-updater.
+**Deferred**: Cloudflare mailbox (until share codes prove insufficient), DDC 0xD6, zxing QR decode, Bluetooth on
+Windows, Linux self-updater.
 
 ## 1. Goals
 
