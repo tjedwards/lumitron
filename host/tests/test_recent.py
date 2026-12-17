@@ -21,6 +21,7 @@ def _rgb(fill: int, w: int = 21, h: int = 32) -> bytes:
 
 
 class PathsDataDirTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "XDG paths are Linux-only")
     def test_home_paths_ignores_xdg_when_home_passed(self) -> None:
         with mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/tmp/custom-xdg-data"}):
             p = HomePaths(home=Path("/tmp/fake-home"))
