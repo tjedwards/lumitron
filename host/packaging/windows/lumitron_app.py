@@ -10,6 +10,7 @@
 """
 
 import sys
+import time
 
 
 def _hold_app_mutex():
@@ -41,6 +42,8 @@ def _release_mutex(handle):
 
 
 _HARD_EXIT = [False]  # the tray app path ends with os._exit (see main)
+RESTART_FLAG = "--restart-wait"   # keep in step with desktop_app.RESTART_FLAG
+RESTART_WAIT_S = 30.0             # the old copy's STOP_GRACE_S (10 s) plus interpreter shutdown, with margin
 
 
 def _exit(rc):
@@ -130,11 +133,19 @@ def main(argv=None):
     if len(argv) > 1 and argv[1] == "--screen-worker":
         from lumitron_host.oslayer.windows import screen_worker
         return screen_worker.main(argv[2:])
+    restarting = len(argv) > 1 and argv[1] == RESTART_FLAG   # tray "Restart Lumitron": the old copy is exiting
+    if restarting:
+        argv = [argv[0], *argv[2:]]
     if len(argv) > 1 and argv[1:] != ["--debug"]:
         from lumitron_host.cli import main as cli_main
         return cli_main(argv[1:])
 
     handle, primary = _hold_app_mutex()
+    deadline = time.monotonic() + RESTART_WAIT_S
+    while restarting and not primary and time.monotonic() < deadline:
+        _release_mutex(handle)   # wait for the old copy to be gone (the kernel drops its mutex then)
+        time.sleep(0.25)
+        handle, primary = _hold_app_mutex()
     if not primary:
         _release_mutex(handle)
         _raise_running_app()

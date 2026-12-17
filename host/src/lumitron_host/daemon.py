@@ -13,6 +13,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from . import oslayer
+
+REOPEN_WINDOW_S = 120.0   # a "reopen the Manager" marker older than this (a crash mid-restart) is ignored
+SYSTEMD_UNIT = "lumitron.service"   # the Linux user unit (cli.SERVICE_NAME); tray "Restart Lumitron" restarts it
 from .audio_sinks import merge_sinks_with_config
 from .lumitron import LumitronController, LumitronSuspended, Inputs
 from .lumitron_config import ConfigUnreadable
@@ -1211,6 +1214,22 @@ class LGC6Daemon:
                     asyncio.get_running_loop().call_later(0.1, self._stop_event.set)
                     body = (json.dumps({"ok": True}) + "\n").encode("utf-8")
                 ctype = "application/json"
+            elif path in ("/restart", "/panel-restart"):
+                # Tray "Restart Lumitron" / "Restart panel" (Linux tray process). Same guard as /quit.
+                want = path.lstrip("/")
+                ctype = "application/json"
+                if method != "POST" or headers.get("x-lumitron") != want:
+                    status = HTTP_STATUS[403]
+                    body = (json.dumps({"error": f"POST with header X-Lumitron: {want}"}) + "\n").encode("utf-8")
+                elif path == "/restart":
+                    why = self.restart_service()
+                    if why:
+                        status = HTTP_STATUS[409]
+                    body = (json.dumps({"ok": why is None, **({"error": why} if why else {})}) + "\n").encode("utf-8")
+                else:
+                    asyncio.create_task(self.restart_panel_usb())
+                    status = HTTP_STATUS[202]
+                    body = (json.dumps({"ok": True}) + "\n").encode("utf-8")
             elif path == "/park":
                 if self.cfg.corner.enabled:  # corner "None": a KWin script still unloading may send one more
                     asyncio.create_task(self._on_corner_park())
@@ -1532,6 +1551,64 @@ class LGC6Daemon:
             svc = self._setup_svc = SetupService(b.save_pairing, lambda: (b.pc.device_id, b.pc.token))
         return svc
 
+    async def restart_panel_usb(self) -> bool:
+        """Tray "Restart panel": reset the panel over its USB cable; the result goes to the log and a toast."""
+        ok, msg = await self._setup_service().restart_usb_panel()
+        (logger.info if ok else logger.warning)("Restart panel: %s", msg)
+        await self._send_desktop_notification("Lumitron", ("Panel " + msg) if ok else "Couldn't restart the panel: " + msg)
+        return ok
+
+    def restart_service(self) -> str | None:
+        """Tray "Restart Lumitron" on Linux: systemd restarts the unit (daemon + the tray it starts).
+        Returns an error string when this daemon wasn't started by systemd (nothing would bring it back)."""
+        import shutil
+        import subprocess
+
+        if not os.environ.get("INVOCATION_ID") or not shutil.which("systemctl"):
+            return "this daemon wasn't started by systemd: quit it and start it again"
+        # A full restart: an open Manager window closes too and the new daemon reopens it (new QML picked up).
+        try:
+            open_ui = subprocess.run(["systemctl", "--user", "is-active", "--quiet", LUMITRON_UI_UNIT],
+                                     timeout=3).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            open_ui = False
+        if open_ui:
+            self.mark_reopen_manager()   # never raises: a marker problem must not block the restart
+            subprocess.run(["systemctl", "--user", "--no-block", "stop", LUMITRON_UI_UNIT], timeout=3)
+        # --no-block: queue the job and return; systemd stops this process as part of it.
+        subprocess.Popen(["systemctl", "--user", "--no-block", "restart", SYSTEMD_UNIT],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        logger.info("Restart Lumitron requested: systemctl --user restart %s", SYSTEMD_UNIT)
+        return None
+
+    def _reopen_marker(self) -> Path:
+        return (getattr(self, "os", None) or oslayer.current()).paths.state_dir / "reopen-manager"
+
+    def mark_reopen_manager(self) -> None:
+        """Restart Lumitron with the Manager open: the next daemon start reopens it (see reopen_manager_after_restart)."""
+        try:
+            p = self._reopen_marker()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(str(time.time()))
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Reopen marker: %s", e)
+
+    async def reopen_manager_after_restart(self, delay_s: float = 2.0) -> bool:
+        """At start: a fresh marker (a restart within REOPEN_WINDOW_S) reopens the Manager; a stale one is dropped."""
+        try:
+            p = self._reopen_marker()
+            stamp = float(p.read_text().strip() or 0)
+            p.unlink()
+        except (OSError, ValueError):
+            return False
+        if time.time() - stamp > REOPEN_WINDOW_S:
+            return False
+        await asyncio.sleep(delay_s)   # the old Manager unit/process may still be going away
+        code, _ = await self._open_lumitron_ui()
+        logger.info("Reopened the Lumitron Manager after a restart (%s)", code)
+        return code == 200
+
     # --- Lumitron HTTP API (/lumitron/*) ---
     async def _lumitron_http(self, method: str, path: str, raw: bytes) -> tuple[int, dict[str, Any]]:
         """Route /lumitron/*. Handlers only change
@@ -1824,6 +1901,7 @@ class LGC6Daemon:
         else:
             self.os.hot_corner().uninstall()  # turned off while the daemon was down: no script left behind
         self._tray_task = asyncio.create_task(self._start_tray())
+        self._reopen_task = asyncio.create_task(self.reopen_manager_after_restart())
 
         self._tv_conn_task = asyncio.create_task(self._tv_connection_loop())
 

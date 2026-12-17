@@ -43,6 +43,12 @@ class TrayActions(Protocol):
 
     def quit(self) -> None: ...
 
+    def restart_app(self) -> None:
+        """Restart the PC app (Linux: the systemd service, which brings the tray back; Windows: a new copy)."""
+
+    def restart_panel(self) -> None:
+        """Restart the panel over its USB cable (raw REPL reset; never DTR/RTS)."""
+
 
 @dataclass
 class MenuItem:
@@ -85,6 +91,9 @@ class TrayMenu:
         if self.autostart is not None:
             items.append(MenuItem("Start at login", checked=self._login_enabled, on_trigger=self._toggle_login))
         items.append(MenuItem(separator=True))
+        # Recovery without Task Manager or a terminal: the panel over its USB cable, or the PC app itself.
+        items.append(MenuItem("Restart panel", on_trigger=lambda _c: self.actions.restart_panel()))
+        items.append(MenuItem("Restart Lumitron (PC app)", on_trigger=lambda _c: self.actions.restart_app()))
         items.append(MenuItem("Quit Lumitron", on_trigger=lambda _c: self.actions.quit()))
         return items
 
@@ -244,6 +253,13 @@ class HttpTrayActions:
 
     def quit(self) -> None:
         self._fire("POST", "/quit", {}, {"X-Lumitron": "quit"}, then=self.on_quit)
+
+    def restart_app(self) -> None:
+        # systemd stops the daemon (and this tray with it) and starts it again; the daemon starts a new tray.
+        self._fire("POST", "/restart", {}, {"X-Lumitron": "restart"})
+
+    def restart_panel(self) -> None:
+        self._fire("POST", "/panel-restart", {}, {"X-Lumitron": "panel-restart"})
 
     def alive(self) -> bool:
         try:

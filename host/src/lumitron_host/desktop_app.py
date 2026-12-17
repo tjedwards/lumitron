@@ -146,6 +146,45 @@ class InProcessTrayActions:
     def quit(self) -> None:
         self.dt.request_stop()
 
+    def restart_app(self) -> None:
+        """Start a new copy that waits for this one to exit (RESTART_FLAG), then stop like Quit."""
+        try:
+            spawn_restart()
+        except Exception as e:  # noqa: BLE001 - never quit without a successor
+            logger.warning("Restart Lumitron: could not start the new copy: %s", e)
+            return
+        logger.info("Restart Lumitron requested from the tray")
+        daemon = getattr(self.dt, "daemon", None)
+        proc = getattr(daemon, "_ui_proc", None)
+        if proc is not None and proc.returncode is None:
+            daemon.mark_reopen_manager()   # the stop closes the Manager (our child); the new copy reopens it
+        self.dt.request_stop()
+
+    def restart_panel(self) -> None:
+        self.dt.submit(lambda: self.dt.daemon.restart_panel_usb())
+
+
+RESTART_FLAG = "--restart-wait"   # keep in step with packaging/windows/lumitron_app.RESTART_FLAG
+
+
+def restart_argv() -> list[str]:
+    """argv for the new copy: the frozen Lumitron.exe, or (dev) this python running the same entry."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, RESTART_FLAG]
+    entry = Path(__file__).resolve().parents[2] / "packaging" / "windows" / "lumitron_app.py"
+    return [sys.executable, str(entry), RESTART_FLAG]
+
+
+def spawn_restart(popen: Any = None) -> Any:
+    import subprocess
+
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP  # outlives this process
+    return (popen or subprocess.Popen)(restart_argv(), creationflags=flags, close_fds=True,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+
 
 def open_manager_if_unpaired(dt: DaemonThread, actions: Any) -> bool:
     """A new install (no pairing saved): open the Manager at start, which opens "Set up panel over USB" itself.

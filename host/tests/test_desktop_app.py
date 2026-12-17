@@ -253,6 +253,99 @@ class FrozenEntry(unittest.TestCase):
         hard.assert_called_once_with(0)
 
 
+class TrayRestart(unittest.TestCase):
+    def test_restart_spawns_a_waiting_copy_then_stops(self):
+        calls = []
+        dt = SimpleNamespace(request_stop=lambda: calls.append("stop"))
+        acts = desktop_app.InProcessTrayActions(dt, SimpleNamespace())
+        with mock.patch.object(desktop_app, "spawn_restart", lambda: calls.append("spawn")):
+            acts.restart_app()
+        self.assertEqual(calls, ["spawn", "stop"])
+
+    def test_no_successor_means_no_quit(self):
+        calls = []
+        dt = SimpleNamespace(request_stop=lambda: calls.append("stop"))
+        acts = desktop_app.InProcessTrayActions(dt, SimpleNamespace())
+
+        def boom():
+            raise OSError("cannot start")
+        with mock.patch.object(desktop_app, "spawn_restart", boom):
+            acts.restart_app()
+        self.assertEqual(calls, [])
+
+    def test_restart_argv_names_the_wait_flag(self):
+        argv = desktop_app.restart_argv()
+        self.assertEqual(argv[-1], desktop_app.RESTART_FLAG)
+        self.assertTrue(Path(argv[-2]).name == "lumitron_app.py" or getattr(sys, "frozen", False))
+        seen = []
+        desktop_app.spawn_restart(popen=lambda a, **kw: seen.append((a, kw)))
+        self.assertEqual(seen[0][0], argv)
+
+    def test_entry_flag_matches(self):
+        spec = importlib.util.spec_from_file_location(
+            "lumitron_app_flag", Path(__file__).resolve().parents[1] / "packaging" / "windows" / "lumitron_app.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.RESTART_FLAG, desktop_app.RESTART_FLAG)
+
+
+class SystemdRestart(unittest.TestCase):
+    def test_refuses_outside_systemd(self):
+        from lumitron_host.daemon import LGC6Daemon
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("INVOCATION_ID", None)
+            self.assertIn("systemd", LGC6Daemon.restart_service(SimpleNamespace()))
+
+    def test_queues_the_unit_restart(self):
+        from lumitron_host import daemon
+
+        for ui_open in (False, True):
+            marks = []
+            fake = SimpleNamespace(mark_reopen_manager=lambda: marks.append(1))
+            with mock.patch.dict(os.environ, {"INVOCATION_ID": "x"}), \
+                    mock.patch("shutil.which", return_value="/usr/bin/systemctl"), \
+                    mock.patch("subprocess.run", return_value=SimpleNamespace(returncode=0 if ui_open else 3)) as run, \
+                    mock.patch("subprocess.Popen") as popen:
+                self.assertIsNone(daemon.LGC6Daemon.restart_service(fake))
+            self.assertEqual(popen.call_args[0][0],
+                             ["systemctl", "--user", "--no-block", "restart", "lumitron.service"])
+            self.assertEqual(marks, [1] if ui_open else [])
+            stops = [c for c in run.call_args_list if "stop" in c[0][0]]
+            self.assertEqual(len(stops), 1 if ui_open else 0)
+
+    def test_reopen_marker_fresh_then_stale(self):
+        from lumitron_host import daemon
+
+        with tempfile.TemporaryDirectory() as d:
+            layer = SimpleNamespace(paths=SimpleNamespace(state_dir=Path(d)))
+            opened = []
+
+            async def open_ui():
+                opened.append(1)
+                return 200, {}
+            fake = SimpleNamespace(os=layer, _open_lumitron_ui=open_ui)
+            fake._reopen_marker = lambda: daemon.LGC6Daemon._reopen_marker(fake)
+            run = lambda: asyncio.run(daemon.LGC6Daemon.reopen_manager_after_restart(fake, delay_s=0))
+
+            self.assertFalse(run())                               # no marker: nothing
+            daemon.LGC6Daemon.mark_reopen_manager(fake)
+            self.assertTrue(run())                                # fresh: reopened, marker gone
+            self.assertFalse((Path(d) / "reopen-manager").exists())
+            (Path(d) / "reopen-manager").write_text(str(time.time() - 600))
+            self.assertFalse(run())                               # stale: dropped
+            self.assertEqual(opened, [1])
+
+    def test_windows_restart_marks_an_open_manager(self):
+        marks, calls = [], []
+        daemon_obj = SimpleNamespace(_ui_proc=SimpleNamespace(returncode=None),
+                                     mark_reopen_manager=lambda: marks.append(1))
+        dt = SimpleNamespace(daemon=daemon_obj, request_stop=lambda: calls.append("stop"))
+        with mock.patch.object(desktop_app, "spawn_restart", lambda: None):
+            desktop_app.InProcessTrayActions(dt, SimpleNamespace()).restart_app()
+        self.assertEqual((marks, calls), ([1], ["stop"]))
+
+
 class FirstStartSetup(unittest.TestCase):
     """No pairing saved (a new install): the app opens the Manager at start, which opens USB setup."""
 
