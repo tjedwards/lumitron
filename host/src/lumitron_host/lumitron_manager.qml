@@ -333,9 +333,13 @@ ApplicationWindow {
                         }
                         Rectangle { Layout.fillWidth: true; Layout.topMargin: 6; height: 1; color: "#14FFFFFF" }
                         SectionLabel { text: "Overlays" }
-                        SceneTile {      // a click inspects the clock and turns it on / off
+                        SceneTile {      // first click selects the clock (turning it on if off); a click on the selected tile toggles it
                             item: Store.clockItem; active: Store.clockOn; inspected: Store.inspectedKey === "overlay:clock"
-                            onClicked: { Store.inspectedKey = "overlay:clock"; Store.setClock(!Store.clockOn); }
+                            onClicked: {
+                                if (inspected) { Store.setClock(!Store.clockOn); return; }
+                                Store.inspectedKey = "overlay:clock";
+                                if (!Store.clockOn) Store.setClock(true);
+                            }
                         }
                         SharePaste { Layout.fillWidth: true; Layout.topMargin: 6 }
                     }

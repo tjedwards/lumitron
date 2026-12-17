@@ -21,6 +21,11 @@ ColumnLayout {
     property var local: ({})              // edits the daemon has not confirmed yet
     property var pending: ({})            // edits waiting for the timer
     property string pendingTarget: ""
+    // Edits to the global options while a scene plays go out live (the panel previews them), but stay
+    // under review until "Apply as global", "Apply to <scene> only" or "Cancel" (which puts them back).
+    property var globalBefore: null       // the global options when the first reviewed edit was made
+    property var globalChanges: ({})      // every reviewed edit since, merged
+    readonly property bool reviewing: globalBefore !== null
     onClockChanged: if (!flush.running) local = ({})
     onSceneChanged: layerPick = ""
     onTargetChanged: { send(); local = ({}); picker.close(); }  // a layer switch never carries edits across
@@ -41,7 +46,41 @@ ColumnLayout {
     function edit(changes) {
         if (target !== pendingTarget) send();
         pendingTarget = target;
+        if (target === "" && scene !== "") {
+            if (globalBefore === null) globalBefore = JSON.parse(JSON.stringify(globalClock || {}));
+            globalChanges = merged(globalChanges, changes);
+        }
         local = merged(local, changes); pending = merged(pending, changes); flush.restart();
+    }
+    // The patch that puts the reviewed keys back as they were (null = the key was unset: panel default).
+    function revertPatch() {
+        var b = globalBefore || {}, p = {};
+        for (var k in globalChanges) {
+            if (k === "colors") {
+                var bc = b.colors || {}, c = {};
+                for (var ck in globalChanges.colors) c[ck] = bc[ck] !== undefined ? bc[ck] : null;
+                p.colors = c;
+            } else if (k === "opacity" && (b.opacity === undefined || b.opacity === null) && typeof b.box_pct === "number") {
+                p.box_pct = b.box_pct;      // the legacy form it was stored in
+            } else {
+                p[k] = b[k] !== undefined ? b[k] : null;
+            }
+        }
+        return p;
+    }
+    function endReview(revert) {
+        send();
+        var p = revert ? revertPatch() : {};
+        globalBefore = null; globalChanges = ({});
+        if (Object.keys(p).length) { local = ({}); Store.patchClock(p, ""); }
+    }
+    function applyToScene() {
+        var changes = JSON.parse(JSON.stringify(globalChanges)), sc = scene;
+        send();
+        // the scene's own options = global + these edits, whichever order the daemon sees the two patches in
+        Store.patchClock(changes, sc);
+        endReview(true);
+        layerPick = "scene";
     }
     function send() {
         flush.stop();
@@ -113,6 +152,29 @@ ColumnLayout {
             }
         }
 
+        Rectangle {      // reviewing edits to the global options
+            visible: cs.reviewing
+            Layout.fillWidth: true; radius: 8
+            implicitHeight: reviewCol.implicitHeight + 16
+            color: "#28F59E0B"; border.color: "#4DF59E0B"
+            ColumnLayout {
+                id: reviewCol
+                anchors { fill: parent; margins: 8 }
+                spacing: 6
+                Text {
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.warn; font.pixelSize: 11
+                    text: "These changes apply to all scenes. Keep them for every scene, or only for "
+                          + Store.sceneTitle(cs.scene) + "?"
+                }
+                Flow {
+                    Layout.fillWidth: true; spacing: 6
+                    Pill { text: "Apply as global"; size: 11; implicitHeight: 24; selected: true; onClicked: cs.endReview(false) }
+                    Pill { text: "Apply to " + Store.sceneTitle(cs.scene) + " only"; size: 11; implicitHeight: 24; onClicked: cs.applyToScene() }
+                    Pill { text: "Cancel"; size: 11; implicitHeight: 24; flat: true; onClicked: cs.endReview(true) }
+                }
+            }
+        }
+
         Choice { key: "layout"; label: "Size"; options: ["row", "stack", "large"] }
 
         SectionLabel { text: "Position" }
@@ -162,7 +224,7 @@ ColumnLayout {
             Layout.topMargin: -8
             spacing: 8
             Repeater {
-                model: [["hours", "Hours"], ["minutes", "Minutes"], ["seconds", "Seconds"], ["sep", "Sep"]]
+                model: [["hours", "Hours"], ["sep", "Sep"], ["minutes", "Minutes"], ["seconds", "Seconds"]]
                 Column {
                     required property var modelData
                     spacing: 3
