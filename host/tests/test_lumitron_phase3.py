@@ -371,6 +371,27 @@ class PushAndSettings(SwitchCase):
         self.assertEqual(len(self.panel.pushes), n_push + 1)
         self.assertFalse(self.ctl.get_state()["push"]["pending"])
 
+    async def test_a_config_without_a_scene_keeps_the_panels_own(self) -> None:
+        """A new PC's config has no selection: its first settings push must not send the panel to its default
+        scene (it keeps the one set at provisioning, e.g. the gift wordmark)."""
+        patcher = mock.patch("lumitron_host.lumitron._elapsed_clock", lambda: 0.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.panel.selection = self.panel.scene = "desert"
+        self.ctl = self.controller({"presence": "present"}, panel_cfg={})
+        self.t = await self.ready(self.ctl)
+        self.assertEqual(self.panel.pushes, [])   # nothing to push yet
+        await self.ctl.settings_put({"brightness": {"standard": 0.5}})
+        self.t = time.monotonic() + 1.2
+        for _ in range(4):
+            await self.ctl._step(self.t)
+            self.t += 0.3
+        self.assertTrue(self.panel.pushes)
+        pushed = json.loads(self.panel.pushes[-1])
+        self.assertEqual((pushed["selection"], pushed["brightness"]), ({"scene": "desert"}, {"standard": 0.5}))
+        self.assertEqual(json.loads((self.dir / "lumitron.json").read_text())["selection"], {"scene": "desert"})
+        self.assertEqual(self.panel.selection, "desert")
+
     async def test_first_push_is_checked_too(self) -> None:
         self.ctl = self.controller({"presence": "present"}, panel_cfg={"selection": {"scene": "forest"}})
         await self.ready(self.ctl)

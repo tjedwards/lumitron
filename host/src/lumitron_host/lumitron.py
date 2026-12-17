@@ -19,7 +19,7 @@ from .lumitron_client import (
     SUPPORTED_PROTOS, TCP_PORT, UDP_PORT, LumitronClient, LumitronError, LumitronSuspended, Pong, parse_pong,
 )
 from .lumitron_config import (
-    LUMITRON_CONFIG_PATH, ConfigStore, LumitronFile, PcSettings, load_lumitron_file,
+    LUMITRON_CONFIG_PATH, ConfigStore, ConfigUnreadable, LumitronFile, PcSettings, load_lumitron_file,
 )
 from .lumitron_rules import (
     BLANK_SCENE, RELEASE_FOR_S, SCREEN_ACTIVE_STATES, Inputs, Intent, LeaseKeeper, PreviewLease, resolve,
@@ -481,6 +481,21 @@ class LumitronController(LumitronApiMixin):
         if self.push_error and not self._push_due():
             self.push_error = ""
         if f.panel_body is None or now < self._push_after or self.switch.busy or not self._push_due() or self._tcp_lock.locked():
+            return
+        if not f.selection:
+            # A config without selection.scene would send the panel to its default scene. Adopt the one it
+            # plays now (set at provisioning, e.g. the gift wordmark) and push that on the next pass; wait
+            # while the panel hasn't reported it yet.
+            sel = self.panel.get("selection")
+            scene = sel.get("scene") if isinstance(sel, dict) else sel
+            if isinstance(scene, str) and scene:
+                try:
+                    async with self._config_lock:
+                        self._write_selection(scene)
+                except (ConfigUnreadable, OSError) as e:
+                    self._push_failed(now, f"could not keep the panel's scene: {e}")
+                    return
+                logger.info("Lumitron config had no scene; keeping the panel's %s", scene)
             return
         held = self.keeper.sent.get("scene")
         if held is not None and self.resolve_now(self.current_inputs()).scene != held[0]:
