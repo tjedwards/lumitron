@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -140,6 +141,7 @@ def make_fake_bundle(version="0.5.0", channel="stable", seed=TEST_DEV_SEED, crea
     files = {
         "lumitron_coord.mpy": b"MPY_COORD_" + extra,
         "devices.mpy": b"MPY_DEV_" + extra,
+        "demo_wordmark.mpy": b"MPY_WORDMARK_" + extra,
     }
     mp = dict(bundle.MICROPYTHON)
     m = om.build_manifest(
@@ -490,6 +492,108 @@ class ProvisionTests(unittest.TestCase):
         self.assertIn("  skip   /boot.py", out2)
         self.assertIn("  skip   /main.py", out2)
         self.assertIn("  skip   /device.json", out2)
+
+    # --- --scene ---
+    def test_scene_written_to_a_fresh_board_then_skipped(self):
+        board = FakeBoard(files={"/device.json": json.dumps({"profile": "21x32"}).encode()})
+        argv = ["--port", board.port, "--version", "0.5.0", "--scene", "wordmark"]
+        rc, out, err = self._run(argv, board)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertEqual(json.loads(board.files["/lumitron.json"]), {"selection": {"scene": "wordmark"}})
+        self.assertIn("  write  /lumitron.json (scene=wordmark)", out)
+        board.ops.clear()
+        rc, out, err = self._run(argv, board)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertIn("  skip   /lumitron.json (unchanged, scene=wordmark)", out)
+        self.assertNotIn(("put_bytes", "/lumitron.json"), board.ops)
+
+    SCENE_CFG = {"selection": {"scene": "torch", "overlays": {"clock": {"anchor": "tr"}}},
+                 "brightness": {"standard": 0.5}, "scenes": {"torch": {"params": {"flame": "emerald"}}},
+                 "status_led": {"level": 0.03}}
+
+    def test_scene_keeps_other_settings_and_overlays(self):
+        cfg = self.SCENE_CFG
+        board = FakeBoard(files={"/device.json": b"{}", "/lumitron.json": json.dumps(cfg).encode()})
+        rc, out, err = self._run(["--port", board.port, "--version", "0.5.0", "--scene", "wordmark"], board)
+        self.assertEqual(rc, 0, msg=err)
+        new = json.loads(board.files["/lumitron.json"])
+        self.assertEqual(new, dict(cfg, selection={"scene": "wordmark", "overlays": {"clock": {"anchor": "tr"}}}))
+        self.assertIn("keeps brightness, scenes, status_led", out)
+        # Backed up before it was changed
+        dirs = os.listdir(self.backup_root)
+        with open(os.path.join(self.backup_root, dirs[0], "lumitron.json"), "rb") as fh:
+            self.assertEqual(json.loads(fh.read()), cfg)
+
+    def test_scene_with_reset_starts_a_fresh_config(self):
+        board = FakeBoard(files={"/device.json": b"{}", "/lumitron.json": json.dumps(self.SCENE_CFG).encode()})
+        rc, out, err = self._run(["--port", board.port, "--version", "0.5.0", "--reset", "--scene", "wordmark"], board)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertEqual(json.loads(board.files["/lumitron.json"]), {"selection": {"scene": "wordmark"}})
+
+    def _flash(self, board, extra):
+        def fake_run(cmd, check=False):
+            if "erase_flash" in cmd:
+                board.files.clear()
+            return types.SimpleNamespace(returncode=0)
+
+        ports = [types.SimpleNamespace(device=board.port, espressif=True, vid=0x303A, pid=0x4001)]
+        with mock.patch.dict(bundle.MICROPYTHON, {"sha256": self.bin_sha}):
+            return self._run(["--port", board.port, "--flash", "--bin", self.bin_path, "--yes", "--version", "0.5.0"]
+                             + extra, board, esptool_cmd=["esptool"], run_cmd=fake_run,
+                             find_ports_fn=lambda: ports, sleep_fn=lambda s: None)
+
+    def test_scene_with_flash_restores_the_erased_config_or_legacy_one(self):
+        for path in ("/lumitron.json", "/buddy_config.json"):
+            board = FakeBoard(files={"/device.json": b"{}", path: json.dumps(self.SCENE_CFG).encode()})
+            # The dry run shows what the real run will write (read from the board before the flash)
+            rc, out, err = self._flash(board, ["--scene", "wordmark", "--dry-run"])
+            self.assertEqual(rc, 0, msg=err)
+            self.assertIn("keeps brightness, scenes, status_led", out)
+            rc, out, err = self._flash(board, ["--scene", "wordmark"])
+            self.assertEqual(rc, 0, msg=err)
+            self.assertIn("restored after the flash", out)
+            new = json.loads(board.files["/lumitron.json"])
+            self.assertEqual(new["selection"]["scene"], "wordmark")
+            self.assertEqual(new["brightness"], {"standard": 0.5})
+            backup = os.path.join(self.backup_root, sorted(os.listdir(self.backup_root))[-1], path.lstrip("/"))
+            self.assertTrue(os.path.isfile(backup), path)
+            shutil.rmtree(self.backup_root)
+        # --reset with --flash: nothing comes back
+        board = FakeBoard(files={"/device.json": b"{}", "/lumitron.json": json.dumps(self.SCENE_CFG).encode()})
+        rc, out, err = self._flash(board, ["--reset", "--scene", "wordmark"])
+        self.assertEqual(rc, 0, msg=err)
+        self.assertEqual(json.loads(board.files["/lumitron.json"]), {"selection": {"scene": "wordmark"}})
+
+    def test_scene_missing_from_the_bundle_refused_before_writing(self):
+        board = FakeBoard(files={"/device.json": b"{}"})
+        rc, out, err = self._run(["--port", board.port, "--version", "0.5.0", "--scene", "fire"], board)
+        self.assertEqual(rc, 1)
+        self.assertIn("--scene fire: the 0.5.0 bundle has no demo_fire module", err)
+        self.assertFalse([op for op in board.ops if op[0] in ("install_slot", "put_bytes", "write_device_json")])
+        # A built-in scene needs no module of its own
+        rc, out, err = self._run(["--port", board.port, "--version", "0.5.0", "--scene", "blank"], board)
+        self.assertEqual(rc, 0, msg=err)
+
+    def test_scene_starts_from_the_legacy_config_the_coordinator_would_read(self):
+        legacy = {"selection": {"scene": "fire"}, "status_led_level": 0.1}
+        board = FakeBoard(files={"/device.json": b"{}", "/buddy_config.json": json.dumps(legacy).encode()})
+        rc, out, err = self._run(["--port", board.port, "--version", "0.5.0", "--scene", "wordmark"], board)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertEqual(json.loads(board.files["/lumitron.json"]),
+                         {"selection": {"scene": "wordmark"}, "status_led_level": 0.1})
+        self.assertIn("from /buddy_config.json", out)
+
+    def test_scene_unknown_refused_before_touching_the_board_and_dry_run_writes_nothing(self):
+        board = FakeBoard(files={"/device.json": b"{}"})
+        rc, out, err = self._run(["--port", board.port, "--scene", "nosuch"], board)
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown --scene 'nosuch'", err)
+        self.assertIn("wordmark", err)
+        self.assertEqual(board.ops, [])
+        rc, out, err = self._run(["--port", board.port, "--version", "0.5.0", "--scene", "wordmark", "--dry-run"], board)
+        self.assertEqual(rc, 0, msg=err)
+        self.assertIn("  write  /lumitron.json (scene=wordmark)", out)
+        self.assertNotIn("/lumitron.json", board.files)
 
     def test_different_manifest_spare_slot_trials_3_and_commit_and_abi_check(self):
         board = FakeBoard()

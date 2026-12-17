@@ -94,7 +94,9 @@ def load_networks(path):
     if st.st_mode & 0o077:
         print("WARNING: %s is readable by other users (chmod 600 it)" % path, file=sys.stderr)
     return parse_networks(text)
-BACKUP_FILES = ("/device.json", "/local_secrets.py", "/slot.json", "/ota_key.json")
+CONFIG_PATH = "/lumitron.json"              # the coordinator's config (scene selection, settings)
+LEGACY_CONFIG_PATH = "/buddy_config.json"   # read by the coordinator when lumitron.json is missing
+BACKUP_FILES = ("/device.json", "/local_secrets.py", "/slot.json", "/ota_key.json", CONFIG_PATH, LEGACY_CONFIG_PATH)
 SECRET_BOARD_PATHS = ("/device.json", "/local_secrets.py")
 ESPRESSIF_VID = 0x303A
 MICROPYTHON_PID = 0x4001
@@ -558,6 +560,9 @@ def provision(
         raise ProvisionError("--release-feed must start with https:// or http://")
     if args.version is not None and om.version_key(args.version) is None:
         raise ProvisionError("bad --version %r (expected X.Y.Z or X.Y.Z-beta.N)" % args.version)
+    scene = getattr(args, "scene", None)
+    if scene is not None and scene not in _selectable_scenes():
+        raise ProvisionError("unknown --scene %r (valid: %s)" % (scene, ", ".join(_selectable_scenes())))
 
     bin_sha = _check_flash_bin(args.bin, args.allow_unpinned) if args.flash else None
 
@@ -567,6 +572,7 @@ def provision(
     # 2. Backup first (skipped only in --dry-run) + optional --flash.
     backup_dev = None
     backup_ls = None
+    backup_cfg, backup_cfg_src = None, None   # the coordinator config the flash will erase (for --scene)
     flashed = False
     entered_repl = False
 
@@ -595,6 +601,8 @@ def provision(
                 if "/local_secrets.py" in pre_listing and pre_listing["/local_secrets.py"] is not None:
                     raw_ls = _read_board_file(board, "/local_secrets.py")
                     backup_ls = raw_ls.decode("utf-8", "replace") if raw_ls is not None else None
+                if scene is not None and not args.reset:
+                    backup_cfg, backup_cfg_src = _read_board_config(board, pre_listing)
             print("  skip   backup (--dry-run)")
             print("  flash  %s <- %s (sha256 %s...)" % (board.port, args.bin, bin_sha[:12]))
         else:
@@ -620,6 +628,12 @@ def provision(
                 )
                 raw_ls = _load_backup_file(dest, "local_secrets.py")
                 backup_ls = raw_ls.decode("utf-8", "replace") if raw_ls is not None else None
+                if scene is not None and not args.reset:
+                    for path in (CONFIG_PATH, LEGACY_CONFIG_PATH):
+                        raw_cfg = _load_backup_file(dest, path.lstrip("/"))
+                        if raw_cfg is not None:
+                            backup_cfg, backup_cfg_src = _parse_config_bytes(raw_cfg), path
+                            break
 
             if not backup_ok and not args.blank_board:
                 raise ProvisionError("REPL backup failed before --flash; pass --blank-board for an unformatted board")
@@ -719,6 +733,13 @@ def provision(
             raise ProvisionError(str(e)) from e
         ota_key_bytes = ota_dev.key_json(seed)
         key_name = "dev"
+    if scene is not None:
+        # The bundle being installed must have the scene (a release may predate one in this checkout)
+        import scenes
+        mod = scenes.SCENES[scene].get("module")
+        if mod and mod != "scenes" and not any(p.rsplit("/", 1)[-1].split(".")[0] == mod for p in files):
+            raise ProvisionError("--scene %s: the %s bundle has no %s module (scene added after that release?)"
+                                 % (scene, m["version"], mod))
 
     wrote_any = flashed
     written_files = {}
@@ -879,6 +900,34 @@ def provision(
     else:
         print("  skip   /device.json (unchanged, %s)" % summary)
 
+    # 7b. --scene: the selected scene in the coordinator's config, every other key kept.
+    if scene is not None:
+        if args.reset:
+            base_cfg, cfg_src = None, None    # --reset: a fresh config too
+        elif args.flash:
+            base_cfg, cfg_src = backup_cfg, backup_cfg_src   # read before the flash erased it
+        else:
+            base_cfg, cfg_src = _read_board_config(board, listing)
+        new_cfg = _with_scene(base_cfg, scene)
+        on_board = None
+        if not args.flash and listing.get(CONFIG_PATH) is not None:
+            on_board = base_cfg if cfg_src == CONFIG_PATH else _parse_config_bytes(_read_board_file(board, CONFIG_PATH))
+        if on_board == new_cfg:
+            print("  skip   %s (unchanged, scene=%s)" % (CONFIG_PATH, scene))
+        else:
+            data = json.dumps(new_cfg, separators=(",", ":")).encode("utf-8")
+            kept = sorted(k for k in new_cfg if k != "selection")
+            note = "scene=%s" % scene + (", keeps %s" % ", ".join(kept) if kept else "")
+            if cfg_src == LEGACY_CONFIG_PATH:
+                note += ", from %s" % LEGACY_CONFIG_PATH
+            if args.flash and cfg_src:
+                note += ", restored after the flash"
+            print("  write  %s (%s)" % (CONFIG_PATH, note))
+            if not args.dry_run:
+                board.put_bytes(CONFIG_PATH, data)
+                wrote_any = True
+                written_files[CONFIG_PATH] = (len(data), hashlib.sha256(data).hexdigest())
+
     # 8. Verify & reset.
     if not args.dry_run and wrote_any:
         after = board.listing()
@@ -904,6 +953,42 @@ def provision(
             board.reset()
         print("done (all steps skipped)")
     return 0
+
+
+def _selectable_scenes():
+    """Scenes a selection may name (as lumitron_coord._selectable: registered, not a hidden notify scene)."""
+    import scenes
+    return sorted(n for n, reg in scenes.SCENES.items() if reg.get("kind") != "notify")
+
+
+def _parse_config_bytes(raw):
+    """A config file's bytes -> dict, or None when missing or not a JSON object (the coordinator ignores those too)."""
+    if raw is None:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        print("  note   existing config is not valid JSON; starting a new one")
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _read_board_config(board, listing):
+    """(config dict or None, path it came from): lumitron.json, else the legacy file the coordinator would read."""
+    for path in (CONFIG_PATH, LEGACY_CONFIG_PATH):
+        if listing.get(path) is not None:
+            return _parse_config_bytes(_read_board_file(board, path)), path
+    return None, None
+
+
+def _with_scene(cfg, scene):
+    """cfg with selection.scene = scene; the rest of the selection (overlays) and config is kept."""
+    new_cfg = dict(cfg or {})
+    sel = new_cfg.get("selection")
+    sel = dict(sel) if isinstance(sel, dict) else {}
+    sel["scene"] = scene
+    new_cfg["selection"] = sel
+    return new_cfg
 
 
 def _sense_pin(text):
@@ -940,6 +1025,8 @@ def build_parser():
     ap.add_argument("--usb-ma", type=int, metavar="MA",
                     help="Total current the USB port may supply on fallback (default 900; USB 2 = 500)")
     ap.add_argument("--profile", help="Panel profile (%s)" % ", ".join(sorted(devices.PANEL_PROFILES)))
+    ap.add_argument("--scene", help="Scene the panel plays (selection in /lumitron.json; other settings kept), "
+                                   "e.g. wordmark")
     wifi_grp = ap.add_mutually_exclusive_group()
     wifi_grp.add_argument("--ssid", help="Wi-Fi SSID (password prompted via getpass)")
     wifi_grp.add_argument("--keep-wifi", action="store_true",

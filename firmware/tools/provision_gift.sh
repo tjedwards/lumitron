@@ -4,8 +4,9 @@
 #   tools/provision_gift.sh NAME [--ssid SSID] [--port /dev/ttyACM0] [--channel beta|stable] [--dry-run] [...]
 #
 # Flashes the pinned MicroPython image, installs the signed release slot from the Pages feed, the release
-# ota_key.json, and device.json: 21x32, Molex sense on GP4, 650 mA USB budget, auto updates, CST (the default).
-# Extra arguments go straight to provision.py (e.g. --ssid prompts for the Wi-Fi password; --dry-run first).
+# ota_key.json, and device.json: 21x32, Molex sense on GP4, 650 mA USB budget, auto updates, CST (the default);
+# selects the wordmark scene (the USB power-bank demo). Extra arguments go straight to provision.py (e.g. --ssid
+# prompts for the Wi-Fi password; --scene NAME picks another scene; --dry-run first).
 # Get the image once (it is gitignored):
 #   curl -L -o mpy-bin/ESP32_GENERIC_S3-20260824-v1.29.0.bin \
 #     https://micropython.org/resources/firmware/ESP32_GENERIC_S3-20260824-v1.29.0.bin
@@ -13,7 +14,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [[ $# -lt 1 || "$1" == -* ]]; then
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
 fi
 NAME="$1"; shift
@@ -37,5 +38,5 @@ exec python3 tools/provision.py --port "$PORT" \
     --flash --bin "$BIN" \
     --release-feed "$FEED" --channel "$CHANNEL" --auto auto \
     --profile 21x32 --sense-pin 4 --usb-ma 650 \
-    --name "$NAME" \
+    --name "$NAME" --scene wordmark \
     "${ARGS[@]}"
