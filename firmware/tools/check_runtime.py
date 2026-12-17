@@ -3149,6 +3149,73 @@ def check_provision():
         print(out.getvalue())
 
 
+def check_static_color():
+    """Static color scene: nullable horizontal/vertical gradient colours, black (0,0,0), and blend modes."""
+    import demo_static_color
+    import scenes
+
+    class _FakeCtx:
+        def __init__(self, params):
+            self._p = params
+
+        def param(self, k, default=None):
+            return self._p.get(k, default)
+
+    opts = {o["key"]: o for o in scenes.SCENES["static_color"]["options"]}
+    check(set(opts) == {"color", "h_color", "v_color", "blend"},
+          "static_color options are color, h_color, v_color, blend (no bool toggles)")
+    check(opts["h_color"].get("nullable") is True and opts["h_color"]["default"] is None
+          and opts["v_color"].get("nullable") is True and opts["v_color"]["default"] is None,
+          "static_color h_color and v_color are nullable color options defaulting to None")
+    check(opts["blend"].get("show_if") == ["h_color", "v_color"],
+          "static_color blend show_if depends on h_color and v_color")
+
+    cols, rows = 5, 5
+    fb = bytearray(cols * rows * 3)
+
+    def px(x, y):
+        o = (y * cols + x) * 3
+        return (fb[o], fb[o + 1], fb[o + 2])
+
+    # Default: solid base color
+    s0 = demo_static_color.settings(_FakeCtx({}))
+    check(s0 == (demo_static_color.DEFAULT_COLOR, None, None, None),
+          "static_color defaults to solid base color")
+    demo_static_color.render(fb, cols, rows, s0)
+    check(px(0, 0) == demo_static_color.DEFAULT_COLOR and px(cols - 1, rows - 1) == demo_static_color.DEFAULT_COLOR,
+          "static_color solid fills entire panel")
+
+    # Horizontal gradient only, including black [0, 0, 0]
+    sh = demo_static_color.settings(_FakeCtx({"color": [200, 100, 0], "h_color": [0, 0, 0]}))
+    check(sh == ((200, 100, 0), (0, 0, 0), None, None),
+          "static_color h_color=[0,0,0] is enabled (not treated as off)")
+    demo_static_color.render(fb, cols, rows, sh)
+    check(px(0, rows - 1) == (200, 100, 0) and px(cols - 1, rows - 1) == (0, 0, 0)
+          and px(cols - 1, 0) == (0, 0, 0),
+          "static_color horizontal gradient runs left->right uniformly across rows")
+
+    # Vertical gradient only (row rows-1 is top, row 0 is bottom)
+    sv = demo_static_color.settings(_FakeCtx({"color": [200, 100, 0], "v_color": [0, 0, 200]}))
+    check(sv == ((200, 100, 0), None, (0, 0, 200), None),
+          "static_color v_color only keeps mode None")
+    demo_static_color.render(fb, cols, rows, sv)
+    check(px(0, rows - 1) == (200, 100, 0) and px(0, 0) == (0, 0, 200)
+          and px(cols - 1, 0) == (0, 0, 200),
+          "static_color vertical gradient runs top->bottom uniformly across cols")
+
+    # Both enabled: blend modes produce distinct frames
+    frames = set()
+    for mode in demo_static_color.BLENDS:
+        sb = demo_static_color.settings(_FakeCtx({
+            "color": [200, 100, 50], "h_color": [40, 120, 240], "v_color": [240, 40, 160], "blend": mode,
+        }))
+        check(sb[3] == mode, "static_color blend=%s active when both gradients set" % mode)
+        demo_static_color.render(fb, cols, rows, sb)
+        frames.add(bytes(fb))
+    check(len(frames) == len(demo_static_color.BLENDS),
+          "static_color all %d blend modes produce distinct output" % len(demo_static_color.BLENDS))
+
+
 if __name__ == "__main__":
     check_status_led()
     check_config_validation()
@@ -3157,6 +3224,7 @@ if __name__ == "__main__":
     check_fire()
     check_wordmark()
     check_mouse()
+    check_static_color()
     check_fade_black()
     check_power_default()
     check_power_hold()

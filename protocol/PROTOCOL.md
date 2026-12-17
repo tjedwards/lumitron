@@ -141,7 +141,7 @@ after 5 s.
 
 | header | body | reply |
 |---|---|---|
-| `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc, options?}, ...]}`; `kind` = ambient / clock / live; optional `options` lists per-scene option descriptors (`key`, `label`, `type`: `choice`/`number`/`bool`/`color`, `default`, and `choices` or `min`/`max`/`step`/`unit`) |
+| `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc, options?}, ...]}`; `kind` = ambient / clock / live; optional `options` lists per-scene option descriptors (`key`, `label`, `type`: `choice`/`number`/`bool`/`color`, `default`, and optional `nullable`, `show_if`, `choices`, or `min`/`max`/`step`/`unit`) |
 | `{"cmd": "check_config", "len": N}` | N bytes of JSON | `{"ok": true}` or `{"ok": false, "error": "invalid config: ..."}`; validation only, nothing written |
 | `{"cmd": "put_config", "len": N}` | N bytes of JSON | `{"ok": true, "hash": "<8 hex>"}`; written atomically (`.tmp` + rename), applied live |
 | `{"cmd": "show_picture", "fmt": 1, "len": N}` | N bytes: a picture (section 5.2) | `{"ok": true, "play_s": <lease s>}`, or `"picture is WxH, this panel is CxR"`, `"unknown fmt"`, `"bad length"`, ... |

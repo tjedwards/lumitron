@@ -698,10 +698,8 @@ SCENES = {
         "max_brightness": 0.10, "hdr": False, "needs_pc": False,
         "options": [
             {"key": "color", "label": "Color", "type": "color", "default": [255, 140, 60]},
-            {"key": "h_grad", "label": "Horizontal gradient", "type": "bool", "default": False},
-            {"key": "h_color", "label": "Right edge", "type": "color", "default": [60, 120, 255], "show_if": ["h_grad"]},
-            {"key": "v_grad", "label": "Vertical gradient", "type": "bool", "default": False},
-            {"key": "v_color", "label": "Bottom edge", "type": "color", "default": [255, 60, 160], "show_if": ["v_grad"]},
+            {"key": "h_color", "label": "Horizontal gradient", "type": "color", "nullable": True, "default": None},
+            {"key": "v_color", "label": "Vertical gradient", "type": "color", "nullable": True, "default": None},
             {
                 "key": "blend", "label": "Blend", "type": "choice",
                 "choices": [
@@ -710,7 +708,7 @@ SCENES = {
                     {"value": "screen", "label": "Screen"},
                     {"value": "add", "label": "Add"},
                 ],
-                "default": "average", "show_if": ["h_grad", "v_grad"],
+                "default": "average", "show_if": ["h_color", "v_color"],
             },
         ],
     },

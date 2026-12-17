@@ -1,10 +1,10 @@
 """demo_static_color.py -- "Static color": the whole panel in one colour, or a gradient (coordinator scene).
 
 Options (scenes.py):
-  color             the base colour
-  h_grad / h_color  horizontal gradient: base on the left -> h_color on the right
-  v_grad / v_color  vertical gradient: base at the top -> v_color at the bottom
-  blend             how the two gradients combine when both are on: average, multiply, screen, add
+  color     the base colour
+  h_color   optional horizontal gradient colour: base on the left -> h_color on the right (None = off)
+  v_color   optional vertical gradient colour: base at the top -> v_color at the bottom (None = off)
+  blend     how the two gradients combine when both are set: average, multiply, screen, add
 
 The frame is redrawn only when an option changes; otherwise it is re-presented when the coordinator asks
 (overlays, brightness), like Blank. The power limiter scales it to the rail's budget every frame.
@@ -17,8 +17,6 @@ BRIGHTNESS = 0.10
 FRAME_MS = 100
 
 DEFAULT_COLOR = (255, 140, 60)
-DEFAULT_H = (60, 120, 255)
-DEFAULT_V = (255, 60, 160)
 BLENDS = ("average", "multiply", "screen", "add")
 
 
@@ -47,14 +45,12 @@ def _blend(h, v, mode):
 def settings(ctx):
     """The options that shape the frame, as a comparable tuple."""
     base = _rgb(ctx.param("color", DEFAULT_COLOR), DEFAULT_COLOR)
-    hg = bool(ctx.param("h_grad", False))
-    vg = bool(ctx.param("v_grad", False))
-    hc = _rgb(ctx.param("h_color", DEFAULT_H), DEFAULT_H) if hg else None
-    vc = _rgb(ctx.param("v_color", DEFAULT_V), DEFAULT_V) if vg else None
+    hc = _rgb(ctx.param("h_color"), None)
+    vc = _rgb(ctx.param("v_color"), None)
     mode = ctx.param("blend", "average")
     if mode not in BLENDS:
         mode = "average"
-    return (base, hc, vc, mode if hg and vg else None)
+    return (base, hc, vc, mode if hc is not None and vc is not None else None)
 
 
 def render(fb, cols, rows, s):
@@ -62,13 +58,13 @@ def render(fb, cols, rows, s):
     base, hc, vc, mode = s
     for y in range(rows):
         fy = (rows - 1 - y) / (rows - 1) if rows > 1 else 0.0       # 0 at the top, 1 at the bottom
-        vcol = _lerp(base, vc, fy) if vc else None
+        vcol = _lerp(base, vc, fy) if vc is not None else None
         for x in range(cols):
-            if hc:
+            if hc is not None:
                 hcol = _lerp(base, hc, x / (cols - 1) if cols > 1 else 0.0)
-                c = _blend(hcol, vcol, mode) if vcol else hcol
+                c = _blend(hcol, vcol, mode) if vcol is not None else hcol
             else:
-                c = vcol or base
+                c = vcol if vcol is not None else base
             o = (y * cols + x) * 3
             fb[o] = int(c[0])
             fb[o + 1] = int(c[1])

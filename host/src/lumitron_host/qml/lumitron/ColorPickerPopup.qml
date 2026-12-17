@@ -3,14 +3,17 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 // Color picker: 16 presets plus hue / saturation / brightness (HSV) sliders whose tracks show the
-// colors they lead to. openFor(label, rgb, done) calls done([r, g, b]) on every preset click and
-// slider release; the header swatch and hex follow a drag live. HSV rather than HSL: brightness
-// scales all three LED channels together (the same color, dimmer) and saturation alone washes it
-// out towards white, where HSL lightness would do both on one slider.
+// colors they lead to. openFor(label, rgb, done, allowNone) calls done([r, g, b]) (or done(null)
+// when allowNone is true and the crossed-out swatch is chosen) on every preset click and slider
+// release; the header swatch and hex follow a drag live. HSV rather than HSL: brightness scales
+// all three LED channels together (the same color, dimmer) and saturation alone washes it out
+// towards white, where HSL lightness would do both on one slider.
 Popup {
     id: picker
     property string label: ""
     property var rgb: [255, 255, 255]
+    property bool nullable: false         // show a crossed-out "Off" swatch; done(null) disables
+    property bool isNone: false           // true while the crossed-out "Off" swatch is selected
     property real hue: 0                  // 0..360, kept while saturation or brightness is 0
     property real sat: 0                  // 0..1
     property real val: 1                  // 0..1
@@ -37,16 +40,23 @@ Popup {
         if (mx > 0) sat = d / mx;
         val = mx;
     }
-    function setHsv(h, s, v) { hue = h; sat = s; val = v; rgb = hsvToRgb(h, s, v); }
+    function setHsv(h, s, v) { isNone = false; hue = h; sat = s; val = v; rgb = hsvToRgb(h, s, v); }
     function track(f) { return [0, 1, 2, 3, 4, 5, 6].map((i) => Theme.rgb(f(i / 6))); }   // 7 stops
-    function openFor(name, c, cb) {
+    function openFor(name, c, cb, allowNone) {
         label = name;
+        nullable = Boolean(allowNone);
         hue = 0; sat = 0; val = 1;
-        setRgb(Array.isArray(c) && c.length === 3 ? c.map((v) => Math.max(0, Math.min(255, Math.round(v)))) : [255, 255, 255]);
+        if (nullable && !Array.isArray(c)) {
+            isNone = true;
+            setRgb([60, 120, 255]);
+        } else {
+            isNone = false;
+            setRgb(Array.isArray(c) && c.length === 3 ? c.map((v) => Math.max(0, Math.min(255, Math.round(v)))) : [255, 255, 255]);
+        }
         done = cb;
         open();
     }
-    function commit() { keys.stop(); if (done) done(rgb.slice()); }
+    function commit() { keys.stop(); if (done) done(isNone ? null : rgb.slice()); }
     Timer { id: keys; interval: 160; onTriggered: picker.commit() }   // keyboard / wheel steps
     onClosed: if (keys.running) commit()
 
@@ -104,10 +114,25 @@ Popup {
         spacing: 12
         RowLayout {
             spacing: 8
-            Rectangle { width: 18; height: 18; radius: 5; color: Theme.rgb(picker.rgb); border.color: "#44FFFFFF" }
+            Rectangle {
+                width: 18; height: 18; radius: 5
+                color: picker.isNone ? Theme.fill : Theme.rgb(picker.rgb)
+                border.color: "#44FFFFFF"
+                Item {
+                    visible: picker.isNone
+                    anchors { fill: parent; margins: 2 }
+                    clip: true
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: Math.sqrt(parent.width * parent.width + parent.height * parent.height)
+                        height: 1.5; rotation: -45; color: Theme.err; antialiasing: true
+                    }
+                }
+            }
             Text { text: picker.label; color: Theme.strong; Layout.fillWidth: true; font { pixelSize: 13; weight: Font.DemiBold } }
             Text {
-                text: "#" + picker.rgb.map((v) => (v < 16 ? "0" : "") + v.toString(16).toUpperCase()).join("")
+                text: picker.isNone ? "Off"
+                    : "#" + picker.rgb.map((v) => (v < 16 ? "0" : "") + v.toString(16).toUpperCase()).join("")
                 color: Theme.dim; font { pixelSize: 11; family: "monospace" }
             }
         }
@@ -115,38 +140,51 @@ Popup {
             columns: 8
             spacing: 6
             Layout.alignment: Qt.AlignHCenter
+            Pill {
+                visible: picker.nullable
+                crossedOut: true
+                radius: 5
+                selected: picker.isNone
+                tip: "Off"
+                onClicked: { picker.isNone = true; picker.commit(); }
+            }
             Repeater {
-                model: picker.presets
+                model: picker.nullable ? picker.presets.slice(0, 15) : picker.presets
                 Pill {
                     required property var modelData
                     rgb: modelData
                     radius: 5
-                    selected: String(modelData) === String(picker.rgb)
-                    onClicked: { picker.setRgb(modelData); picker.commit(); }
+                    selected: !picker.isNone && String(modelData) === String(picker.rgb)
+                    onClicked: { picker.isNone = false; picker.setRgb(modelData); picker.commit(); }
                 }
             }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
-        ColorSlider {
-            text: "Hue"; shown: Math.round(picker.hue) + "°"
-            to: 360; stepSize: 1; value: picker.hue
-            stops: picker.track((t) => picker.hsvToRgb(t * 360, 1, 1))
-            knob: Theme.rgb(picker.hsvToRgb(picker.hue, 1, 1))
-            onMoved: (v) => picker.setHsv(v, picker.sat, picker.val)
-        }
-        ColorSlider {
-            text: "Saturation"; shown: Math.round(picker.sat * 100) + "%"
-            to: 1; stepSize: 0.01; value: picker.sat
-            stops: picker.track((t) => picker.hsvToRgb(picker.hue, t, Math.max(picker.val, 0.25)))
-            knob: Theme.rgb(picker.rgb)
-            onMoved: (v) => picker.setHsv(picker.hue, v, picker.val)
-        }
-        ColorSlider {
-            text: "Brightness"; shown: Math.round(picker.val * 100) + "%"
-            to: 1; stepSize: 0.01; value: picker.val
-            stops: picker.track((t) => picker.hsvToRgb(picker.hue, picker.sat, t))
-            knob: Theme.rgb(picker.rgb)
-            onMoved: (v) => picker.setHsv(picker.hue, picker.sat, v)
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 12
+            opacity: picker.isNone ? 0.45 : 1
+            ColorSlider {
+                text: "Hue"; shown: Math.round(picker.hue) + "°"
+                to: 360; stepSize: 1; value: picker.hue
+                stops: picker.track((t) => picker.hsvToRgb(t * 360, 1, 1))
+                knob: Theme.rgb(picker.hsvToRgb(picker.hue, 1, 1))
+                onMoved: (v) => picker.setHsv(v, picker.sat, picker.val)
+            }
+            ColorSlider {
+                text: "Saturation"; shown: Math.round(picker.sat * 100) + "%"
+                to: 1; stepSize: 0.01; value: picker.sat
+                stops: picker.track((t) => picker.hsvToRgb(picker.hue, t, Math.max(picker.val, 0.25)))
+                knob: Theme.rgb(picker.rgb)
+                onMoved: (v) => picker.setHsv(picker.hue, v, picker.val)
+            }
+            ColorSlider {
+                text: "Brightness"; shown: Math.round(picker.val * 100) + "%"
+                to: 1; stepSize: 0.01; value: picker.val
+                stops: picker.track((t) => picker.hsvToRgb(picker.hue, picker.sat, t))
+                knob: Theme.rgb(picker.rgb)
+                onMoved: (v) => picker.setHsv(picker.hue, picker.sat, v)
+            }
         }
     }
 }

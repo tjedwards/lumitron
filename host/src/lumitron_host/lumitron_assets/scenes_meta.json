@@ -1802,42 +1802,18 @@
         ]
       },
       {
-        "key": "h_grad",
-        "label": "Horizontal gradient",
-        "type": "bool",
-        "default": false
-      },
-      {
         "key": "h_color",
-        "label": "Right edge",
+        "label": "Horizontal gradient",
         "type": "color",
-        "default": [
-          60,
-          120,
-          255
-        ],
-        "show_if": [
-          "h_grad"
-        ]
-      },
-      {
-        "key": "v_grad",
-        "label": "Vertical gradient",
-        "type": "bool",
-        "default": false
+        "nullable": true,
+        "default": null
       },
       {
         "key": "v_color",
-        "label": "Bottom edge",
+        "label": "Vertical gradient",
         "type": "color",
-        "default": [
-          255,
-          60,
-          160
-        ],
-        "show_if": [
-          "v_grad"
-        ]
+        "nullable": true,
+        "default": null
       },
       {
         "key": "blend",
@@ -1863,8 +1839,8 @@
         ],
         "default": "average",
         "show_if": [
-          "h_grad",
-          "v_grad"
+          "h_color",
+          "v_color"
         ]
       }
     ]
