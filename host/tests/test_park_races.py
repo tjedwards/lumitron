@@ -96,7 +96,7 @@ class PopupHoldOrder(unittest.IsolatedAsyncioTestCase):
 
     async def hold(self, query: str) -> None:
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
-        writer.write(f"GET /popup-hold?{query} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        writer.write(f"GET /popup-hold?{query} HTTP/1.1\r\nHost: x\r\nX-Lumitron: hud\r\n\r\n".encode())
         await writer.drain()
         await reader.read()
         writer.close()

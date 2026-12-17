@@ -141,6 +141,8 @@ QtObject {
         var xhr = new XMLHttpRequest();
         try {
             xhr.open(method, api + path);
+            // QML's XMLHttpRequest allows custom headers and does not send Origin.
+            xhr.setRequestHeader("X-Lumitron", "manager");
             xhr.onreadystatechange = function() {
                 if (xhr.readyState !== XMLHttpRequest.DONE || !callback) return;
                 var body = null;

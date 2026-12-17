@@ -215,7 +215,8 @@ class HttpTrayActions:
         req = urllib.request.Request(self.base + path, data=data, method=method)
         if data is not None:
             req.add_header("Content-Type", "application/json")
-        for k, v in (headers or {}).items():
+        hdrs = {"X-Lumitron": "tray", **(headers or {})}
+        for k, v in hdrs.items():
             req.add_header(k, v)
         with self._open(req, timeout=timeout) as resp:
             raw = resp.read()

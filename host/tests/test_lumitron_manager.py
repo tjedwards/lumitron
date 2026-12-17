@@ -223,7 +223,8 @@ class HttpRoutes(PanelCase):
         data = raw if raw is not None else (b"" if body is None else json.dumps(body).encode())
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
         n = len(data) if clen is None else clen
-        writer.write(f"{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {n}\r\n\r\n".encode()
+        hdr = "X-Lumitron: test\r\n" if method not in ("GET", "HEAD") else ""
+        writer.write(f"{method} {path} HTTP/1.1\r\nHost: x\r\n{hdr}Content-Length: {n}\r\n\r\n".encode()
                      + (data if clen is None else b""))
         await writer.drain()
         resp = await reader.read()

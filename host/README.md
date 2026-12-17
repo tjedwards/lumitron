@@ -205,7 +205,9 @@ survives `systemctl --user restart lumitron` and `systemctl --user stop lumitron
   Scenes with their own clock options carry a small clock mark. Colors: 16 presets plus hue / saturation /
   brightness sliders. Background box or shadow with an **Opacity** slider. REST:
   `PUT /lumitron/overlay/clock` takes a partial patch, with `"scene": name` for a scene's own options;
-  `PUT /lumitron/settings {"scenes": {name: {"clock": null}}}` resets one.
+  `PUT /lumitron/settings {"scenes": {name: {"clock": null}}}` resets one. Every state-changing request on the
+  daemon's local HTTP port requires an `X-Lumitron` header (and must not carry an `Origin` header); read-only `GET`
+  endpoints such as `/status` stay open.
 - **Settings**: what the panel does when the PC is locked or idle (nothing / dim to X % / blank) and the
   status LED brightness. Every change is written to lumitron.json at once (no Apply button); hand edits
   keep working and are picked up by the window.

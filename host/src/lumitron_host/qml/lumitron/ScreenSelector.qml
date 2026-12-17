@@ -122,6 +122,7 @@ Window {
             var xhr = new XMLHttpRequest();
             xhr.open("POST", "http://127.0.0.1:" + win.daemonPort + "/screen");
             xhr.setRequestHeader("Content-Type", "application/json");
+            xhr.setRequestHeader("X-Lumitron", "screen-selector");
             xhr.onreadystatechange = function() {
                 if (xhr.readyState === XMLHttpRequest.DONE && cb) cb(xhr.status, xhr.responseText);
             };

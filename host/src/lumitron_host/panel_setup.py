@@ -428,8 +428,8 @@ LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 
 def local_request_problem(method: str, headers: dict[str, str]) -> str | None:
     """Refuse what a web page could send to the loopback API (CSRF / DNS rebinding): any Origin, a cross-site
-    Sec-Fetch-Site, a non-local Host, and (on POST) a body that isn't declared JSON."""
-    if headers.get("origin"):
+    Sec-Fetch-Site, a non-local Host, and (on non-GET/HEAD) missing X-Lumitron or a non-JSON POST body."""
+    if "origin" in headers:
         return "cross-origin requests are not allowed"
     sfs = headers.get("sec-fetch-site", "").strip().lower()
     if sfs and sfs not in ("none", "same-origin"):
@@ -438,6 +438,8 @@ def local_request_problem(method: str, headers: dict[str, str]) -> str | None:
     name = host.rsplit(":", 1)[0] if host and not host.endswith("]") else host
     if host and name not in LOCAL_HOSTS:
         return "bad Host header"
+    if method not in ("GET", "HEAD") and not headers.get("x-lumitron", "").strip():
+        return "X-Lumitron header required"
     if method == "POST" and not headers.get("content-type", "").lower().startswith("application/json"):
         return "Content-Type must be application/json"
     return None

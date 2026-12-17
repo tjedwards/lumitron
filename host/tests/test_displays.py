@@ -487,7 +487,7 @@ class DaemonHttpAndInputTests(unittest.IsolatedAsyncioTestCase):
 
     async def http(self, d, target: str) -> tuple[str, dict]:
         reader = asyncio.StreamReader()
-        reader.feed_data(f"GET {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        reader.feed_data(f"GET {target} HTTP/1.1\r\nHost: x\r\nX-Lumitron: hud\r\n\r\n".encode())
         reader.feed_eof()
         w = FakeWriter()
         await d._handle_http_client(reader, w)

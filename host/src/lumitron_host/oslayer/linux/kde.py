@@ -460,6 +460,7 @@ Item {{
         try {{
             var xhr = new XMLHttpRequest();
             xhr.open("GET", "http://127.0.0.1:" + root.httpPort + "/" + action);
+            xhr.setRequestHeader("X-Lumitron", "kwin-corner");
             xhr.send();
         }} catch (e) {{
             console.warn("LG_C6_CORNER_ERROR: " + e);

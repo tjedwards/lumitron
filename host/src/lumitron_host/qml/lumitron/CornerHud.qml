@@ -170,6 +170,7 @@ Window {
         try {
             var xhr = new XMLHttpRequest();
             xhr.open("GET", "http://127.0.0.1:" + win.daemonPort + path);
+            xhr.setRequestHeader("X-Lumitron", "hud");
             xhr.onreadystatechange = function() {
                 if (xhr.readyState === XMLHttpRequest.DONE && callback) {
                     callback(xhr.status, xhr.responseText);
@@ -186,6 +187,7 @@ Window {
             var xhr = new XMLHttpRequest();
             xhr.open("POST", "http://127.0.0.1:" + win.daemonPort + path);
             xhr.setRequestHeader("Content-Type", "application/json");
+            xhr.setRequestHeader("X-Lumitron", "hud");
             xhr.onreadystatechange = function() {
                 if (xhr.readyState === XMLHttpRequest.DONE && callback) {
                     callback(xhr.status, xhr.responseText);

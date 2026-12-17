@@ -31,6 +31,7 @@ class QuitEndpoint(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.http("GET", "X-Lumitron: quit\r\n"), 403)
         self.assertEqual(await self.http("POST"), 403)
         self.assertEqual(await self.http("POST", "X-Lumitron: other\r\n"), 403)
+        self.assertEqual(await self.http("POST", "X-Lumitron: quit\r\nOrigin: http://evil.example\r\n"), 403)
         await asyncio.sleep(0.2)
         self.assertFalse(self.d._stop_event.is_set())
 

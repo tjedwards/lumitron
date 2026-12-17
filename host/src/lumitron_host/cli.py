@@ -161,7 +161,8 @@ def _run_alert(cfg: AppConfig, message: str, wake: bool = False) -> int:
     qs = urllib.parse.urlencode({"message": message, "wake": "1" if wake else "0"})
     url = f"http://127.0.0.1:{cfg.corner.http_port}/alert?{qs}"
     try:
-        with urllib.request.urlopen(url, timeout=5.0) as resp:
+        req = urllib.request.Request(url, headers={"X-Lumitron": "cli"})
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         print(f"Alert sent ({', '.join(data.get('channels', []))}; presence={data.get('presence')})")
         return 0
@@ -180,11 +181,17 @@ def _run_screen(cfg: AppConfig, action: str | None = None, value: str | None = N
                 body["delta"] = int(v)
             else:
                 body["value"] = int(v)
-            req = urllib.request.Request(base, data=json.dumps(body).encode("utf-8"),
-                                         headers={"Content-Type": "application/json"}, method="POST")
+            req = urllib.request.Request(
+                base,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Lumitron": "cli"},
+                method="POST",
+            )
         elif action in ("toggle", "select", "reselect", "stop"):
             payload = json.dumps({"action": action}).encode("utf-8")
-            req = urllib.request.Request(base, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            req = urllib.request.Request(
+                base, data=payload, headers={"Content-Type": "application/json", "X-Lumitron": "cli"}, method="POST"
+            )
         else:
             req = urllib.request.Request(base, method="GET")
         with urllib.request.urlopen(req, timeout=3.0) as resp:
@@ -257,7 +264,9 @@ def _daemon_lumitron_call(
 
     url = f"http://127.0.0.1:{cfg.corner.http_port}{path}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method=method)
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json", "X-Lumitron": "cli"}, method=method
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
@@ -474,9 +483,13 @@ def _run_mouse(cfg: AppConfig, action: str | None = None) -> int:
     try:
         if action in ("on", "off"):
             payload = json.dumps({"enabled": action == "on"}).encode("utf-8")
-            req = urllib.request.Request(base, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            req = urllib.request.Request(
+                base, data=payload, headers={"Content-Type": "application/json", "X-Lumitron": "cli"}, method="POST"
+            )
         elif action == "toggle":
-            req = urllib.request.Request(base, data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+            req = urllib.request.Request(
+                base, data=b"{}", headers={"Content-Type": "application/json", "X-Lumitron": "cli"}, method="POST"
+            )
         else:
             req = urllib.request.Request(base, method="GET")
         with urllib.request.urlopen(req, timeout=2.0) as resp:

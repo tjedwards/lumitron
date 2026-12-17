@@ -453,6 +453,8 @@ class HttpActions(unittest.TestCase):
             ("POST", "http://127.0.0.1:49999/lumitron/ui"),
             ("POST", "http://127.0.0.1:49999/quit"),
         ])
+        self.assertEqual(sent[1][2].get("X-lumitron"), "tray")
+        self.assertEqual(sent[2][2].get("X-lumitron"), "tray")
         self.assertEqual(sent[3][2].get("X-lumitron"), "quit")   # urllib capitalises header names
         self.assertEqual(json.loads(sent[2][3]), {})
         self.assertEqual(quits, [1])

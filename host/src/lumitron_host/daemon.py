@@ -41,6 +41,50 @@ HTTP_STATUS = {
     500: "500 Internal Server Error", 502: "502 Bad Gateway", 503: "503 Service Unavailable",
 }
 
+# Routes that change state even on GET (HUD, KWin script, CLI alert).
+_SIDE_EFFECT_GET_PATHS = frozenset({
+    "/park", "/unpark", "/corner-standby", "/popup-hold", "/preview-dim",
+    "/tv/volume", "/tv/mute", "/tv/standby",
+    "/audio/select", "/audio/mute", "/audio/config",
+    "/alert",
+})
+# /config query parameters that mutate settings or display brightness.
+_CONFIG_WRITE_KEYS = frozenset({
+    "dim_percent", "normal_brightness", "idle_screen_off_s", "keep_awake", "corner", "screen_dismiss_hud",
+})
+
+
+def _is_state_changing_request(method: str, path: str, query: dict[str, list[str]]) -> bool:
+    """True for every non-GET/HEAD request, and for GET/HEAD requests that carry side effects."""
+    if method not in ("GET", "HEAD"):
+        return True
+    if path in _SIDE_EFFECT_GET_PATHS:
+        return True
+    if path == "/config":
+        return any(k in query for k in _CONFIG_WRITE_KEYS)
+    if path in ("/bluetooth", "/mouse"):
+        return "enabled" in query
+    if path in ("/screen", "/lumitron"):
+        return bool(query.get("action", [""])[0])
+    return False
+
+
+def _csrf_problem(method: str, path: str, query: dict[str, list[str]], headers: dict[str, str]) -> str | None:
+    """Reject cross-site writes on the loopback HTTP server.
+
+    Browsers always attach ``Origin`` on cross-origin writes and cannot attach the custom
+    ``X-Lumitron`` header without a CORS preflight (which this server never grants). Local clients
+    (QML XMLHttpRequest, Python urllib, PowerShell) send ``X-Lumitron`` and do not send ``Origin``.
+    Read-only GET/HEAD routes stay open.
+    """
+    if not _is_state_changing_request(method, path, query):
+        return None
+    if "origin" in headers:
+        return "cross-origin requests are not allowed"
+    if not headers.get("x-lumitron", "").strip():
+        return "X-Lumitron header required"
+    return None
+
 async def wait_for_pointer_activity(min_travel: int = 12) -> bool:
     """Block until the pointer moves / clicks (False at once if no pointer can be read)."""
     return await oslayer.current().wait_for_pointer_activity(min_travel)
@@ -1184,8 +1228,13 @@ class LGC6Daemon:
                 except Exception:
                     return {}
 
+            csrf_why = _csrf_problem(method, path, query, headers)
             status = "200 OK"
-            if too_big:
+            if csrf_why:
+                status = HTTP_STATUS[403]
+                body = (json.dumps({"error": csrf_why}) + "\n").encode("utf-8")
+                ctype = "application/json"
+            elif too_big:
                 status = HTTP_STATUS[413]
                 body = (json.dumps({"error": f"request body over {MAX_HTTP_BODY} bytes"}) + "\n").encode("utf-8")
                 ctype = "application/json"

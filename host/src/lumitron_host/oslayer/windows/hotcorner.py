@@ -62,7 +62,11 @@ def in_corner(sample: Sample, position: str, width: int, height: int) -> bool:
 def http_notify(port: int) -> Callable[[str], None]:
     def notify(action: str) -> None:
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/{action}", timeout=2).close()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/{action}",
+                headers={"X-Lumitron": "hotcorner"},
+            )
+            urllib.request.urlopen(req, timeout=2).close()
         except Exception as e:  # noqa: BLE001 - the daemon is starting or stopping
             logger.debug("Hot corner /%s failed: %s", action, e)
 

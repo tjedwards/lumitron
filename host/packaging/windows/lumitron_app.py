@@ -79,7 +79,7 @@ def _raise_running_app():
 
         port = AppConfig.load().corner.http_port
         req = urllib.request.Request(f"http://127.0.0.1:{port}/lumitron/ui", data=b"{}", method="POST",
-                                     headers={"Content-Type": "application/json"})
+                                     headers={"Content-Type": "application/json", "X-Lumitron": "app"})
         urllib.request.urlopen(req, timeout=3).close()
     except Exception:  # noqa: BLE001 - nothing to raise, or the other instance is still starting / exiting
         pass

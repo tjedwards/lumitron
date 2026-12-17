@@ -575,7 +575,7 @@ class ServiceTests(FastSleep):
         self.assertEqual(missing[0], 400)
         self.assertEqual(wrong[0], 405)
 
-    H = {"host": "127.0.0.1:49152", "content-type": "application/json"}
+    H = {"host": "127.0.0.1:49152", "content-type": "application/json", "x-lumitron": "manager"}
 
     def svc(self, b, **kw):
         saved = []
@@ -597,7 +597,9 @@ class ServiceTests(FastSleep):
         body = json.dumps({"port": "x"}).encode()
 
         async def go():
+            no_hdr = {k: v for k, v in self.H.items() if k != "x-lumitron"}
             return [
+                (await s.http("POST", "/lumitron/setup/probe", body, no_hdr))[0],
                 (await s.http("POST", "/lumitron/setup/probe", body, {**self.H, "origin": "http://evil.example"}))[0],
                 (await s.http("POST", "/lumitron/setup/probe", body, {**self.H, "content-type": "text/plain"}))[0],
                 (await s.http("POST", "/lumitron/setup/probe", body, {**self.H, "host": "evil.example:49152"}))[0],
@@ -614,7 +616,7 @@ class ServiceTests(FastSleep):
                 (await s.http("GET", "/lumitron/setup/nope", b"", self.H))[0],
                 (await s.http("GET", "/lumitron/setup/apply", b"", self.H))[0],
             ]
-        self.assertEqual(asyncio.run(go()), [403, 403, 403, 200, 200, 403, 403, 200, 200, 404, 405])
+        self.assertEqual(asyncio.run(go()), [403, 403, 403, 403, 200, 200, 403, 403, 200, 200, 404, 405])
 
     def test_save_pairing_resets_discovery_backoff(self):
         from lumitron_host.lumitron import SWEEP_FIRST_S, LumitronController

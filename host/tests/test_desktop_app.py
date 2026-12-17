@@ -233,6 +233,7 @@ class FrozenEntry(unittest.TestCase):
         req = urlopen.call_args.args[0]
         self.assertEqual(req.full_url, "http://127.0.0.1:18765/lumitron/ui")
         self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.get_header("X-lumitron"), "app")
         resp.close.assert_called_once_with()
 
     def test_pending_update_restarts_before_the_app(self):
