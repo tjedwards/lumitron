@@ -513,6 +513,11 @@ class LGC6Daemon:
             return False
         return await self.power.is_shutting_down()
 
+    async def _shutdown_type(self) -> str | None:
+        if self.power is None:
+            return None
+        return await self.power.shutdown_type()
+
     def _sync_mouse_pause(self) -> None:
         self.mouse_tracker.set_paused(self.screen_locked or self.suspending)
         self.screen_mirror.set_paused(self.screen_locked or self.suspending)
@@ -2429,7 +2434,11 @@ class LGC6Daemon:
             await self.inhibitor.uninhibit()
 
         if self.cfg.power.power_off_on_shutdown and await self._is_system_shutting_down():
-            await self._power_off_tv("shutdown")
+            shutdown_kind = await self._shutdown_type()
+            if shutdown_kind in ("reboot", "kexec", "soft-reboot"):
+                logger.info("Keeping LG C6 on across %s", shutdown_kind)
+            else:
+                await self._power_off_tv("shutdown")
 
         if self._tv_conn_task:
             self._tv_conn_task.cancel()

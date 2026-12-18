@@ -205,3 +205,32 @@ class LogindPowerEvents(PowerEvents):
         except Exception as e:
             logger.debug("PreparingForShutdown check failed: %s", e)
         return False
+
+    async def shutdown_type(self) -> str | None:
+        bus = self._bus
+        if not bus:
+            return None
+        try:
+            reply = await bus.call(
+                Message(
+                    destination="org.freedesktop.login1",
+                    path="/org/freedesktop/login1",
+                    interface="org.freedesktop.DBus.Properties",
+                    member="Get",
+                    signature="ss",
+                    body=["org.freedesktop.login1.Manager", "PreparingForShutdownWithMetadata"],
+                )
+            )
+            if reply and reply.message_type == MessageType.METHOD_RETURN and reply.body:
+                meta = reply.body[0].value
+                if isinstance(meta, dict):
+                    preparing = meta.get("preparing")
+                    if preparing is not None and not getattr(preparing, "value", preparing):
+                        return None
+                    kind = meta.get("type")
+                    if kind is not None:
+                        val = getattr(kind, "value", kind)
+                        return str(val) if val else None
+        except Exception as e:
+            logger.debug("PreparingForShutdownWithMetadata check failed: %s", e)
+        return None

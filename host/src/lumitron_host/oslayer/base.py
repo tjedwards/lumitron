@@ -85,6 +85,10 @@ class PowerEvents(ABC):
     @abstractmethod
     async def is_shutting_down(self) -> bool: ...
 
+    async def shutdown_type(self) -> str | None:
+        """Type of pending shutdown if known (e.g. 'poweroff', 'reboot', 'halt'), else None."""
+        return None
+
 
 class ScreenLockMonitor(ABC):
     supported: bool = False

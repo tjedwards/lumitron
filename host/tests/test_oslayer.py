@@ -225,6 +225,20 @@ class LogindAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.make(bus).is_shutting_down())
         self.assertEqual(bus.calls[0].body, ["org.freedesktop.login1.Manager", "PreparingForShutdown"])
 
+    async def test_shutdown_type_reads_metadata_property(self):
+        meta = {"preparing": SimpleNamespace(value=True), "type": SimpleNamespace(value="reboot")}
+        bus = FakeBus({"Get": ret([SimpleNamespace(value=meta)])})
+        self.assertEqual(await self.make(bus).shutdown_type(), "reboot")
+        self.assertEqual(
+            bus.calls[0].body,
+            ["org.freedesktop.login1.Manager", "PreparingForShutdownWithMetadata"],
+        )
+
+    async def test_shutdown_type_none_when_not_preparing(self):
+        meta = {"preparing": SimpleNamespace(value=False)}
+        bus = FakeBus({"Get": ret([SimpleNamespace(value=meta)])})
+        self.assertIsNone(await self.make(bus).shutdown_type())
+
 
 @linux_only
 class SessionAdapters(unittest.IsolatedAsyncioTestCase):
