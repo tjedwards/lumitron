@@ -317,7 +317,9 @@ class AssembleTests(unittest.TestCase):
         os.makedirs(self.e.rel)
         site, published = self.e.assemble()
         self.assertEqual(published, {})
-        self.assertEqual(sorted(os.listdir(site)), [".nojekyll", "index.html", "p"])
+        self.assertEqual(sorted(os.listdir(site)), [".nojekyll", "index.html", "lumitron.svg", "p", "style.css"])
+        with open(os.path.join(site, "index.html"), encoding="utf-8") as fh:
+            self.assertIn("releases/latest", fh.read())   # the guide, not a placeholder
 
     def test_existing_out_dir_refused(self):
         self.e.sign("0.5.0")

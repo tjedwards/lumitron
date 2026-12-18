@@ -257,15 +257,19 @@ Runs one selected migrated scene forever with fades (playlists, schedules, `brig
 
   | State | Layer | Default | Meaning |
   |---|---|---|---|
-  | `error` | base (solid) | red `[255, 0, 0]` | scene crash / import error / nothing playable (highest base priority) |
+  | `updating` | base (solid) | blue `[0, 64, 255]` | OTA check / install in progress, panel LEDs blank (highest base priority) |
+  | `error` | base (solid) | red `[255, 0, 0]` | scene crash / import error / nothing playable |
   | `ok_pc` | base (solid) | aqua `[0, 255, 220]` | healthy, PC daemon contacted within ~20 s |
   | `ok` | base (solid) | green `[0, 255, 0]` | healthy, standalone (no recent PC contact) |
+  | `rolled_back` | pulse | magenta `[255, 0, 160]` x2 | an update failed its trial and the previous slot runs |
+  | `abi` | pulse | violet `[150, 0, 255]` x3 | an update needs another MicroPython build (re-provision over USB) |
   | `wifi` | pulse | orange `[255, 96, 0]` x2 | no WiFi connection |
   | `time` | pulse | yellow `[255, 220, 0]` x1 | no valid time yet (NTP) |
   | `usb` | pulse | amber `[255, 150, 0]` x3 | USB power rail budget (`event sleep` or sense pin) |
   | `boot` | pulse | white `[255, 255, 255]` x1 | coordinator starting |
   | `cmd` / `config` | one-shot | white `[255, 255, 255]` | single short flash on accepted PC command or config reload |
-  | dark | - | off | coordinator not running (stopped, crashed, or interrupted by `mpremote`) |
+  | `repl` | steady | dim white `[255, 255, 255]` | stopped at the REPL (Ctrl-C, `mpremote`, USB setup) |
+  | dark | - | off | coordinator not running (crashed, or stopped before the LED was told) |
 
   Config key `status_led: {"level": 0.1, "states": {"<state>": {"color": [r,g,b], "n": int}}}` scales brightness (`0` = off) and overrides per-state colors and pulse counts (`n: 0` disables a pulse); `status_led_level` is kept as a legacy alias for `status_led.level`. PC debug override (`led` command with a lease, e.g. `python3 tools/lumitron_ctl.py --host ... led 0,40,0 --pattern blink --for 30`, `led off` to clear) stays available on top. Hardware per board in its `device.json`: `"status_led": {"pin": 21, "order": "rgb"}` (`null` = no LED). A new board's byte order: stop the coordinator, run `mpremote connect /dev/ttyACM0 exec "import devices, lumitron_led; lumitron_led.test_order(devices.get_device_config())"` and expect red, green, blue (red showing green = flip `order`). When no intermittent pulses are active, the LED task wakes 4x a second and writes nothing.
 - `ov_clock.py`: clock overlay on top of any scene, including `blank` (21-column panels only; hidden until the first NTP sync). Configured under `selection.overlays.clock` in `lumitron.json` (legacy top-level `overlays.clock` still read); every key is optional and bad values fall back to the default (`validate_settings()` checks strictly for config pushes):

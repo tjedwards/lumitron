@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Lumitron: getting started</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="lumitron.svg" type="image/svg+xml">
+</head>
+<body>
+<main>
+<header>
+  <img src="lumitron.svg" alt="" width="72" height="72">
+  <div>
+    <h1>Lumitron</h1>
+    <p class="lead">Your LED panel and its PC app: getting started</p>
+  </div>
+</header>
+
+<nav aria-label="Contents">
+  <a href="#panel">The panel</a>
+  <a href="#install">Install the app</a>
+  <a href="#connect">Connect</a>
+  <a href="#use">Everyday use</a>
+  <a href="#updates">Updates</a>
+  <a href="#help">If something's wrong</a>
+</nav>
+
+<section id="panel">
+<h2>The panel</h2>
+<p>The panel is built into your PC and gets its power from it, so it lights up when the PC is on. It plays its
+animated scenes (forest, desert, fire, aquarium, a big clock and more) by itself, with or without the app.</p>
+<p>Connect it to your Wi-Fi once (below) and it also:</p>
+<ul>
+  <li>shows the right time on its clock</li>
+  <li>updates itself with new scenes and fixes</li>
+  <li>can be controlled from the PC app</li>
+</ul>
+</section>
+
+<section id="install">
+<h2>Install the PC app (Windows)</h2>
+<ol>
+  <li>On the PC, open
+    <a href="https://github.com/tjedwards/lumitron/releases/latest">github.com/tjedwards/lumitron/releases/latest</a>
+    and download <b>Lumitron-Setup-&lt;version&gt;.exe</b> (under <i>Assets</i>).</li>
+  <li>Run it. It installs just for you, with no administrator password, and adds <b>Lumitron</b> to the Start
+    menu.</li>
+</ol>
+
+<details>
+<summary>"Windows protected your PC"</summary>
+<p>The installer isn't code-signed (this is a hobby project), so the first time Windows shows a blue box.
+Click <b>More info</b>, check the file is <code>Lumitron-Setup-…exe</code>, then <b>Run anyway</b>. You only see
+this once: later updates come from inside the app.</p>
+<p>No <b>Run anyway</b> button? <i>Smart App Control</i> is on, and it blocks every unsigned program. Ask whoever
+gave you the panel before changing it: on some PCs it can't be turned back on without reinstalling Windows.</p>
+</details>
+
+<details>
+<summary>Firewall question</summary>
+<p>Windows may ask whether Lumitron may use networks. Allow <b>Private networks</b> (your home Wi-Fi) only.
+Clicked Cancel by mistake? Windows Security → Firewall &amp; network protection → <i>Allow an app through
+firewall</i> → tick Lumitron under <i>Private</i>.</p>
+</details>
+</section>
+
+<section id="connect">
+<h2>Connect the panel</h2>
+<p>Done once, over the panel's USB cable. It should already be plugged into the PC; it must be a data cable,
+not a charge-only one.</p>
+<ol>
+  <li>Start Lumitron. The first time, its window opens with <b>Set up panel over USB</b>. (Closed it? Click the
+    Lumitron icon in the taskbar tray, then <b>Pair over USB…</b> in the yellow bar.)</li>
+  <li>Pick the port marked <i>Lumitron</i> and click <b>Connect</b>.</li>
+  <li>Choose your home Wi-Fi and type its password. Only <b>2.4 GHz</b> networks work; most home routers offer one.</li>
+  <li>Click <b>Save and restart panel</b>. The panel goes dark for a few seconds; the window says <b>Done</b> when
+    the app has found it.</li>
+</ol>
+<p class="hint">The PC and the panel must be on the same home network. New PC, or the app says <i>Not paired with
+this panel</i>? Do these steps again.</p>
+</section>
+
+<section id="use">
+<h2>Everyday use</h2>
+<p>Lumitron lives in the taskbar tray (the little computer icon; it may be under the <b>^</b> arrow). Click it to
+open the app, right-click it for the menu.</p>
+
+<h3>Scenes and the clock</h3>
+<p>Open Lumitron and click a scene to make it the panel's choice; it stays on it, even after a restart. The
+<b>Clock</b> tile shows or hides the small clock and sets its look and colours, for every scene or just one.</p>
+
+<h3>When you step away</h3>
+<p>In <b>Settings</b>, choose what the panel does while the PC is locked or idle: nothing, dim, or go dark.</p>
+
+<h3>Mirror your screen</h3>
+<p>Pick a <b>Hot corner</b> in the tray menu. Push the mouse into that corner to show the Lumitron button:
+click it to open the app, right-click it to start or stop mirroring part of your screen onto the panel. While
+choosing, the mouse wheel sizes the box, a left-click keeps a still picture, a right-click keeps it live, and
+<b>Esc</b> cancels.</p>
+
+<h3>Pictures from friends</h3>
+<p>A Lumitron picture is a link or a code. Open the link to preview it, then press <b>Send to Lumitron</b>. Got
+just the code? Copy it, then choose <b>Paste image</b> from the tray menu. <b>Save image</b> keeps what the panel
+shows so you can share it back.</p>
+</section>
+
+<section id="updates">
+<h2>Updates</h2>
+<ul>
+  <li><b>The panel</b> updates itself while you're away (PC locked or idle) or overnight. Its lights go dark for
+    a few minutes while it does.</li>
+  <li><b>The app</b> checks once a day and asks first: <b>Install now</b> (it closes and reopens in a few seconds)
+    or <b>Install at next start</b>. It never installs anything without your click.</li>
+  <li>Updates only come from this project's GitHub releases and are signature-checked before they run.</li>
+</ul>
+</section>
+
+<section id="help">
+<h2>If something's wrong</h2>
+<ul>
+  <li><b>Panel dark:</b> that's normal for a few seconds after the PC starts or the panel restarts, and for a few
+    minutes while it updates. Dark for longer, or frozen: tray menu → <b>Restart panel</b>.</li>
+  <li><b>App not responding:</b> tray menu → <b>Restart Lumitron (PC app)</b>.</li>
+  <li><b>App can't find the panel:</b> check the PC is on your home network (not a guest network), then do
+    <a href="#connect">Connect the panel</a> again.</li>
+  <li><b>Clock shows no time:</b> the panel isn't on Wi-Fi yet; see <a href="#connect">Connect the panel</a>.</li>
+</ul>
+
+<details>
+<summary>The little status light inside the PC</summary>
+<p class="hint">Steady colours first, then blinks (a short burst every 3 seconds). A single white flash means
+the panel just accepted a change from the app.</p>
+<table>
+  <tr><td><span class="dot" data-c="aqua"></span></td><td>Aqua</td><td>All good, talking to the app</td></tr>
+  <tr><td><span class="dot" data-c="green"></span></td><td>Green</td><td>All good, on its own</td></tr>
+  <tr><td><span class="dot" data-c="blue"></span></td><td>Blue</td><td>Updating: the panel is dark for a few minutes, leave the PC on</td></tr>
+  <tr><td><span class="dot" data-c="white"></span></td><td>White</td><td>Paused for USB setup; restart the panel if it stays white</td></tr>
+  <tr><td><span class="dot" data-c="red"></span></td><td>Red</td><td>A scene failed: pick another or restart the panel</td></tr>
+  <tr><td><span class="dot" data-c="off"></span></td><td>Off</td><td>Normal for a few seconds while the panel starts or restarts. Off for more than a minute: restart the panel</td></tr>
+  <tr><td><span class="dot" data-c="orange"></span></td><td>2 orange blinks</td><td>No Wi-Fi</td></tr>
+  <tr><td><span class="dot" data-c="yellow"></span></td><td>1 yellow blink</td><td>Doesn't know the time yet</td></tr>
+  <tr><td><span class="dot" data-c="amber"></span></td><td>3 amber blinks</td><td>Low-power mode while the PC sleeps or shuts down</td></tr>
+  <tr><td><span class="dot" data-c="magenta"></span></td><td>2 magenta blinks</td><td>An update didn't work and was undone; it keeps running the previous version</td></tr>
+  <tr><td><span class="dot" data-c="violet"></span></td><td>3 violet blinks</td><td>An update needs a USB reinstall: tell whoever gave you the panel</td></tr>
+  <tr><td><span class="dot" data-c="white"></span></td><td>1 white blink</td><td>Starting up</td></tr>
+</table>
+</details>
+
+<details>
+<summary>Uninstall</summary>
+<p>Settings → Apps → Installed apps → Lumitron → Uninstall. Your settings stay in <code>%APPDATA%\Lumitron</code>;
+delete that folder too if you want them gone. The panel keeps playing its scenes without the app.</p>
+</details>
+
+<p>Still stuck? Ask whoever gave you the panel.</p>
+</section>
+
+<footer>
+  <a href="https://github.com/tjedwards/lumitron">Source</a> ·
+  <a href="https://github.com/tjedwards/lumitron/releases">All releases</a>
+</footer>
+</main>
+</body>
+</html>

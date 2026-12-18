@@ -17,6 +17,7 @@ pipeline can be checked without GitHub.
 Pages tree (protocol/OTA.md section 4, docs/roadmap.md section 4):
   <channel>/firmware.json   signed panel manifest       <channel>/fw/<version>/*.mpy  current + previous release
   <channel>/host.json       signed PC-app manifest      p/                            share-code preview
+  index.html, style.css, lumitron.svg                   getting-started guide (web/index.html)
 A stable tag vX.Y.Z publishes stable/ and beta/ (canaries move from X.Y.Z-beta.N to X.Y.Z); a beta tag only beta/.
 """
 
@@ -46,6 +47,8 @@ from lumitron_host import host_update as hu  # noqa: E402  (host.json checks, sh
 SEED_ENV = "OTA_SIGNING_KEY"
 MPY_CROSS_VERSION = "v" + bundle.MICROPYTHON["version"]
 WEB_P_FILES = ("index.html", "app.js", "sharecode.js", "style.css")   # web/p/ minus its tests
+WEB_ROOT_FILES = ("index.html", "style.css")   # web/: the getting-started guide at the site root
+BRAND_SVG = os.path.join(ROOT, "host", "src", "lumitron_host", "lumitron_assets", "brand", "lumitron.svg")
 MAX_MEMBER_BYTES = 1 << 20
 MAX_MEMBERS = om.MAX_FILES + 4    # .mpy files + 2 firmware + 2 host feeds
 KEEP_PER_CHANNEL = 2          # current + previous release's fw/ dir (OTA.md 4.5 retention)
@@ -361,12 +364,12 @@ def assemble(rel_dir, out_dir, pub, web_dir=os.path.join(ROOT, "web")):
     for name in WEB_P_FILES:
         with open(os.path.join(web_dir, "p", name), "rb") as fh:
             _write(os.path.join(out_dir, "p", name), fh.read())
+    for name in WEB_ROOT_FILES:
+        with open(os.path.join(web_dir, name), "rb") as fh:
+            _write(os.path.join(out_dir, name), fh.read())
+    with open(BRAND_SVG, "rb") as fh:
+        _write(os.path.join(out_dir, "lumitron.svg"), fh.read())
     _write(os.path.join(out_dir, ".nojekyll"), b"")
-    _write(os.path.join(out_dir, "index.html"), (
-        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Lumitron</title></head>\n"
-        "<body><p>Lumitron update feed. Downloads: "
-        "<a href=\"https://github.com/tjedwards/lumitron/releases\">GitHub releases</a>.</p></body></html>\n"
-    ).encode("ascii"))
     verify_site(out_dir, pub)
     return published
 

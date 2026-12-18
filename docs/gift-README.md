@@ -1,5 +1,7 @@
 # You got a Lumitron panel: installing the PC app (Windows)
 
+The same instructions, phone-friendly: **https://tjedwards.github.io/lumitron/** (QR code: `docs/guide-qr.png`).
+
 The panel works on its own: it shows its scenes and updates itself over Wi-Fi. The PC app is optional. It lets
 you pick scenes, mirror part of your screen onto the panel and paste picture codes from friends.
 
