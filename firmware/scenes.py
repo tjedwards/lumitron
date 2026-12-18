@@ -556,20 +556,49 @@ SCENES = {
                 "choices": [
                     {"value": "auto", "label": "Cycle All"},
                     {"value": "reef", "label": "Tropical Reef"},
+                    {"value": "sunset", "label": "Coral Sunset"},
+                    {"value": "kelp", "label": "Emerald Kelp"},
                     {"value": "twilight", "label": "Bioluminescent"},
-                    {"value": "kelp", "label": "Emerald Lagoon"},
-                    {"value": "midnight", "label": "Moonlit Midnight"},
+                    {"value": "midnight", "label": "Moonlit Reef"},
+                    {"value": "abyss", "label": "Midnight Abyss"},
                 ],
                 "default": "auto",
             },
             {
                 "key": "life", "label": "Tank life", "type": "choice",
                 "choices": [
-                    {"value": "lively", "label": "Lively"},
                     {"value": "calm", "label": "Calm"},
+                    {"value": "lively", "label": "Lively"},
                     {"value": "bustling", "label": "Bustling"},
                 ],
                 "default": "lively",
+            },
+            {
+                "key": "decor", "label": "Reef style", "type": "choice",
+                "choices": [
+                    {"value": "coral", "label": "Coral"},
+                    {"value": "kelp", "label": "Kelp"},
+                    {"value": "sunken", "label": "Sunken"},
+                ],
+                "default": "coral",
+            },
+            {
+                "key": "feeding", "label": "Feeding", "type": "choice",
+                "choices": [
+                    {"value": "off", "label": "Off"},
+                    {"value": "auto", "label": "Auto"},
+                    {"value": "frenzy", "label": "Frenzy"},
+                ],
+                "default": "auto",
+            },
+            {
+                "key": "surprises", "label": "Surprises", "type": "choice",
+                "choices": [
+                    {"value": "off", "label": "Off"},
+                    {"value": "rare", "label": "Rare"},
+                    {"value": "often", "label": "Often"},
+                ],
+                "default": "rare",
             },
             {"key": "bubbles", "label": "Bubbles", "type": "bool", "default": True},
             {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.0, "step": 0.05, "unit": "x", "default": 1.0},

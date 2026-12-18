@@ -1,4 +1,4 @@
-"""demo_aquarium.py -- Relaxing Lo-Fi Desktop Aquarium Simulation (coordinator scene)."""
+"""demo_aquarium.py -- Living 21x32 Pixel-Art Aquarium Simulation (coordinator scene)."""
 
 import math
 import random
@@ -7,419 +7,767 @@ import lumitron_run
 
 TITLE = "AQUARIUM"
 BRIGHTNESS = 0.16
-FRAME_MS = 28
+FRAME_MS = 30
 
-MOOD_DURATION_S = 75.0
+MOOD_DURATION_S = 60.0
 MOOD_TRANSITION_S = 8.0
+HDR_CAP = 28
 
-# 4 moods x 5 RGB triples (15 B each): surface, midwater, deep, bed, caustic
-# Deep/bed channels lifted slightly above BLACK_POINT=8 so dark water stays softly visible.
-_MOOD_RGB = bytes((
-    # 0: Sunlit Tropical Reef
-    32, 190, 220,  12, 85, 160,  10, 32, 74,  20, 26, 44,  230, 250, 235,
-    # 1: Bioluminescent Twilight
-    38, 55, 140,   16, 32, 92,   12, 20, 58,  18, 22, 42,  40, 215, 245,
-    # 2: Emerald Kelp Lagoon
-    28, 175, 130,  10, 95, 85,   10, 44, 46,  16, 34, 30,  195, 245, 180,
-    # 3: Moonlit Midnight Porthole
-    45, 80, 135,   14, 32, 74,   10, 18, 46,  16, 22, 38,  175, 210, 245,
+# Master RGB palette (index 0 = transparent, 1 = true black eye/cave, 64..71 = HDR-tagged)
+_PAL = bytes((
+    0, 0, 0,        # 0: transparent
+    6, 6, 8,        # 1: EYE / CAVE_BLACK (<= BLACK_POINT=8, never tinted)
+    255, 105, 14,   # 2: clown orange
+    248, 250, 255,  # 3: crisp white
+    220, 52, 8,     # 4: clown red-orange tail
+    24, 98, 255,    # 5: tang royal blue
+    10, 18, 68,     # 6: tang navy
+    255, 218, 18,   # 7: bright yellow (tang/gramma/idol/sub/gold)
+    95, 190, 255,   # 8: tang cyan belly
+    14, 14, 22,     # 9: idol jet black
+    255, 130, 24,   # 10: idol orange snout
+    210, 36, 240,   # 11: gramma magenta
+    248, 206, 52,   # 12: puffer gold
+    148, 96, 26,    # 13: puffer brown spot
+    255, 246, 204,  # 14: puffer cream / spikes / fangs
+    255, 76, 185,   # 15: jelly A pink bell
+    255, 178, 232,  # 16: jelly A pink rim
+    195, 86, 235,   # 17: jelly A violet tentacle
+    48, 210, 255,   # 18: jelly B cyan bell
+    165, 245, 255,  # 19: jelly B cyan rim
+    120, 120, 255,  # 20: jelly B blue-violet tentacle
+    64, 192, 82,    # 21: turtle shell bright green
+    24, 104, 50,    # 22: turtle shell dark scute
+    148, 218, 96,   # 23: turtle head yellow-green
+    232, 224, 142,  # 24: turtle cream belly
+    84, 158, 72,    # 25: turtle olive flipper (distinct from head)
+    255, 178, 34,   # 26: seahorse golden orange / chest coin base
+    192, 106, 18,   # 27: seahorse amber
+    255, 236, 152,  # 28: seahorse pale fin
+    245, 58, 38,    # 29: crab vivid coral red
+    156, 26, 20,    # 30: crab dark crimson legs
+    255, 128, 86,   # 31: crab bright orange claws
+    244, 68, 52,    # 32: octopus vivid red-orange
+    162, 30, 34,    # 33: octopus crimson tentacles
+    255, 148, 108,  # 34: octopus salmon highlight
+    112, 198, 52,   # 35: moray bright green
+    48, 118, 32,    # 36: moray dark green
+    238, 86, 128,   # 37: moray pink jaw
+    124, 96, 152,   # 38: clam shell hi
+    78, 58, 108,    # 39: clam shell lo
+    32, 218, 205,   # 40: clam teal mantle
+    124, 134, 154,  # 41: rock highlight
+    86, 94, 114,    # 42: rock midtone
+    58, 64, 84,     # 43: rock shadow
+    205, 86, 46,    # 44: staghorn terracotta
+    235, 165, 76,   # 45: staghorn warm tip
+    152, 62, 36,    # 46: staghorn base shadow
+    188, 92, 158,   # 47: brain coral rose-violet
+    226, 146, 198,  # 48: brain coral ridge
+    76, 126, 86,    # 49: sunken moss highlight
+    192, 138, 10,   # 50: sub amber underside
+    155, 165, 178,  # 51: sub periscope silver
+    158, 90, 36,    # 52: chest wood mid / bottle cork
+    96, 50, 22,     # 53: chest wood dark
+    78, 56, 118,    # 54: angler dark violet (unused directly -> lifted below)
+    142, 106, 188,  # 55: angler mid violet / stalk (pops in Abyss)
+    248, 255, 130,  # 56: angler yellow eye
+    56, 98, 156,    # 57: diver wetsuit slate-blue
+    244, 182, 140,  # 58: diver peach face
+    36, 212, 232,   # 59: diver cyan flippers
+    188, 225, 252,  # 60: flying fish silver
+    32, 140, 255,   # 61: flying fish electric blue wings
+    64, 214, 142,   # 62: bottle emerald glass
+    248, 236, 196,  # 63: bottle parchment scroll
+    196, 136, 72,   # 64: bottle warm tan cork
+    255, 238, 255,  # 65: HDR jelly A bell core
+    230, 255, 255,  # 66: HDR jelly B bell core
+    250, 252, 255,  # 67: HDR clam pearl
+    140, 245, 255,  # 68: HDR sub porthole
+    255, 248, 210,  # 69: HDR chest gold sparkle
+    175, 255, 225,  # 70: HDR angler lure
+    255, 255, 220,  # 71: HDR diver headlamp
+    215, 255, 235,  # 72: HDR bottle glint
 ))
-_MOOD_AMP = (0.28, 0.22, 0.25, 0.20)
-_MOOD_MAP = {"reef": 0, "twilight": 1, "kelp": 2, "midnight": 3}
 
-# 3 giant species x 3 RGB triples (9 B each): body, belly, highlight
-_GIANT_RGB = bytes((
-    26, 44, 88,   58, 92, 142,   95, 145, 205,   # 0: Manta Ray
-    22, 38, 76,   46, 74, 120,   120, 195, 240,  # 1: Whale Shark
-    45, 32, 85,   75, 55, 125,   145, 115, 210,  # 2: Majestic Moonfish
-))
-# (length, speed) per giant species
-_GIANT_META = ((4.5, 0.28), (5.6, 0.22), (3.8, 0.32))
-
-# 4 cruiser species x 3 RGB triples (9 B each): head, body, tail
-_CRUISER_RGB = bytes((
-    255, 115, 20,  245, 248, 255,  255, 105, 15,  # 0: Clownfish
-    255, 215, 30,  245, 185, 20,   255, 235, 80,  # 1: Golden Tang
-    185, 35, 215,  255, 165, 25,   255, 200, 45,  # 2: Royal Gramma
-    35, 230, 140,  20, 185, 175,   80, 245, 220,  # 3: Jade Guppy
-))
-_CRUISER_SPD = (0.85, 0.95, 1.05, 0.75)
-
-# 3 school palettes x 3 RGB triples (9 B each): dorsal, ventral, tail
-_SCHOOL_RGB = bytes((
-    25, 215, 255,  255, 38, 75,   180, 240, 255,  # 0: Neon Tetras
-    255, 220, 45,  255, 110, 30,  255, 245, 160,  # 1: Golden Minnows
-    45, 245, 165,  20, 165, 210,  160, 255, 220,  # 2: Green Chromis
-))
-
-# High-res Moonfish disc offsets: (ox, oy, is_belly, alpha)
-_MOON_DISC = (
-    (1.4, 0.0, 1, 0.74), (0.5, 0.8, 0, 0.72), (0.5, 0.0, 1, 0.76), (0.5, -0.8, 0, 0.72),
-    (-0.5, 0.9, 0, 0.70), (-0.5, 0.0, 0, 0.72), (-0.5, -0.9, 0, 0.70), (-1.4, 0.0, 0, 0.64),
+_HDR_START = 65
+# Linear PWM boosts for palette indices 64..71 (tuned for BRIGHTNESS=0.16, SDR white=41 PWM)
+_HDR_BOOST = (
+    (66, 28, 64),    # 64: jelly A core (moderate so hue holds)
+    (26, 66, 70),    # 65: jelly B core
+    (105, 110, 115), # 66: clam pearl (1px punchy)
+    (86, 110, 115),  # 67: sub porthole
+    (68, 58, 26),    # 68: chest coins (moderate multi-px)
+    (92, 115, 96),   # 69: angler lure (1px punchy)
+    (110, 108, 88),  # 70: diver headlamp (1px punchy)
+    (88, 110, 98),   # 71: bottle glint (1px punchy)
 )
 
-# Life density presets: (max_giants_lo, max_giants_hi, max_cruisers_lo, max_cruisers_hi,
-#                        max_schools_lo, max_schools_hi, spawn_delay_scale)
+# 6 biomes x 8 RGB triples (24 B each):
+# sky, surf, mid, deep, sand_hi, sand_lo, caustic, decor_ambient
+_MOOD_RGB = bytes((
+    # 0: Tropical Reef
+    18, 42, 74,   36, 198, 228,  12, 74, 152,   10, 34, 72,
+    225, 186, 118, 146, 108, 60,  220, 252, 245,  18, 58, 96,
+    # 1: Coral Sunset
+    58, 26, 56,   242, 126, 70,  54, 48, 128,   14, 22, 68,
+    215, 152, 100, 126, 78, 52,   255, 206, 120,  68, 38, 72,
+    # 2: Emerald Kelp
+    16, 44, 48,   32, 186, 142,  10, 92, 84,    8, 38, 44,
+    182, 174, 112, 104, 100, 62,  198, 248, 186,  18, 64, 58,
+    # 3: Bioluminescent Twilight
+    14, 16, 40,   44, 58, 156,   16, 28, 92,    8, 14, 48,
+    68, 94, 138,   34, 48, 78,    62, 242, 255,   26, 36, 74,
+    # 4: Moonlit Reef
+    12, 18, 34,   42, 78, 136,   14, 32, 74,    8, 18, 46,
+    72, 84, 108,   36, 44, 62,    175, 214, 248,  24, 34, 66,
+    # 5: Midnight Abyss
+    6, 8, 14,     22, 42, 84,    10, 20, 52,    6, 10, 30,
+    44, 50, 72,    22, 26, 42,    90, 220, 255,   12, 18, 46,
+))
+# (caustic_amp, decor_mix, is_dark) per mood
+_MOOD_META = (
+    (0.30, 0.08, 0.0),  # 0: reef
+    (0.32, 0.20, 0.0),  # 1: sunset
+    (0.26, 0.14, 0.0),  # 2: kelp
+    (0.24, 0.36, 1.0),  # 3: twilight
+    (0.22, 0.42, 1.0),  # 4: midnight
+    (0.16, 0.58, 1.0),  # 5: abyss (deep cool contrast vs twilight)
+)
+_MOOD_MAP = {
+    "reef": 0, "sunset": 1, "kelp": 2,
+    "twilight": 3, "midnight": 4, "abyss": 5,
+}
+
+# School palettes: (tail_r,g,b, mid_r,g,b, head_r,g,b, hdr_r,g,b)
+_SCHOOL_PAL = (
+    (255, 42, 76,   24, 212, 255,  140, 242, 255,  28, 68, 86),   # 0: Neon Tetras
+    (255, 92, 32,   255, 216, 48,  255, 246, 175,  48, 42, 16),   # 1: Golden Minnows
+    (235, 58, 64,   232, 242, 255, 255, 192, 46,   44, 48, 52),   # 2: Cardinalfish
+)
+
+# Life density presets:
+# (max_swim_lo, max_swim_hi, max_schools_lo, max_schools_hi, spawn_scale)
 _LIFE_CFG = {
-    "calm": (1, 1, 2, 3, 1, 2, 1.55),
-    "lively": (2, 2, 3, 5, 2, 3, 1.0),
-    "bustling": (2, 3, 4, 7, 3, 4, 0.62),
+    "calm":     (1, 3, 1, 1, 1.55),
+    "lively":   (2, 4, 1, 1, 1.0),
+    "bustling": (2, 6, 1, 2, 0.62),
 }
 
 
-def _splat(fb, cols, rows, fx, fy, r, g, b, alpha, additive):
-    """Zero-allocation bilinear sub-pixel splat directly into ctx.fb."""
-    if fx < -1.0 or fx > cols or fy < -1.0 or fy > rows:
-        return
-    x0 = int(fx)
-    if fx < x0:
-        x0 -= 1
-    y0 = int(fy)
-    if fy < y0:
-        y0 -= 1
-    wx = fx - x0
-    wy = fy - y0
-    omx = 1.0 - wx
-    omy = 1.0 - wy
+def _pack_spr(frames_txt, cmap):
+    """Pack ASCII top-down sprite frames into (w, h, bytes_all_frames)."""
+    rows0 = frames_txt[0].split("/")
+    h = len(rows0)
+    w = len(rows0[0])
+    buf = bytearray(w * h * len(frames_txt))
+    k = 0
+    for txt in frames_txt:
+        for ch in txt:
+            if ch == "/":
+                continue
+            buf[k] = cmap[ch] if ch != "." else 0
+            k += 1
+    return (w, h, bytes(buf))
 
-    # Row y0
-    if 0 <= y0 < rows:
-        row_off = y0 * cols
-        if 0 <= x0 < cols:
-            eff = omx * omy * alpha
-            if eff > 0.01:
-                o = (row_off + x0) * 3
-                if additive:
-                    nr = fb[o] + int(r * eff)
-                    ng = fb[o + 1] + int(g * eff)
-                    nb = fb[o + 2] + int(b * eff)
-                else:
-                    inv = 1.0 - eff
-                    nr = int(fb[o] * inv + r * eff)
-                    ng = int(fb[o + 1] * inv + g * eff)
-                    nb = int(fb[o + 2] * inv + b * eff)
-                fb[o] = 255 if nr > 255 else (0 if nr < 0 else nr)
-                fb[o + 1] = 255 if ng > 255 else (0 if ng < 0 else ng)
-                fb[o + 2] = 255 if nb > 255 else (0 if nb < 0 else nb)
-        x1 = x0 + 1
-        if 0 <= x1 < cols:
-            eff = wx * omy * alpha
-            if eff > 0.01:
-                o = (row_off + x1) * 3
-                if additive:
-                    nr = fb[o] + int(r * eff)
-                    ng = fb[o + 1] + int(g * eff)
-                    nb = fb[o + 2] + int(b * eff)
-                else:
-                    inv = 1.0 - eff
-                    nr = int(fb[o] * inv + r * eff)
-                    ng = int(fb[o + 1] * inv + g * eff)
-                    nb = int(fb[o + 2] * inv + b * eff)
-                fb[o] = 255 if nr > 255 else (0 if nr < 0 else nr)
-                fb[o + 1] = 255 if ng > 255 else (0 if ng < 0 else ng)
-                fb[o + 2] = 255 if nb > 255 else (0 if nb < 0 else nb)
 
-    # Row y0 + 1
-    y1 = y0 + 1
-    if 0 <= y1 < rows:
-        row_off = y1 * cols
-        if 0 <= x0 < cols:
-            eff = omx * wy * alpha
-            if eff > 0.01:
-                o = (row_off + x0) * 3
-                if additive:
-                    nr = fb[o] + int(r * eff)
-                    ng = fb[o + 1] + int(g * eff)
-                    nb = fb[o + 2] + int(b * eff)
-                else:
-                    inv = 1.0 - eff
-                    nr = int(fb[o] * inv + r * eff)
-                    ng = int(fb[o + 1] * inv + g * eff)
-                    nb = int(fb[o + 2] * inv + b * eff)
-                fb[o] = 255 if nr > 255 else (0 if nr < 0 else nr)
-                fb[o + 1] = 255 if ng > 255 else (0 if ng < 0 else ng)
-                fb[o + 2] = 255 if nb > 255 else (0 if nb < 0 else nb)
-        x1 = x0 + 1
-        if 0 <= x1 < cols:
-            eff = wx * wy * alpha
-            if eff > 0.01:
-                o = (row_off + x1) * 3
-                if additive:
-                    nr = fb[o] + int(r * eff)
-                    ng = fb[o + 1] + int(g * eff)
-                    nb = fb[o + 2] + int(b * eff)
-                else:
-                    inv = 1.0 - eff
-                    nr = int(fb[o] * inv + r * eff)
-                    ng = int(fb[o + 1] * inv + g * eff)
-                    nb = int(fb[o + 2] * inv + b * eff)
-                fb[o] = 255 if nr > 255 else (0 if nr < 0 else nr)
-                fb[o + 1] = 255 if ng > 255 else (0 if ng < 0 else ng)
-                fb[o + 2] = 255 if nb > 255 else (0 if nb < 0 else nb)
+# --- Creature sprites (all face RIGHT, top-down rows) ---
+_S_CLOWN = _pack_spr(
+    ("4.2121./.121231/4.2121.", "..2121./4121231/..2121."),
+    {"1": 2, "2": 3, "3": 1, "4": 4},
+)
+_S_TANG = _pack_spr(
+    ("..1221./3.12151/3311121/...444.", "..1221./3312151/3.11121/...444."),
+    {"1": 5, "2": 6, "3": 7, "4": 8, "5": 1},
+)
+_S_IDOL = _pack_spr(
+    ("1....../.11..../..2113./.221145/..2113./...21..",
+     ".1...../..11.../..2113./.221145/..2113./...21.."),
+    {"1": 3, "2": 9, "3": 7, "4": 1, "5": 10},
+)
+_S_GRAMMA = _pack_spr(
+    ("2.11./22131/2.11.", "..11./22131/..11."),
+    {"1": 11, "2": 7, "3": 1},
+)
+_S_PUFF_0 = _pack_spr(
+    ("..121./1.1141/.11111/..333.", "..121./.11141/111111/..333."),
+    {"1": 12, "2": 13, "3": 14, "4": 1},
+)
+_S_PUFF_1 = _pack_spr(
+    ("..121./.11141/111111/.13331/..33..",),
+    {"1": 12, "2": 13, "3": 14, "4": 1},
+)
+_S_PUFF_2 = _pack_spr(
+    ("..5.5../.51215./5111145/.11121./5133315/.53335./..5.5..",),
+    {"1": 12, "2": 13, "3": 14, "4": 1, "5": 14},
+)
+_S_JELLY_A = _pack_spr(
+    (".222./21412/11111", "..2../.242./.111."),
+    {"1": 15, "2": 16, "4": 65},
+)
+_S_JELLY_B = _pack_spr(
+    (".222./21412/11111", "..2../.242./.111."),
+    {"1": 18, "2": 19, "4": 66},
+)
+_S_JELLY_LO = _pack_spr(
+    (".2./242/111", ".2./.4./111"),
+    {"1": 15, "2": 16, "4": 65},
+)
+# Sea Turtle: distinct flipper shade (6=25) & 1px separation from head (3=23)
+_S_TURTLE = _pack_spr(
+    (".....66.../..12116.../.121212.33/6121212343/..5555....",
+     "........../..12121.../.121212.33/6121212343/..555666.."),
+    {"1": 21, "2": 22, "3": 23, "4": 1, "5": 24, "6": 25},
+)
+_S_SEAHORSE = _pack_spr(
+    (".11../.1311/411../41.../.21../..2../.22..",
+     ".11../.1311/.11../41.../421../..2../.22.."),
+    {"1": 26, "2": 27, "3": 1, "4": 28},
+)
+_S_CRAB = _pack_spr(
+    ("43.34/41114/2.2.2", ".3.3./41114/.2.2.", "4...4/.3.3./21112"),
+    {"1": 29, "2": 30, "3": 3, "4": 31},
+)
+_S_CRAB_LO = _pack_spr(
+    ("313/424", "414/323"),
+    {"1": 29, "2": 30, "3": 3, "4": 31},
+)
+_S_OCTO = _pack_spr(
+    ("...../.111./13131/11411/1.1.1/2.2.2",
+     "...../.111./13131/11411/11.11/.2.2.",
+     ".111./13131/.141./.111./.2.2./2...2"),
+    {"1": 32, "2": 33, "3": 14, "4": 34},
+)
+
+# --- Habitat resident & decor sprites ---
+_S_MORAY = _pack_spr(
+    ("1211./2113./1211.", "12111/2113./12144"),
+    {"1": 35, "2": 36, "3": 7, "4": 37},
+)
+_S_CLAM = _pack_spr(
+    ("...../.111./22222", ".111./23432/.222."),
+    {"1": 38, "2": 39, "3": 40, "4": 67},
+)
+# Cave mouth raised 1px (y=4..6) so Moray's pink jaw pops cleanly above Brain Coral (y=2..3)
+_S_ROCK = _pack_spr(
+    (".aa.../aabb../abckk./bbckkc/bcckkc/bccccb/cccccc",),
+    {"a": 41, "b": 42, "c": 43, "k": 1},
+)
+_S_ROCK_LO = _pack_spr(
+    (".aa./abbc/bckc/cccc",),
+    {"a": 41, "b": 42, "c": 43, "k": 1},
+)
+_S_STAGHORN = _pack_spr(
+    ("..t..t/t.m.tm/m.mm.m/.mmmm./..mmd./.dddd.",),
+    {"t": 45, "m": 44, "d": 46},
+)
+_S_CORAL_LO = _pack_spr(
+    ("t.t/mmm/.d.",),
+    {"t": 45, "m": 44, "d": 46},
+)
+_S_BRAIN = _pack_spr(
+    ("rbr/brb",),
+    {"r": 48, "b": 47},
+)
+_S_SUNKEN_ARCH = _pack_spr(
+    (".gaag./abbbba/ac..ca/bc..cb/bc..cb/bc..cg/bc..cb/cc..cc",),
+    {"a": 41, "b": 42, "c": 43, "g": 49},
+)
+_S_AMPHORA = _pack_spr(
+    (".t./dmd",),
+    {"t": 45, "m": 44, "d": 46},
+)
+_S_KELP_STONE = _pack_spr(
+    (".gaa./abbbc/ccccc",),
+    {"a": 41, "b": 42, "c": 43, "g": 49},
+)
+
+# --- 6 Easter Egg sprites ---
+# Yellow Sub: attached alternating stern propeller blades (col 1 flush against hull col 2)
+_S_SUB = _pack_spr(
+    (".......44../........4../......1112./.521111111./.521313131./..21111111./...222222..",
+     ".......44../........4../......1112./..21111111./.521313131./.521111111./...222222.."),
+    {"1": 7, "2": 50, "3": 68, "4": 51, "5": 3},
+)
+_S_CHEST = _pack_spr(
+    ("......./......./.22222./1213121/1113111/2222222",
+     ".22222./1222221/4545454/3333333/1113111/2222222"),
+    {"1": 52, "2": 53, "3": 26, "4": 7, "5": 69},
+)
+# Anglerfish: serrated fangs (3.3 / .3. over dark mouth 7) + bobbing HDR lure
+_S_ANGLER = _pack_spr(
+    ("....556./...5..../..2221../1.11241./11122373/1.11173./..111...",
+     "....55../...5..6./..2221../1.11241./11122373/1.11173./..111..."),
+    {"1": 54, "2": 55, "3": 14, "4": 56, "5": 55, "6": 70, "7": 1},
+)
+# Scuba Diver: forward cyan mask (3) in front of peach head (4), forehead headlamp (6)
+_S_DIVER = _pack_spr(
+    ("...2222.6./5.1111143./551111144./5..1..1...",
+     "...2222.6./551111143./5.1111144./.5.1..1..."),
+    {"1": 57, "2": 7, "3": 19, "4": 58, "5": 59, "6": 71},
+)
+_S_FLYING = _pack_spr(
+    ("..22../111131/.22...", "...22./111131/..22.."),
+    {"1": 60, "2": 61, "3": 1},
+)
+# 45-degree tilted Message in a Bottle (6x4) with bright tan cork sticking into sky
+_S_BOTTLE = _pack_spr(
+    ("...3../..141./.1221./..11..",),
+    {"1": 62, "2": 63, "3": 64, "4": 72},
+)
+
+# Swimmer kind IDs
+_K_CLOWN = 0
+_K_TANG = 1
+_K_IDOL = 2
+_K_GRAMMA = 3
+_K_PUFFER = 4
+_K_JELLY_A = 5
+_K_JELLY_B = 6
+_K_TURTLE = 7
+_K_SEAHORSE = 8
+_K_OCTO = 9
+
+# Easter egg kind IDs
+_E_SUB = 0
+_E_CHEST = 1
+_E_ANGLER = 2
+_E_DIVER = 3
+_E_FLYING = 4
+_E_BOTTLE = 5
+
+# Sprite lookup for standard 2-frame swimmers
+_SWIM_SPR = (
+    _S_CLOWN, _S_TANG, _S_IDOL, _S_GRAMMA, _S_PUFF_0,
+    _S_JELLY_A, _S_JELLY_B, _S_TURTLE, _S_SEAHORSE, _S_OCTO,
+)
+
+
+def _set_px(fb, cols, rows, x, y, r, g, b):
+    if 0 <= x < cols and 0 <= y < rows:
+        o = (y * cols + x) * 3
+        fb[o] = r
+        fb[o + 1] = g
+        fb[o + 2] = b
+
+
+def _blend_px(fb, cols, rows, x, y, r, g, b, alpha, additive):
+    if 0 <= x < cols and 0 <= y < rows:
+        o = (y * cols + x) * 3
+        if additive:
+            nr = fb[o] + int(r * alpha)
+            ng = fb[o + 1] + int(g * alpha)
+            nb = fb[o + 2] + int(b * alpha)
+        else:
+            inv = 1.0 - alpha
+            nr = int(fb[o] * inv + r * alpha)
+            ng = int(fb[o + 1] * inv + g * alpha)
+            nb = int(fb[o + 2] * inv + b * alpha)
+        fb[o] = 255 if nr > 255 else (0 if nr < 0 else nr)
+        fb[o + 1] = 255 if ng > 255 else (0 if ng < 0 else ng)
+        fb[o + 2] = 255 if nb > 255 else (0 if nb < 0 else nb)
+
+
+def _add_hdr(hdr, cols, rows, x, y, r, g, b):
+    if len(hdr) < HDR_CAP and 0 <= x < cols and 0 <= y < rows:
+        hdr.append((y * cols + x, r, g, b))
+
+
+def _blit(fb, hdr, cols, rows, spr, frame, x0, y0, flip=False,
+          tint_mix=0.0, ar=0, ag=0, ab=0):
+    """Integer-snapped crisp pixel blitter. (x0, y0) is bottom-left in fb coords."""
+    w, h, data = spr
+    off = frame * w * h
+    pal = _PAL
+    hdr_boost = _HDR_BOOST
+    has_tint = tint_mix > 0.01
+    inv_t = 1.0 - tint_mix
+    for sr in range(h):
+        py = y0 + h - 1 - sr
+        if py < 0 or py >= rows:
+            off += w
+            continue
+        row_px = py * cols
+        for sc in range(w):
+            ci = data[off]
+            off += 1
+            if ci == 0:
+                continue
+            px = (x0 + w - 1 - sc) if flip else (x0 + sc)
+            if px < 0 or px >= cols:
+                continue
+            po = ci * 3
+            r = pal[po]
+            g = pal[po + 1]
+            b = pal[po + 2]
+            if has_tint and ci != 1 and ci < _HDR_START:
+                r = int(r * inv_t + ar * tint_mix)
+                g = int(g * inv_t + ag * tint_mix)
+                b = int(b * inv_t + ab * tint_mix)
+            o = (row_px + px) * 3
+            fb[o] = r
+            fb[o + 1] = g
+            fb[o + 2] = b
+            if ci >= _HDR_START and len(hdr) < HDR_CAP:
+                hb = hdr_boost[ci - _HDR_START]
+                hdr.append((row_px + px, hb[0], hb[1], hb[2]))
 
 
 def _mood_colors(t, mood_key, out_rgb):
-    """Fill 15-element int list out_rgb (surf, mid, deep, bed, caustic) and return caustic_amp."""
+    """Fill 24-element int list out_rgb and return (caustic_amp, decor_mix, is_dark)."""
     rgb = _MOOD_RGB
+    meta = _MOOD_META
     fixed = _MOOD_MAP.get(mood_key)
     if fixed is not None:
-        base = fixed * 15
-        for i in range(15):
+        base = fixed * 24
+        for i in range(24):
             out_rgb[i] = rgb[base + i]
-        return _MOOD_AMP[fixed]
+        return meta[fixed]
 
-    num = 4
+    num = 6
     cycle_t = t % (MOOD_DURATION_S * num)
     idx = int(cycle_t // MOOD_DURATION_S)
     elapsed = cycle_t - idx * MOOD_DURATION_S
-    base_a = idx * 15
+    base_a = idx * 24
     if elapsed > (MOOD_DURATION_S - MOOD_TRANSITION_S):
         mix = (elapsed - (MOOD_DURATION_S - MOOD_TRANSITION_S)) / MOOD_TRANSITION_S
         mix = mix * mix * (3.0 - 2.0 * mix)
         nxt = (idx + 1) % num
-        base_b = nxt * 15
-        for i in range(15):
+        base_b = nxt * 24
+        for i in range(24):
             va = rgb[base_a + i]
             out_rgb[i] = int(va + (rgb[base_b + i] - va) * mix)
-        return _MOOD_AMP[idx] * (1.0 - mix) + _MOOD_AMP[nxt] * mix
+        ma = meta[idx]
+        mb = meta[nxt]
+        om = 1.0 - mix
+        return (
+            ma[0] * om + mb[0] * mix,
+            ma[1] * om + mb[1] * mix,
+            ma[2] * om + mb[2] * mix,
+        )
 
-    for i in range(15):
+    for i in range(24):
         out_rgb[i] = rgb[base_a + i]
-    return _MOOD_AMP[idx]
+    return meta[idx]
 
 
-def _spawn_bubble(cols, sx, sy, start_y=None):
-    roll = random.random()
-    if roll < 0.50:
-        ax = 1.2 * sx
-    elif roll < 0.90:
-        ax = 8.8 * sx
-    else:
-        ax = 5.0 * sx
-    ax += random.uniform(-0.35, 0.35) * sx
+def _spawn_bubble(cols, hi, ax=None, start_y=None):
+    if ax is None:
+        roll = random.random()
+        if hi:
+            ax = 2.0 if roll < 0.35 else (16.5 if roll < 0.78 else 10.0)
+            ax += random.uniform(-1.0, 1.0)
+        else:
+            ax = 1.5 if roll < 0.5 else 8.5
+            ax += random.uniform(-0.5, 0.5)
     if ax < 0.5:
         ax = 0.5
     elif ax > cols - 1.5:
         ax = cols - 1.5
-    by = (0.5 * sy) if start_y is None else start_y
-    return [
-        ax,
-        by,
-        random.uniform(0.85, 1.5) * sy,
-        random.uniform(1.8, 3.2),
-        random.uniform(0.0, 6.28),
-    ]
+    by = (2.5 if hi else 1.5) if start_y is None else start_y
+    vy = random.uniform(2.6, 4.2) if hi else random.uniform(1.6, 2.6)
+    return [ax, by, vy, random.uniform(2.2, 3.8), random.uniform(0.0, 6.28)]
 
 
-def _spawn_giant(cols, rows, sx, size_scale, start_x=None):
-    kind = random.randint(0, 2)
-    d = 1 if random.randint(0, 1) == 0 else -1
-    length, spd = _GIANT_META[kind]
-    scaled_len = length * size_scale
-    speed = spd * sx * random.uniform(0.85, 1.15)
-    depth_y = random.uniform(rows * 0.28, rows * 0.72)
-    if start_x is None:
-        x = (-scaled_len - 1.0) if d == 1 else (cols + scaled_len + 1.0)
-    else:
-        x = start_x
-    # [kind, dir, x, y, depth_y, speed, scaled_len, phase_seed]
-    return [kind, d, x, depth_y, depth_y, speed, scaled_len, random.uniform(0.0, 6.28)]
+def _pick_lane_y(y_lo, y_hi, swimmers, schools):
+    """Choose a candidate vertical lane in [y_lo, y_hi] furthest from active actors."""
+    if y_hi <= y_lo:
+        return y_lo
+    best_y = random.uniform(y_lo, y_hi)
+    best_d = -1.0
+    span = y_hi - y_lo
+    for i in range(5):
+        cand = y_lo + span * (i + 0.5) * 0.2 + random.uniform(-0.6, 0.6)
+        if cand < y_lo:
+            cand = y_lo
+        elif cand > y_hi:
+            cand = y_hi
+        min_d = 99.0
+        for s in swimmers:
+            d = abs(cand - s[3])
+            if d < min_d:
+                min_d = d
+        for sc in schools:
+            d = abs(cand - sc[3])
+            if d < min_d:
+                min_d = d
+        if min_d > best_d:
+            best_d = min_d
+            best_y = cand
+    return best_y
 
 
-def _spawn_cruiser(cols, rows, sx, size_scale, start_x=None):
-    kind = random.randint(0, 3)
-    d = 1 if random.randint(0, 1) == 0 else -1
-    base_spd = _CRUISER_SPD[kind] * sx * random.uniform(0.9, 1.2)
-    depth_y = random.uniform(rows * 0.19, rows * 0.81)
-    margin = 3.0 * size_scale
-    if start_x is None:
-        x = -margin if d == 1 else (cols + margin)
-    else:
-        x = start_x
-    # [kind, dir, x, y, depth_y, base_spd, phase_seed, tail_phase]
-    return [kind, d, x, depth_y, depth_y, base_spd, random.uniform(0.0, 6.28), random.uniform(0.0, 6.28)]
+def _spawn_swimmer(kind, cols, rows, hi, start_x=None, start_y=None, force_dir=None,
+                   swimmers=(), schools=()):
+    # [kind, dir, x, y, base_y, spd, phase, state, timer, aux]
+    d = force_dir if force_dir is not None else (1 if random.randint(0, 1) == 0 else -1)
+    surf_lim = (rows - 6.5) if hi else (rows - 3.5)
+
+    if kind == _K_CLOWN:
+        x = start_x if start_x is not None else (random.uniform(2.5, 8.0) if hi else random.uniform(2.0, 6.5))
+        y = start_y if start_y is not None else (
+            _pick_lane_y(11.0, 16.0, swimmers, schools) if hi else _pick_lane_y(5.5, 9.0, swimmers, schools)
+        )
+        spd = random.uniform(1.2, 1.8) if hi else random.uniform(0.9, 1.2)
+        return [kind, d, x, y, y, spd, random.uniform(0.0, 6.28), 0, random.uniform(1.5, 4.0), 0.0]
+
+    if kind == _K_SEAHORSE:
+        # Keep bobbing higher (y=13.5..19.5) so Seahorse never merges into orange Staghorn coral
+        home_x = start_x if start_x is not None else (
+            random.uniform(15.5, 18.0) if random.randint(0, 1) == 0 else random.uniform(2.0, 4.5)
+        )
+        y = start_y if start_y is not None else _pick_lane_y(14.0, 19.5, swimmers, schools)
+        return [kind, -1 if home_x > cols * 0.5 else 1, home_x, y, y, 0.35,
+                random.uniform(0.0, 6.28), 0, 0.0, home_x]
+
+    if kind == _K_JELLY_A or kind == _K_JELLY_B:
+        x = start_x if start_x is not None else random.uniform(3.0, cols - 4.0)
+        y = start_y if start_y is not None else _pick_lane_y(rows * 0.42, surf_lim - 2.0, swimmers, schools)
+        spd = random.uniform(0.24, 0.46) if hi else random.uniform(0.18, 0.30)
+        return [kind, d, x, y, y, spd, random.uniform(0.0, 6.28), 0, 0.0, 0.0]
+
+    if kind == _K_TURTLE:
+        y = start_y if start_y is not None else _pick_lane_y(rows - 11.5, surf_lim - 1.0, swimmers, schools)
+        x = start_x if start_x is not None else (-6.0 if d == 1 else cols + 6.0)
+        spd = random.uniform(0.90, 1.30)
+        return [kind, d, x, y, y, spd, random.uniform(0.0, 6.28), 0, 0.0, 0.0]
+
+    if kind == _K_OCTO:
+        x = start_x if start_x is not None else random.uniform(5.0, cols - 5.0)
+        y = start_y if start_y is not None else random.uniform(5.5, 9.5)
+        spd = random.uniform(0.65, 1.05)
+        return [kind, d, x, y, y, spd, random.uniform(0.0, 6.28), 0, random.uniform(5.0, 10.0), 0.0]
+
+    # Reef cruisers: TANG, IDOL, GRAMMA, PUFFER
+    if kind == _K_TANG:
+        y = start_y if start_y is not None else _pick_lane_y(14.5, surf_lim - 1.5, swimmers, schools)
+        spd = random.uniform(1.5, 2.2)
+    elif kind == _K_IDOL:
+        y = start_y if start_y is not None else _pick_lane_y(13.0, surf_lim - 2.5, swimmers, schools)
+        spd = random.uniform(1.15, 1.65)
+    elif kind == _K_PUFFER:
+        y = start_y if start_y is not None else (
+            _pick_lane_y(11.0, 20.5, swimmers, schools) if hi else _pick_lane_y(6.0, 11.0, swimmers, schools)
+        )
+        spd = random.uniform(1.0, 1.45) if hi else random.uniform(0.7, 1.0)
+    else:  # GRAMMA
+        y = start_y if start_y is not None else (
+            _pick_lane_y(10.0, 18.5, swimmers, schools) if hi else _pick_lane_y(5.5, 11.0, swimmers, schools)
+        )
+        spd = random.uniform(1.4, 2.0) if hi else random.uniform(1.0, 1.4)
+    x = start_x if start_x is not None else (-4.5 if d == 1 else cols + 4.5)
+    return [kind, d, x, y, y, spd, random.uniform(0.0, 6.28), 0, 0.0, 0.0]
 
 
-def _spawn_school(cols, rows, sx, sy, hi, start_x=None):
-    pal = random.randint(0, 2)
-    d = 1 if random.randint(0, 1) == 0 else -1
-    base_spd = random.uniform(1.05, 1.45) * sx
-    depth_y = random.uniform(rows * 0.25, rows * 0.78)
-    margin = 4.5 * sx
-    if start_x is None:
-        x = -margin if d == 1 else (cols + margin)
-    else:
-        x = start_x
-    count = random.randint(7, 12) if hi else random.randint(4, 7)
-    members = []
-    for _ in range(count):
-        ox = -d * random.uniform(0.3, 2.2) * sx
-        oy = random.uniform(-0.85, 0.85) * sy
-        members.append((ox, oy, random.uniform(0.0, 6.28)))
-    # [pal, dir, x, y, depth_y, base_spd, swim_phase, members]
-    return [pal, d, x, depth_y, depth_y, base_spd, random.uniform(0.0, 6.28), members]
-
-
-def _render_giant(fb, hdr, cols, rows, hi, g, t):
-    kind, d, cx, cy, _, _, _, phase = g
-    off = kind * 9
-    rgb = _GIANT_RGB
-    br, bg, bb = rgb[off], rgb[off + 1], rgb[off + 2]
-    lr, lg, lb = rgb[off + 3], rgb[off + 4], rgb[off + 5]
-    hr, hg, hb = rgb[off + 6], rgb[off + 7], rgb[off + 8]
-    stroke = math.sin(t * 1.6 + phase)
-    splat = _splat
-
+def _pick_swimmer_kind(swimmers, hi):
+    """Pick a diverse creature species avoiding excessive duplicates."""
+    counts = [0] * 10
+    for s in swimmers:
+        counts[s[0]] += 1
     if not hi:
-        if kind == 0:  # Manta
-            wf = stroke * 0.65
-            splat(fb, cols, rows, cx, cy, br, bg, bb, 0.68, False)
-            splat(fb, cols, rows, cx + d * 0.8, cy, lr, lg, lb, 0.72, False)
-            splat(fb, cols, rows, cx - d * 0.7, cy + 1.1 + wf, br, bg, bb, 0.62, False)
-            splat(fb, cols, rows, cx - d * 0.7, cy - 1.1 - wf, lr, lg, lb, 0.62, False)
-            splat(fb, cols, rows, cx - d * 1.4, cy + 1.4 + wf * 1.2, hr, hg, hb, 0.55, False)
-            splat(fb, cols, rows, cx - d * 1.4, cy - 1.4 - wf * 1.2, hr, hg, hb, 0.55, False)
-            splat(fb, cols, rows, cx - d * 1.8, cy + stroke * 0.3, br, bg, bb, 0.45, False)
-        elif kind == 1:  # Whale Shark
-            tw = stroke * 0.55
-            splat(fb, cols, rows, cx + d * 1.8, cy, lr, lg, lb, 0.74, False)
-            splat(fb, cols, rows, cx + d * 0.6, cy + 0.3, br, bg, bb, 0.72, False)
-            splat(fb, cols, rows, cx - d * 0.5, cy + 0.2, br, bg, bb, 0.68, False)
-            splat(fb, cols, rows, cx + d * 0.6, cy - 0.4, lr, lg, lb, 0.65, False)
-            splat(fb, cols, rows, cx + d * 0.2, cy + 1.1, br, bg, bb, 0.58, False)
-            splat(fb, cols, rows, cx + d * 0.3, cy + 0.6, hr, hg, hb, 0.65, False)
-            splat(fb, cols, rows, cx - d * 0.4, cy + 0.5, hr, hg, hb, 0.60, False)
-            tx = cx - d * 1.6
-            splat(fb, cols, rows, tx, cy + tw * 0.5, br, bg, bb, 0.62, False)
-            splat(fb, cols, rows, tx - d * 0.8, cy + 0.7 + tw, hr, hg, hb, 0.52, False)
-            splat(fb, cols, rows, tx - d * 0.8, cy - 0.7 + tw, br, bg, bb, 0.52, False)
-        else:  # Moonfish
-            fw = stroke * 0.4
-            splat(fb, cols, rows, cx + d * 0.8, cy, lr, lg, lb, 0.75, False)
-            splat(fb, cols, rows, cx, cy, br, bg, bb, 0.72, False)
-            splat(fb, cols, rows, cx - d * 0.8, cy, br, bg, bb, 0.65, False)
-            splat(fb, cols, rows, cx - d * 0.2, cy + 1.1, br, bg, bb, 0.65, False)
-            splat(fb, cols, rows, cx - d * 0.4, cy + 1.8 + fw, hr, hg, hb, 0.55, False)
-            splat(fb, cols, rows, cx - d * 0.2, cy - 1.1, br, bg, bb, 0.65, False)
-            splat(fb, cols, rows, cx - d * 0.4, cy - 1.8 - fw, hr, hg, hb, 0.55, False)
+        pool = (_K_CLOWN, _K_GRAMMA, _K_PUFFER, _K_JELLY_A)
+    else:
+        pool = (
+            _K_TANG, _K_IDOL, _K_GRAMMA, _K_PUFFER,
+            _K_JELLY_A, _K_JELLY_B, _K_TURTLE, _K_OCTO,
+            _K_CLOWN, _K_SEAHORSE,
+        )
+    # Prefer species currently absent (cap turtle/octo/clown/seahorse/jelly at 1)
+    cands = []
+    for k in pool:
+        lim = 1 if k in (_K_CLOWN, _K_TURTLE, _K_SEAHORSE, _K_OCTO, _K_JELLY_A, _K_JELLY_B) else 2
+        if counts[k] < lim:
+            cands.append(k)
+            if counts[k] == 0:
+                cands.append(k)  # 2x weight for absent species
+    if not cands:
+        return _K_GRAMMA if not hi else _K_TANG
+    return cands[random.randint(0, len(cands) - 1)]
+
+
+def _spawn_school(cols, rows, hi, start_x=None, force_dir=None, pal=None, swimmers=(), schools=()):
+    p = pal if pal is not None else random.randint(0, 2)
+    d = force_dir if force_dir is not None else (1 if random.randint(0, 1) == 0 else -1)
+    spd = random.uniform(1.9, 2.6) if hi else random.uniform(1.2, 1.7)
+    y = _pick_lane_y(12.0, rows - 9.0, swimmers, schools) if hi else _pick_lane_y(6.5, rows - 3.8, swimmers, schools)
+    x = start_x if start_x is not None else (-6.0 if d == 1 else cols + 6.0)
+    count = random.randint(4, 6) if hi else 3
+    members = []
+    for i in range(count):
+        ox = -d * (0.85 * i + random.uniform(0.0, 0.8)) * (0.9 if hi else 0.55)
+        oy = random.uniform(-1.6, 1.6) if hi else random.uniform(-0.8, 0.8)
+        members.append((ox, oy, random.uniform(0.0, 6.28)))
+    # [pal, dir, x, y, base_y, spd, phase, members]
+    return [p, d, x, y, y, spd, random.uniform(0.0, 6.28), members]
+
+
+def _spawn_egg(cols, rows, hi, is_dark, force_kind=None):
+    """Create one Easter Egg: [kind, dir, x, y, vx, vy, age, aux]."""
+    if force_kind is not None:
+        kind = force_kind
+    elif not hi:
+        # Compact eggs suited to 11x16
+        kind = (_E_BOTTLE, _E_FLYING, _E_ANGLER)[random.randint(0, 2)]
+    else:
+        # 2.5x anglerfish weight in dark moods
+        if is_dark > 0.5:
+            bag = (_E_SUB, _E_CHEST, _E_ANGLER, _E_ANGLER, _E_ANGLER, _E_DIVER, _E_FLYING, _E_BOTTLE)
+        else:
+            bag = (_E_SUB, _E_CHEST, _E_ANGLER, _E_DIVER, _E_FLYING, _E_BOTTLE)
+        kind = bag[random.randint(0, len(bag) - 1)]
+
+    d = 1 if random.randint(0, 1) == 0 else -1
+    if kind == _E_SUB:
+        x = -7.0 if d == 1 else cols + 7.0
+        y = random.uniform(17.5, rows - 8.0)
+        return [kind, d, x, y, d * 1.45, 0.0, 0.0, 0.0]
+    if kind == _E_CHEST:
+        return [kind, 1, 8.0, 2.0, 0.0, 0.0, 0.0, 0.0]
+    if kind == _E_ANGLER:
+        x = -5.0 if d == 1 else cols + 5.0
+        y = random.uniform(11.5, rows - 10.5) if hi else random.uniform(6.0, rows - 5.5)
+        return [kind, d, x, y, d * 1.05, 0.0, 0.0, 0.0]
+    if kind == _E_DIVER:
+        x = -6.5 if d == 1 else cols + 6.5
+        y = random.uniform(16.0, rows - 8.5)
+        return [kind, d, x, y, d * 1.35, 0.0, 0.0, 0.0]
+    if kind == _E_FLYING:
+        # Launches from midwater, breaches 3-4 sky rows cleanly without clipping top row
+        x = 1.5 if d == 1 else cols - 2.5
+        y = rows * 0.50
+        vx = d * (5.2 if hi else 3.4)
+        grav = 11.5 if hi else 9.0
+        rise = max(2.5, (rows - 2.1) - y)
+        vy = math.sqrt(2.0 * grav * rise)
+        return [kind, d, x, y, vx, vy, 0.0, 0.0]  # aux: breach bitmask (1=up, 2=down)
+    # _E_BOTTLE
+    x = -4.0 if d == 1 else cols + 4.0
+    return [kind, d, x, rows - 4.2, d * 0.95, 0.0, 0.0, 0.0]
+
+
+def _render_swimmer(fb, hdr, cols, rows, hi, s, t):
+    kind, d, cx, cy, _, _, phase, state, _, _ = s
+    flip = d < 0
+    ix = int(round(cx))
+    iy = int(round(cy))
+
+    if kind == _K_JELLY_A or kind == _K_JELLY_B:
+        # Pulsing bell + procedural waving tentacles
+        pulse = math.sin(t * 2.4 + phase)
+        fr = 1 if pulse > 0.25 else 0
+        if not hi:
+            spr = _S_JELLY_LO
+        else:
+            spr = _S_JELLY_A if kind == _K_JELLY_A else _S_JELLY_B
+        w, h, _ = spr
+        x0 = ix - (w >> 1)
+        y0 = iy - (h >> 1)
+        _blit(fb, hdr, cols, rows, spr, fr, x0, y0, False)
+        # 3 procedural waving tentacle strands hanging below bell
+        pal = _PAL
+        tci = 17 if kind == _K_JELLY_A else 20
+        tr, tg, tb = pal[tci * 3], pal[tci * 3 + 1], pal[tci * 3 + 2]
+        t_len = 4 if hi else 2
+        offsets = (-1, 0, 1) if hi else (-1, 1)
+        for idx, ox in enumerate(offsets):
+            for ty in range(1, t_len + 1):
+                wob = int(round(math.sin(t * 3.8 + phase + idx * 1.7 - ty * 0.9) * 0.65))
+                px = ix + ox + wob
+                py = y0 - ty
+                if ty == t_len:
+                    _blend_px(fb, cols, rows, px, py, tr, tg, tb, 0.62, False)
+                else:
+                    _set_px(fb, cols, rows, px, py, tr, tg, tb)
         return
 
-    # High-resolution silhouettes (21x31 / 21x32)
-    if kind == 0:  # Manta
-        flap = stroke * 1.15
-        splat(fb, cols, rows, cx + d * 1.8, cy, lr, lg, lb, 0.70, False)
-        splat(fb, cols, rows, cx + d * 0.9, cy, lr, lg, lb, 0.74, False)
-        splat(fb, cols, rows, cx, cy, br, bg, bb, 0.72, False)
-        splat(fb, cols, rows, cx - d * 0.9, cy, br, bg, bb, 0.68, False)
-        splat(fb, cols, rows, cx - d * 1.8, cy + stroke * 0.2, br, bg, bb, 0.60, False)
-        splat(fb, cols, rows, cx + d * 0.1, cy + 1.0 + flap * 0.35, br, bg, bb, 0.68, False)
-        splat(fb, cols, rows, cx + d * 0.1, cy - 1.0 - flap * 0.35, lr, lg, lb, 0.66, False)
-        splat(fb, cols, rows, cx - d * 0.8, cy + 1.9 + flap * 0.75, br, bg, bb, 0.64, False)
-        splat(fb, cols, rows, cx - d * 0.8, cy - 1.9 - flap * 0.75, lr, lg, lb, 0.62, False)
-        splat(fb, cols, rows, cx - d * 1.6, cy + 2.7 + flap * 1.15, hr, hg, hb, 0.58, False)
-        splat(fb, cols, rows, cx - d * 1.6, cy - 2.7 - flap * 1.15, hr, hg, hb, 0.56, False)
-        splat(fb, cols, rows, cx - d * 2.7, cy + stroke * 0.45, br, bg, bb, 0.48, False)
-        splat(fb, cols, rows, cx - d * 3.5, cy + stroke * 0.70, br, bg, bb, 0.35, False)
-    elif kind == 1:  # Whale Shark
-        wag = stroke * 0.95
-        splat(fb, cols, rows, cx + d * 3.2, cy + 0.1, lr, lg, lb, 0.72, False)
-        splat(fb, cols, rows, cx + d * 2.2, cy + 0.4, br, bg, bb, 0.74, False)
-        splat(fb, cols, rows, cx + d * 2.2, cy - 0.5, lr, lg, lb, 0.68, False)
-        seg = 0
-        for ox in (1.1, 0.0, -1.1, -2.1):
-            splat(fb, cols, rows, cx + d * ox, cy + 0.5, br, bg, bb, 0.72 - seg * 0.03, False)
-            splat(fb, cols, rows, cx + d * ox, cy - 0.5, lr, lg, lb, 0.66 - seg * 0.03, False)
-            seg += 1
-        splat(fb, cols, rows, cx + d * 0.4, cy + 1.4, br, bg, bb, 0.64, False)
-        splat(fb, cols, rows, cx + d * 0.1, cy + 2.2, br, bg, bb, 0.52, False)
-        splat(fb, cols, rows, cx + d * 1.1, cy - 1.4, lr, lg, lb, 0.55, False)
-        for ox in (1.4, 0.4, -0.6, -1.5):
-            sx_p = cx + d * ox
-            sy_p = cy + 0.85
-            splat(fb, cols, rows, sx_p, sy_p, hr, hg, hb, 0.65, False)
-            ix = int(sx_p + 0.5)
-            iy = int(sy_p + 0.5)
-            if 0 <= ix < cols and 0 <= iy < rows:
-                hdr.append((iy * cols + ix, 30, 56, 74))
-        tx = cx - d * 3.1
-        splat(fb, cols, rows, tx, cy + wag * 0.45, br, bg, bb, 0.64, False)
-        splat(fb, cols, rows, tx - d * 0.9, cy + 0.9 + wag * 0.85, br, bg, bb, 0.58, False)
-        splat(fb, cols, rows, tx - d * 1.4, cy + 1.6 + wag, hr, hg, hb, 0.50, False)
-        splat(fb, cols, rows, tx - d * 0.9, cy - 0.9 + wag * 0.85, br, bg, bb, 0.55, False)
-    else:  # Moonfish
-        fw = stroke * 0.70
-        for ox, oy, is_b, a in _MOON_DISC:
-            if is_b:
-                splat(fb, cols, rows, cx + d * ox, cy + oy, lr, lg, lb, a, False)
-            else:
-                splat(fb, cols, rows, cx + d * ox, cy + oy, br, bg, bb, a, False)
-        splat(fb, cols, rows, cx - d * 0.3, cy + 1.9, br, bg, bb, 0.64, False)
-        splat(fb, cols, rows, cx - d * 0.7, cy + 2.9 + fw * 0.7, hr, hg, hb, 0.58, False)
-        splat(fb, cols, rows, cx - d * 1.0, cy + 3.6 + fw, hr, hg, hb, 0.45, False)
-        splat(fb, cols, rows, cx - d * 0.3, cy - 1.9, br, bg, bb, 0.64, False)
-        splat(fb, cols, rows, cx - d * 0.7, cy - 2.9 - fw * 0.7, hr, hg, hb, 0.58, False)
-        splat(fb, cols, rows, cx - d * 1.0, cy - 3.6 - fw, hr, hg, hb, 0.45, False)
+    if kind == _K_PUFFER:
+        if state == 2:
+            spr = _S_PUFF_2
+            fr = 0
+        elif state == 1 or state == 3:
+            spr = _S_PUFF_1
+            fr = 0
+        else:
+            spr = _S_PUFF_0
+            fr = 1 if math.sin(t * 6.5 + phase) > 0.0 else 0
+        w, h, _ = spr
+        _blit(fb, hdr, cols, rows, spr, fr, ix - (w >> 1), iy - (h >> 1), flip)
+        return
 
+    if kind == _K_OCTO:
+        if state == 1:  # jetting streamlined
+            fr = 2
+        else:
+            fr = 1 if math.sin(t * 3.2 + phase) > 0.0 else 0
+        w, h, _ = _S_OCTO
+        _blit(fb, hdr, cols, rows, _S_OCTO, fr, ix - (w >> 1), iy - (h >> 1), flip)
+        return
 
-def _render_cruiser(fb, cols, rows, hi, c, t):
-    kind, d, cx, cy, _, _, _, tail_phase = c
-    off = kind * 9
-    rgb = _CRUISER_RGB
-    hr, hg, hb = rgb[off], rgb[off + 1], rgb[off + 2]
-    br, bg, bb = rgb[off + 3], rgb[off + 4], rgb[off + 5]
-    stroke = math.sin(t * 3.5 + tail_phase)
-    glow = 0.70 + 0.30 * (stroke if stroke > 0.0 else 0.0)
-    tr = int(rgb[off + 6] * glow)
-    tg = int(rgb[off + 7] * glow)
-    tb = int(rgb[off + 8] * glow)
-    splat = _splat
-
-    if not hi:
-        wag = stroke * 0.28
-        splat(fb, cols, rows, cx + d * 0.6, cy, hr, hg, hb, 0.92, False)
-        splat(fb, cols, rows, cx, cy, br, bg, bb, 0.88, False)
-        splat(fb, cols, rows, cx - d * 0.7, cy + wag, tr, tg, tb, 0.78, False)
+    spr = _SWIM_SPR[kind]
+    w, h, _ = spr
+    if kind == _K_TURTLE:
+        fr = 1 if math.sin(t * 2.2 + phase) > 0.0 else 0
+    elif kind == _K_IDOL:
+        fr = 1 if math.sin(t * 2.6 + phase) > 0.0 else 0
+    elif kind == _K_SEAHORSE:
+        fr = 1 if math.sin(t * 7.5 + phase) > 0.0 else 0
     else:
-        wag = stroke * 0.48
-        splat(fb, cols, rows, cx + d * 1.15, cy, hr, hg, hb, 0.94, False)
-        splat(fb, cols, rows, cx + d * 0.25, cy + 0.38, br, bg, bb, 0.90, False)
-        splat(fb, cols, rows, cx + d * 0.25, cy - 0.38, br, bg, bb, 0.86, False)
-        splat(fb, cols, rows, cx - d * 0.55, cy, hr, hg, hb, 0.88, False)
-        splat(fb, cols, rows, cx - d * 1.35, cy + 0.35 + wag, tr, tg, tb, 0.76, False)
-        splat(fb, cols, rows, cx - d * 1.35, cy - 0.35 + wag, tr, tg, tb, 0.76, False)
+        fr = 1 if math.sin(t * 6.5 + phase) > 0.0 else 0
+    _blit(fb, hdr, cols, rows, spr, fr, ix - (w >> 1), iy - (h >> 1), flip)
 
 
-def _render_school(fb, hdr, cols, rows, hi, s, t):
-    pal, d, sx, sy, _, _, _, members = s
-    off = pal * 9
-    rgb = _SCHOOL_RGB
-    dr, dg, db = rgb[off], rgb[off + 1], rgb[off + 2]
-    vr, vg, vb = rgb[off + 3], rgb[off + 4], rgb[off + 5]
-    tr0, tg0, tb0 = rgb[off + 6], rgb[off + 7], rgb[off + 8]
-    body_s = 1.35 if hi else 1.0
-    amp_y = 0.24 if hi else 0.18
-    amp_x = 0.18 if hi else 0.12
-    sin = math.sin
-    cos = math.cos
-    splat = _splat
+def _render_egg(fb, hdr, cols, rows, egg, t, surf_i):
+    kind, d, ex, ey, _, _, age, _ = egg
+    flip = d < 0
+    ix = int(round(ex))
+    iy = int(round(ey))
 
-    # Subtle iridescent dorsal glint for HDR
-    hdr_r = (dr * 3) >> 4
-    hdr_g = (dg * 3) >> 4
-    hdr_b = (db * 3) >> 4
-
-    for ox, oy, ph in members:
-        fx = sx + ox + cos(t * 2.0 + ph) * amp_x
-        fy = sy + oy + sin(t * 3.8 + ph) * amp_y
-        splat(fb, cols, rows, fx, fy + 0.15 * body_s, dr, dg, db, 0.98, False)
-        splat(fb, cols, rows, fx - d * 0.35 * body_s, fy - 0.20 * body_s, vr, vg, vb, 0.88, False)
-        tglow = 0.55 + 0.45 * sin(t * 5.0 + ph)
-        splat(fb, cols, rows, fx - d * 0.70 * body_s, fy,
-              int(tr0 * tglow), int(tg0 * tglow), int(tb0 * tglow), 0.60, False)
-        ix = int(fx + 0.5)
-        iy = int(fy + 0.15 * body_s + 0.5)
-        if 0 <= ix < cols and 0 <= iy < rows:
-            hdr.append((iy * cols + ix, hdr_r, hdr_g, hdr_b))
+    if kind == _E_SUB:
+        fr = 1 if (int(t * 10.0) & 1) else 0
+        w, h, _ = _S_SUB
+        _blit(fb, hdr, cols, rows, _S_SUB, fr, ix - (w >> 1), iy - (h >> 1), flip)
+    elif kind == _E_CHEST:
+        is_open = 1.6 <= age <= 7.2
+        _blit(fb, hdr, cols, rows, _S_CHEST, 1 if is_open else 0, ix, iy, False)
+        if is_open:
+            # Upward golden shimmer beams & sparkle
+            for k in range(3):
+                sx = ix + 1 + k * 2
+                sy_off = int((age * 4.5 + k * 1.4) % 5.0)
+                py = iy + 6 + sy_off
+                fade = 0.52 * (1.0 - sy_off * 0.17)
+                _blend_px(fb, cols, rows, sx, py, 255, 224, 90, fade, True)
+                if sy_off == 1:
+                    _add_hdr(hdr, cols, rows, sx, py, 60, 52, 22)
+    elif kind == _E_ANGLER:
+        fr = 1 if math.sin(t * 4.2) > 0.0 else 0
+        w, h, _ = _S_ANGLER
+        _blit(fb, hdr, cols, rows, _S_ANGLER, fr, ix - (w >> 1), iy - (h >> 1), flip)
+    elif kind == _E_DIVER:
+        fr = 1 if math.sin(t * 4.8) > 0.0 else 0
+        w, h, _ = _S_DIVER
+        x0 = ix - (w >> 1)
+        y0 = iy - (h >> 1)
+        # Soft additive warm headlamp cone 4-5px ahead of forehead lamp
+        lamp_x = (x0 + 8) if not flip else (x0 + 1)
+        lamp_y = y0 + 3
+        for dist in range(1, 6):
+            bx = lamp_x + d * dist
+            half_h = 0 if dist == 1 else (1 if dist <= 3 else 2)
+            base_a = 0.34 - dist * 0.055
+            for dy in range(-half_h, half_h + 1):
+                a = base_a * (1.0 if dy == 0 else 0.58)
+                _blend_px(fb, cols, rows, bx, lamp_y + dy, 255, 244, 178, a, True)
+        _blit(fb, hdr, cols, rows, _S_DIVER, fr, x0, y0, flip)
+    elif kind == _E_FLYING:
+        fr = 1 if (int(t * 14.0) & 1) else 0
+        w, h, _ = _S_FLYING
+        _blit(fb, hdr, cols, rows, _S_FLYING, fr, ix - (w >> 1), iy - (h >> 1), flip)
+    elif kind == _E_BOTTLE:
+        cx_c = 0 if ix < 0 else (cols - 1 if ix >= cols else ix)
+        by = surf_i[cx_c] - 2
+        w, h, _ = _S_BOTTLE
+        _blit(fb, hdr, cols, rows, _S_BOTTLE, 0, ix - (w >> 1), by, flip)
 
 
 async def run(ctx):
@@ -429,91 +777,108 @@ async def run(ctx):
     ctx.set_brightness(BRIGHTNESS)
     ctx.out.hue_guard = True
 
-    sx = cols / 11.0
-    sy = rows / 16.0
-    size_scale = (sx + sy) * 0.5
     hi = cols >= 20 and rows >= 28
-    inv_sx = 1.0 / sx
-    inv_sy = 1.0 / sy
-    inv_rm = 1.0 / float(max(1, rows - 1))
+    surf_base = (rows - 4.2) if hi else (rows - 2.0)
+    wave_amp = 1.0 if hi else 0.55
 
-    # Precomputed per-column trig & pebble luminance
-    sinA = tuple(math.sin(c * inv_sx * 0.72) for c in range(cols))
-    cosA = tuple(math.cos(c * inv_sx * 0.72) for c in range(cols))
-    sinC = tuple(math.sin(c * inv_sx * 0.48) for c in range(cols))
-    cosC = tuple(math.cos(c * inv_sx * 0.48) for c in range(cols))
-    pebble = tuple(0.86 + 0.28 * ((c * 7 + 3) % 5) / 4.0 for c in range(cols))
+    # Precomputed per-column & per-row trig tables for zero-trig inner render loop
+    col_x1 = tuple(c * 0.45 for c in range(cols))
+    col_x2 = tuple(c * 0.90 for c in range(cols))
+    sinA = tuple(math.sin(c * 0.62) for c in range(cols))
+    cosA = tuple(math.cos(c * 0.62) for c in range(cols))
+    sinC = tuple(math.sin(c * 0.47) for c in range(cols))
+    cosC = tuple(math.cos(c * 0.47) for c in range(cols))
 
-    # Precomputed per-row metrics
-    row_yn = tuple(r * inv_rm for r in range(rows))
-    row_r1 = tuple(r * inv_sy * 0.35 for r in range(rows))
-    row_r2 = tuple(r * inv_sy * 0.42 for r in range(rows))
-    row_dw = tuple(0.25 + 0.75 * (r * inv_rm) for r in range(rows))
-    row_scan = tuple(0.96 if (r & 1) else 1.0 for r in range(rows))
-    bed_max_r = 1 if hi else 0
+    inv_wb = 1.0 / max(1.0, surf_base - 2.0)
+    row_s1 = tuple((rows - r) * 0.298 for r in range(rows))
+    row_s2 = tuple((rows - r) * 0.176 for r in range(rows))
+    row_dw = tuple(0.18 + 0.82 * max(0.0, min(1.0, (r - 2.0) * inv_wb)) for r in range(rows))
 
-    # Swaying kelp stalks: (base_col, height, phase, sway_scale)
+    # Rippled sand contour (integer top row per column) & pebble speckle
     if hi:
-        wx_s = cols / 21.0
-        kelp_stalks = (
-            (1.0 * wx_s, int(round(4.5 * sy)), 0.0, 0.42 * sx),
-            (2.4 * wx_s, int(round(3.6 * sy)), 1.2, 0.34 * sx),
-            (4.2 * wx_s, int(round(2.8 * sy)), 2.5, 0.28 * sx),
-            (9.2 * wx_s, int(round(3.2 * sy)), 3.4, 0.32 * sx),
-            (11.0 * wx_s, int(round(2.6 * sy)), 0.5, 0.28 * sx),
-            (16.2 * wx_s, int(round(3.8 * sy)), 2.1, 0.36 * sx),
-            (18.0 * wx_s, int(round(5.2 * sy)), 0.8, 0.46 * sx),
-            (19.4 * wx_s, int(round(4.0 * sy)), 1.9, 0.38 * sx),
-        )
+        sand_h = tuple(2 + (1 if ((c + 1) % 6) in (1, 2, 3) else 0) for c in range(cols))
     else:
-        kelp_stalks = (
-            (1.0, 4, 0.0, 0.40),
-            (2.0, 3, 1.2, 0.32),
-            (8.0, 4, 2.1, 0.38),
-            (9.0, 5, 0.8, 0.45),
-            (5.0, 3, 3.4, 0.30),
-        )
+        sand_h = tuple(1 + (1 if (c % 4) in (1, 2) else 0) for c in range(cols))
+    sand_rib = tuple(((c * 5 + 1) % 3) == 0 for c in range(cols))
 
-    # Pre-warm ecosystem so frame 0 / thumbnail is immediately lively
-    giants = [_spawn_giant(cols, rows, sx, size_scale, start_x=cols * random.uniform(0.25, 0.75))]
-    cruisers = [
-        _spawn_cruiser(cols, rows, sx, size_scale, start_x=cols * 0.24),
-        _spawn_cruiser(cols, rows, sx, size_scale, start_x=cols * 0.74),
-    ]
+    # Kelp layouts per decor preset: (base_col, height, phase, sway_amp)
     if hi:
-        cruisers.append(_spawn_cruiser(cols, rows, sx, size_scale, start_x=cols * 0.52))
-    schools = [_spawn_school(cols, rows, sx, sy, hi, start_x=cols * 0.58)]
+        kelp_coral = ((1, 8, 0.2, 0.75), (5, 10, 1.6, 0.85), (17, 9, 2.7, 0.80), (19, 11, 0.9, 0.90))
+        kelp_lush = (
+            (1, 13, 0.2, 1.05), (3, 15, 1.4, 1.15), (6, 11, 2.6, 0.90),
+            (15, 12, 3.3, 0.95), (17, 16, 0.8, 1.15), (19, 14, 2.1, 1.05),
+        )
+        kelp_sunken = ((1, 7, 0.3, 0.70), (5, 8, 1.9, 0.75), (19, 9, 1.1, 0.85))
+    else:
+        kelp_coral = ((1, 5, 0.2, 0.55), (9, 6, 1.8, 0.60))
+        kelp_lush = ((1, 7, 0.2, 0.70), (3, 6, 1.4, 0.65), (8, 7, 2.3, 0.70), (9, 8, 0.9, 0.75))
+        kelp_sunken = ((1, 5, 0.4, 0.55), (9, 5, 1.6, 0.55))
+
+    # Pre-warm ecosystem with 4 spacious, non-overlapping lanes across t=0..7s
     if hi:
-        schools.append(_spawn_school(cols, rows, sx, sy, hi, start_x=cols * 0.28))
+        swimmers = [
+            _spawn_swimmer(_K_CLOWN, cols, rows, hi, start_x=4.5, start_y=12.5, force_dir=1),
+            _spawn_swimmer(_K_TANG, cols, rows, hi, start_x=3.5, start_y=18.5, force_dir=1),
+            _spawn_swimmer(_K_TURTLE, cols, rows, hi, start_x=15.0, start_y=23.2, force_dir=-1),
+            _spawn_swimmer(_K_JELLY_A, cols, rows, hi, start_x=16.5, start_y=17.5, force_dir=-1),
+        ]
+        swimmers[1][5] = 1.15  # Tang glides cleanly across left->center
+        swimmers[2][5] = 0.78  # Turtle glides calmly across high lane
+        swimmers[3][5] = 0.16  # Jellyfish pulses gently in right-midwater
+        schools = [
+            _spawn_school(cols, rows, hi, start_x=18.0, force_dir=-1, pal=0),
+        ]
+        schools[0][3] = 13.0
+        schools[0][4] = 13.0
+        schools[0][5] = 1.45
+        schools[0][7] = schools[0][7][:4]
+        # Crab: [x, dir, pause_t, wave_t]
+        crab = [9.5, 1, 0.0, 0.0]
+    else:
+        # 11x16: keep uncluttered with 1 lower swimmer + 1 upper 3-fish school + mini crab
+        swimmers = [
+            _spawn_swimmer(_K_CLOWN, cols, rows, hi, start_x=3.5, start_y=6.0, force_dir=1),
+        ]
+        schools = [_spawn_school(cols, rows, hi, start_x=8.5, force_dir=-1, pal=0)]
+        schools[0][3] = 11.2
+        schools[0][4] = 11.2
+        schools[0][5] = 1.15
+        schools[0][7] = schools[0][7][:3]
+        crab = [5.5, 1, 0.0, 0.0]
 
     bubbles = []
     if ctx.param("bubbles", True):
-        nb = 4 if hi else 2
+        nb = 5 if hi else 3
         for i in range(nb):
-            by = rows * (0.18 + 0.62 * (i + 0.5) / nb)
-            bubbles.append(_spawn_bubble(cols, sx, sy, start_y=by))
+            by = 4.0 + (surf_base - 6.0) * (i + 0.4) / nb
+            bubbles.append(_spawn_bubble(cols, hi, start_y=by))
 
-    next_bubble_t = 0.6
-    next_giant_t = random.uniform(12.0, 20.0)
-    next_cruiser_t = random.uniform(2.5, 5.5)
-    next_school_t = random.uniform(4.5, 9.0)
+    flakes = []     # [x, y, vy, phase]
+    ink_puffs = []  # [x, y, age, max_age]
+    splashes = []   # [x, y, vx, vy, age]
+    nibbles = []    # [x, y, age]
+    egg = None
 
-    mood_rgb = [0] * 15
-    surface_pop_y = rows - 0.4
-    wobble_amp = 0.16 * sx
-    fade_in_base = 0.5 * sy
-    fade_in_h = 2.0 * sy
-    inv_fade_in = 1.0 / max(0.5, fade_in_h - fade_in_base)
-    fade_out_start = rows - 2.5 * sy
-    inv_fade_out = 1.0 / max(0.5, surface_pop_y - fade_out_start)
-    cruiser_margin = 3.2 * size_scale
-    school_margin = 5.0 * sx
-    caustic_hdr_row = int(rows * 0.55)
+    # Habitat resident timers (moray eel in left cave, giant pearl clam on right)
+    moray_phase = 0.0   # 0 = hidden, >0 active cycle (duration 6.0s)
+    next_moray_t = random.uniform(14.0, 24.0)
+    clam_phase = 0.0    # 0 = closed, >0 open cycle (duration 5.5s)
+    clam_bubbled = False
+    next_clam_t = random.uniform(10.0, 18.0)
 
+    next_bubble_t = 0.7
+    next_swim_t = random.uniform(5.0, 9.0)
+    next_school_t = random.uniform(9.0, 15.0)
+    next_feed_t = random.uniform(20.0, 32.0)
+    next_egg_t = random.uniform(45.0, 75.0)
+    prev_feeding = None
+    prev_surprises = None
+
+    mood_rgb = [0] * 24
+    surf_y = [0.0] * cols
+    surf_i = [0] * cols
     sin = math.sin
     cos = math.cos
-    splat = _splat
-
     last_ms = ctx.now_ms()
     sim_t = 0.0
 
@@ -536,192 +901,697 @@ async def run(ctx):
 
         mood_key = ctx.param("mood", "auto")
         life_key = ctx.param("life", "lively")
+        decor_key = ctx.param("decor", "coral")
+        feed_key = ctx.param("feeding", "auto")
+        surp_key = ctx.param("surprises", "rare")
         show_bubbles = ctx.param("bubbles", True)
+
+        # React promptly when user switches feeding/surprises to active modes live
+        if feed_key != prev_feeding:
+            if feed_key == "frenzy" and next_feed_t > sim_t + 1.2:
+                next_feed_t = sim_t + 0.6
+            elif feed_key == "auto" and next_feed_t > sim_t + 40.0:
+                next_feed_t = sim_t + random.uniform(22.0, 34.0)
+            prev_feeding = feed_key
+        if surp_key != prev_surprises:
+            if surp_key == "often" and next_egg_t > sim_t + 4.0:
+                next_egg_t = sim_t + 2.0
+            elif surp_key == "rare" and next_egg_t > sim_t + 110.0:
+                next_egg_t = sim_t + random.uniform(55.0, 95.0)
+            prev_surprises = surp_key
+
         lcfg = _LIFE_CFG.get(life_key, _LIFE_CFG["lively"])
-        max_giants = lcfg[1] if hi else lcfg[0]
-        max_cruisers = lcfg[3] if hi else lcfg[2]
-        max_schools = lcfg[5] if hi else lcfg[4]
-        spawn_mul = lcfg[6]
+        max_swim = lcfg[1] if hi else lcfg[0]
+        max_schools = lcfg[3] if hi else lcfg[2]
+        spawn_mul = lcfg[4]
+
+        # Compute mood palette & undulating water surface
+        caustic_amp, decor_mix, is_dark = _mood_colors(sim_t, mood_key, mood_rgb)
+        for c in range(cols):
+            sy_v = surf_base + (0.70 * sin(col_x1[c] + sim_t * 1.4) +
+                                0.35 * cos(col_x2[c] - sim_t * 2.1)) * wave_amp
+            surf_y[c] = sy_v
+            si = int(round(sy_v))
+            if si >= rows:
+                si = rows - 1
+            elif si < 2:
+                si = 2
+            surf_i[c] = si
+
+        # --- Update food flakes ---
+        if feed_key == "off":
+            if flakes:
+                flakes = []
+        else:
+            if sim_t >= next_feed_t:
+                nf = random.randint(5, 7) if hi else random.randint(3, 4)
+                cx_drop = random.uniform(4.0, cols - 5.0)
+                for _ in range(nf):
+                    fx = cx_drop + random.uniform(-3.0, 3.0)
+                    if fx < 1.5:
+                        fx = 1.5
+                    elif fx > cols - 2.5:
+                        fx = cols - 2.5
+                    flakes.append([fx, surf_base - 1.0 - random.uniform(0.0, 1.5),
+                                   random.uniform(1.1, 1.7), random.uniform(0.0, 6.28)])
+                if feed_key == "frenzy":
+                    next_feed_t = sim_t + random.uniform(5.0, 8.0)
+                else:
+                    next_feed_t = sim_t + random.uniform(26.0, 42.0)
+
+            dead = False
+            for f in flakes:
+                f[1] -= f[2] * dt
+                f[0] += sin(sim_t * 2.4 + f[3]) * 0.55 * dt
+                if f[1] <= 3.0:
+                    f[2] = 0.0
+                    dead = True
+            if dead:
+                flakes = [f for f in flakes if f[2] > 0.0]
 
         # --- Update bubbles ---
         if show_bubbles:
             if sim_t >= next_bubble_t:
-                bubbles.append(_spawn_bubble(cols, sx, sy))
-                next_bubble_t = sim_t + (random.uniform(0.75, 1.65) if hi else random.uniform(1.2, 2.6))
+                bubbles.append(_spawn_bubble(cols, hi))
+                next_bubble_t = sim_t + (random.uniform(0.9, 1.9) if hi else random.uniform(1.5, 2.8))
             dead = False
             for b in bubbles:
                 b[1] += b[2] * dt
-                b[0] += sin(sim_t * b[3] + b[4]) * (wobble_amp * dt)
-                if b[1] >= surface_pop_y:
+                b[0] += sin(sim_t * b[3] + b[4]) * 0.45 * dt
+                bx_i = int(round(b[0]))
+                if bx_i < 0:
+                    bx_i = 0
+                elif bx_i >= cols:
+                    bx_i = cols - 1
+                if b[1] >= surf_y[bx_i] - 0.8:
+                    b[2] = 0.0
                     dead = True
             if dead:
-                bubbles = [b for b in bubbles if b[1] < surface_pop_y]
+                bubbles = [b for b in bubbles if b[2] > 0.0]
         elif bubbles:
             bubbles = []
 
-        # --- Spawn & update creatures ---
-        if sim_t >= next_giant_t:
-            if len(giants) < max_giants:
-                giants.append(_spawn_giant(cols, rows, sx, size_scale))
-            next_giant_t = sim_t + random.uniform(16.0, 28.0) * spawn_mul
+        # --- Update habitat residents (Moray Eel & Pearl Clam) ---
+        if hi:
+            if moray_phase > 0.0:
+                moray_phase += dt
+                if moray_phase >= 6.0:
+                    moray_phase = 0.0
+                    next_moray_t = sim_t + random.uniform(20.0, 34.0)
+            elif sim_t >= next_moray_t:
+                moray_phase = 0.01
 
-        if sim_t >= next_cruiser_t:
-            if len(cruisers) < max_cruisers:
-                cruisers.append(_spawn_cruiser(cols, rows, sx, size_scale))
-            base_d = random.uniform(4.5, 9.5) if hi else random.uniform(7.0, 14.0)
-            next_cruiser_t = sim_t + base_d * spawn_mul
+            if clam_phase > 0.0:
+                clam_phase += dt
+                if not clam_bubbled and clam_phase >= 1.2 and show_bubbles:
+                    bubbles.append(_spawn_bubble(cols, hi, ax=17.0, start_y=4.0))
+                    clam_bubbled = True
+                if clam_phase >= 5.5:
+                    clam_phase = 0.0
+                    clam_bubbled = False
+                    next_clam_t = sim_t + random.uniform(18.0, 28.0)
+            elif sim_t >= next_clam_t:
+                clam_phase = 0.01
+
+        # --- Update Sand Crab ---
+        chest_active = egg is not None and egg[0] == _E_CHEST
+        crab_lo = (3.5 if chest_active else 6.5) if hi else 3.5
+        crab_hi = (5.0 if chest_active else 13.0) if hi else 7.5
+        if crab[2] > 0.0:
+            crab[2] -= dt
+            if crab[3] > 0.0:
+                crab[3] -= dt
+        else:
+            crab[0] += crab[1] * (1.25 if hi else 0.85) * dt
+            if crab[0] <= crab_lo:
+                crab[0] = crab_lo
+                crab[1] = 1
+                crab[2] = random.uniform(1.2, 2.8)
+                crab[3] = 1.1 if random.random() < 0.65 else 0.0
+            elif crab[0] >= crab_hi:
+                crab[0] = crab_hi
+                crab[1] = -1
+                crab[2] = random.uniform(1.2, 2.8)
+                crab[3] = 1.1 if random.random() < 0.65 else 0.0
+            elif random.random() < 0.008:
+                crab[2] = random.uniform(0.9, 1.8)
+                crab[3] = 0.9
+
+        # --- Spawn swimmers & schools ---
+        if sim_t >= next_swim_t:
+            if len(swimmers) < max_swim:
+                swimmers.append(_spawn_swimmer(
+                    _pick_swimmer_kind(swimmers, hi), cols, rows, hi,
+                    swimmers=swimmers, schools=schools
+                ))
+            next_swim_t = sim_t + random.uniform(4.5, 8.5) * spawn_mul
 
         if sim_t >= next_school_t:
             if len(schools) < max_schools:
-                schools.append(_spawn_school(cols, rows, sx, sy, hi))
-            base_d = random.uniform(8.0, 16.0) if hi else random.uniform(11.0, 20.0)
-            next_school_t = sim_t + base_d * spawn_mul
+                schools.append(_spawn_school(cols, rows, hi, swimmers=swimmers, schools=schools))
+            next_school_t = sim_t + random.uniform(9.0, 16.0) * spawn_mul
 
+        # --- Update swimmers ---
         dead = False
-        for g in giants:
-            g[2] += g[1] * g[5] * dt
-            g[3] = g[4] + sin(sim_t * 0.45 + g[7]) * (0.55 * sy)
-            m = g[6] + 2.0
-            if (g[1] == 1 and g[2] > cols + m) or (g[1] == -1 and g[2] < -m):
-                g[1] = 0
+        surf_ceil = surf_base - (3.5 if hi else 2.2)
+        for s in swimmers:
+            kind = s[0]
+            # Feeding attraction for reef fish
+            ate = False
+            if flakes and kind in (_K_CLOWN, _K_TANG, _K_IDOL, _K_GRAMMA, _K_PUFFER):
+                if not (kind == _K_PUFFER and s[7] != 0):
+                    best_f = None
+                    best_d2 = 56.0  # ~7.5 px radius
+                    for f in flakes:
+                        if f[2] <= 0.0:
+                            continue
+                        dx = f[0] - s[2]
+                        dy = f[1] - s[3]
+                        d2 = dx * dx + dy * dy
+                        if d2 < best_d2:
+                            best_d2 = d2
+                            best_f = f
+                    if best_f is not None:
+                        dx = best_f[0] - s[2]
+                        dy = best_f[1] - s[3]
+                        dist = math.sqrt(best_d2)
+                        if dist < 1.65:
+                            best_f[2] = 0.0
+                            nibbles.append([best_f[0], best_f[1], 0.0])
+                        else:
+                            s[1] = 1 if dx >= 0.0 else -1
+                            step = (s[5] * 1.45) * dt / dist
+                            s[2] += dx * step
+                            s[3] += dy * step
+                            s[4] = s[3]
+                        ate = True
+
+            if not ate:
+                if kind == _K_CLOWN:
+                    # Territory darting near left anemone
+                    s[8] -= dt
+                    if s[8] <= 0.0:
+                        s[8] = random.uniform(1.6, 3.6)
+                        if s[2] > (8.5 if hi else 6.0):
+                            s[1] = -1
+                        elif s[2] < 2.5:
+                            s[1] = 1
+                        else:
+                            s[1] = -s[1]
+                    s[2] += s[1] * s[5] * dt
+                    s[3] = s[4] + sin(sim_t * 2.1 + s[6]) * (1.0 if hi else 0.6)
+                    if s[2] < 2.0:
+                        s[2] = 2.0
+                        s[1] = 1
+                    elif s[2] > (9.5 if hi else 7.5):
+                        s[2] = 9.5 if hi else 7.5
+                        s[1] = -1
+                elif kind == _K_SEAHORSE:
+                    # Gentle vertical bobbing near kelp home_x (s[9])
+                    s[2] = s[9] + sin(sim_t * 0.7 + s[6]) * 0.9
+                    s[3] = s[4] + sin(sim_t * 1.1 + s[6]) * 2.2
+                elif kind == _K_JELLY_A or kind == _K_JELLY_B:
+                    # Pulse-thrust upward on contraction, drift softly downward on expansion
+                    pulse = sin(sim_t * 2.4 + s[6])
+                    vy = (1.65 * pulse) if pulse > 0.0 else (0.75 * pulse)
+                    s[3] += vy * dt
+                    s[2] += s[1] * s[5] * dt
+                    if s[3] > surf_ceil - 1.5:
+                        s[3] = surf_ceil - 1.5
+                    elif s[3] < (9.5 if hi else 5.5):
+                        s[3] = 9.5 if hi else 5.5
+                    if (s[1] == 1 and s[2] > cols + 4.0) or (s[1] == -1 and s[2] < -4.0):
+                        s[1] = 0
+                        dead = True
+                elif kind == _K_PUFFER:
+                    # Proximity inflation state machine: 0=normal, 1=half-up, 2=full, 3=half-dn
+                    if s[7] == 0:
+                        if s[9] > 0.0:
+                            s[9] -= dt  # cooldown
+                        else:
+                            for o in swimmers:
+                                if o is s or o[1] == 0:
+                                    continue
+                                dx = o[2] - s[2]
+                                dy = o[3] - s[3]
+                                if dx * dx + dy * dy < 20.25:  # 4.5 px
+                                    s[7] = 1
+                                    s[8] = 0.25
+                                    break
+                        s[2] += s[1] * s[5] * dt
+                        s[3] = s[4] + sin(sim_t * 1.5 + s[6]) * 0.85
+                    else:
+                        s[8] -= dt
+                        s[2] += s[1] * (s[5] * 0.18) * dt
+                        s[3] = s[4] + sin(sim_t * 3.0 + s[6]) * 0.45
+                        if s[8] <= 0.0:
+                            if s[7] == 1:
+                                s[7] = 2
+                                s[8] = 3.0
+                            elif s[7] == 2:
+                                s[7] = 3
+                                s[8] = 0.25
+                            else:
+                                s[7] = 0
+                                s[9] = 4.5
+                    if (s[1] == 1 and s[2] > cols + 5.0) or (s[1] == -1 and s[2] < -5.0):
+                        s[1] = 0
+                        dead = True
+                elif kind == _K_OCTO:
+                    # Perch/crawl near reef, then jet diagonally up leaving dark ink puff
+                    s[8] -= dt
+                    if s[7] == 0:
+                        s[2] += s[1] * s[5] * dt
+                        s[3] = s[4] + sin(sim_t * 1.8 + s[6]) * 0.4
+                        if s[2] < 4.0:
+                            s[2] = 4.0
+                            s[1] = 1
+                        elif s[2] > cols - 4.5:
+                            s[2] = cols - 4.5
+                            s[1] = -1
+                        if s[8] <= 0.0:
+                            s[7] = 1
+                            s[8] = 1.25
+                            ink_puffs.append([s[2], s[3], 0.0, 1.65])
+                    else:
+                        s[2] += s[1] * 3.4 * dt
+                        s[3] += 3.8 * dt
+                        if s[3] > surf_ceil - 2.0:
+                            s[3] = surf_ceil - 2.0
+                        if s[8] <= 0.0:
+                            s[7] = 0
+                            s[4] = max(6.0, min(10.0, s[3] - 4.5))
+                            s[3] = s[4]
+                            s[8] = random.uniform(6.0, 11.0)
+                            if s[2] < -4.0 or s[2] > cols + 4.0:
+                                s[1] = 0
+                                dead = True
+                elif kind == _K_TURTLE:
+                    stroke = sin(sim_t * 2.2 + s[6])
+                    s[2] += s[1] * s[5] * (1.0 + 0.30 * (stroke if stroke > 0.0 else 0.0)) * dt
+                    s[3] = s[4] + sin(sim_t * 0.55 + s[6]) * 1.6
+                    if (s[1] == 1 and s[2] > cols + 7.0) or (s[1] == -1 and s[2] < -7.0):
+                        s[1] = 0
+                        dead = True
+                else:
+                    # TANG, IDOL, GRAMMA
+                    sw_amp = 1.35 if kind == _K_TANG else (1.1 if kind == _K_IDOL else 0.9)
+                    s[2] += s[1] * s[5] * dt
+                    s[3] = s[4] + sin(sim_t * 1.4 + s[6]) * sw_amp
+                    if (s[1] == 1 and s[2] > cols + 5.0) or (s[1] == -1 and s[2] < -5.0):
+                        s[1] = 0
+                        dead = True
+
+        if dead:
+            swimmers = [s for s in swimmers if s[1] != 0]
+        if flakes:
+            flakes = [f for f in flakes if f[2] > 0.0]
+
+        # --- Update schools ---
+        dead = False
+        for sc in schools:
+            glide = 1.0 + 0.25 * sin(sim_t * 2.4 + sc[6])
+            sc[2] += sc[1] * (sc[5] * glide) * dt
+            sc[3] = sc[4] + sin(sim_t * 1.0 + sc[6]) * (2.2 if hi else 1.2)
+            if (sc[1] == 1 and sc[2] > cols + 9.0) or (sc[1] == -1 and sc[2] < -9.0):
+                sc[1] = 0
                 dead = True
         if dead:
-            giants = [g for g in giants if g[1] != 0]
+            schools = [sc for sc in schools if sc[1] != 0]
 
-        dead = False
-        for c in cruisers:
-            st = sin(sim_t * 3.5 + c[7])
-            thrust = 1.0 + 0.35 * (st if st > 0.0 else 0.0)
-            c[2] += c[1] * (c[5] * thrust) * dt
-            c[3] = c[4] + sin(sim_t * 1.1 + c[6]) * (0.42 * sy)
-            if (c[1] == 1 and c[2] > cols + cruiser_margin) or (c[1] == -1 and c[2] < -cruiser_margin):
-                c[1] = 0
-                dead = True
-        if dead:
-            cruisers = [c for c in cruisers if c[1] != 0]
+        # --- Update Easter Eggs (max 1 active) ---
+        if surp_key == "off":
+            egg = None
+        else:
+            if egg is None and sim_t >= next_egg_t:
+                egg = _spawn_egg(cols, rows, hi, is_dark)
+                if surp_key == "often":
+                    next_egg_t = sim_t + random.uniform(16.0, 28.0)
+                else:
+                    next_egg_t = sim_t + random.uniform(65.0, 110.0)
+            if egg is not None:
+                ek = egg[0]
+                egg[6] += dt
+                if ek == _E_CHEST:
+                    if 1.6 <= egg[6] <= 1.75 and egg[7] == 0.0 and show_bubbles:
+                        egg[7] = 1.0
+                        for bx_o in (9.0, 11.0, 13.0):
+                            bubbles.append(_spawn_bubble(cols, hi, ax=bx_o, start_y=6.5))
+                    if egg[6] >= 9.0:
+                        egg = None
+                elif ek == _E_FLYING:
+                    prev_y = egg[3]
+                    egg[2] += egg[4] * dt
+                    egg[3] += egg[5] * dt
+                    egg[5] -= (11.5 if hi else 9.0) * dt  # gravity arc
+                    # Breach & splash detection
+                    cx_i = int(round(egg[2]))
+                    if 0 <= cx_i < cols:
+                        sy_here = surf_y[cx_i]
+                        if prev_y <= sy_here < egg[3] and egg[7] < 1.0:
+                            egg[7] = 1.0
+                            for dv in (-1.6, 0.0, 1.6):
+                                splashes.append([egg[2], sy_here + 0.5, dv, random.uniform(2.5, 4.2), 0.0])
+                        elif prev_y >= sy_here > egg[3] and egg[7] < 2.0:
+                            egg[7] = 2.0
+                            for dv in (-1.5, 0.0, 1.5):
+                                splashes.append([egg[2], sy_here + 0.5, dv, random.uniform(2.0, 3.6), 0.0])
+                    if egg[3] < 3.0 or egg[2] < -6.0 or egg[2] > cols + 6.0:
+                        egg = None
+                else:
+                    egg[2] += egg[4] * dt
+                    if ek == _E_SUB:
+                        egg[3] += sin(sim_t * 0.9) * 0.45 * dt
+                        egg[7] += dt
+                        if egg[7] >= 0.45 and show_bubbles:
+                            egg[7] = 0.0
+                            prop_x = egg[2] - egg[1] * 5.0
+                            if 0.5 <= prop_x <= cols - 1.5:
+                                bubbles.append(_spawn_bubble(cols, hi, ax=prop_x, start_y=egg[3]))
+                    elif ek == _E_DIVER:
+                        egg[3] += sin(sim_t * 1.3) * 0.65 * dt
+                        egg[7] += dt
+                        if egg[7] >= 0.75 and show_bubbles:
+                            egg[7] = 0.0
+                            mask_x = egg[2] + egg[1] * 3.0
+                            if 0.5 <= mask_x <= cols - 1.5:
+                                bubbles.append(_spawn_bubble(cols, hi, ax=mask_x, start_y=egg[3] + 1.0))
+                    elif ek == _E_ANGLER:
+                        egg[3] += sin(sim_t * 0.8) * 0.55 * dt
+                    if (egg[1] == 1 and egg[2] > cols + 8.5) or (egg[1] == -1 and egg[2] < -8.5):
+                        egg = None
 
-        dead = False
-        for s in schools:
-            glide = 1.0 + 0.28 * sin(sim_t * 2.2 + s[6])
-            s[2] += s[1] * (s[5] * glide) * dt
-            s[3] = s[4] + sin(sim_t * 0.9 + s[6]) * (0.65 * sy)
-            if (s[1] == 1 and s[2] > cols + school_margin) or (s[1] == -1 and s[2] < -school_margin):
-                s[1] = 0
-                dead = True
-        if dead:
-            schools = [s for s in schools if s[1] != 0]
+        # --- Update transient particles (ink, splashes, nibbles) ---
+        if ink_puffs:
+            dead = False
+            for p in ink_puffs:
+                p[2] += dt
+                p[1] -= 0.35 * dt
+                if p[2] >= p[3]:
+                    dead = True
+            if dead:
+                ink_puffs = [p for p in ink_puffs if p[2] < p[3]]
+        if splashes:
+            dead = False
+            for sp in splashes:
+                sp[4] += dt
+                sp[0] += sp[2] * dt
+                sp[1] += sp[3] * dt
+                sp[3] -= 12.0 * dt
+                if sp[4] >= 0.55:
+                    dead = True
+            if dead:
+                splashes = [sp for sp in splashes if sp[4] < 0.55]
+        if nibbles:
+            dead = False
+            for nb in nibbles:
+                nb[2] += dt
+                if nb[2] >= 0.14:
+                    dead = True
+            if dead:
+                nibbles = [nb for nb in nibbles if nb[2] < 0.14]
 
-        # --- Render 1: Water column & factored caustics ---
-        caustic_amp = _mood_colors(sim_t, mood_key, mood_rgb)
-        sr, sg, sb = mood_rgb[0], mood_rgb[1], mood_rgb[2]
-        mr, mg, mb = mood_rgb[3], mood_rgb[4], mood_rgb[5]
-        dr, dg, db = mood_rgb[6], mood_rgb[7], mood_rgb[8]
-        bdr, bdg, bdb = mood_rgb[9], mood_rgb[10], mood_rgb[11]
-        cr0, cg0, cb0 = mood_rgb[12], mood_rgb[13], mood_rgb[14]
+        # =====================================================================
+        # RENDER PASS 1: Sky, Water Column, Diagonal Sunbeams, Meniscus & Sand
+        # =====================================================================
+        skr, skg, skb = mood_rgb[0], mood_rgb[1], mood_rgb[2]
+        sr, sg, sb = mood_rgb[3], mood_rgb[4], mood_rgb[5]
+        mr, mg, mb = mood_rgb[6], mood_rgb[7], mood_rgb[8]
+        dr, dg, db = mood_rgb[9], mood_rgb[10], mood_rgb[11]
+        shr, shg, shb = mood_rgb[12], mood_rgb[13], mood_rgb[14]
+        slr, slg, slb = mood_rgb[15], mood_rgb[16], mood_rgb[17]
+        cr0, cg0, cb0 = mood_rgb[18], mood_rgb[19], mood_rgb[20]
+        ar, ag, ab = mood_rgb[21], mood_rgb[22], mood_rgb[23]
 
-        t1 = sim_t * 1.15
-        t2 = sim_t * 0.85
+        t1 = -sim_t * 0.90
+        t2 = sim_t * 0.62
         hdr = []
 
         for r in range(rows):
-            yn = row_yn[r]
-            if yn <= 0.10:
-                u = yn * 10.0
-                br = int(bdr + (dr - bdr) * u)
-                bg = int(bdg + (dg - bdg) * u)
-                bb = int(bdb + (db - bdb) * u)
-            elif yn <= 0.53:
-                u = (yn - 0.10) * 2.3255814
+            yn = (r - 2.0) * inv_wb
+            if yn < 0.0:
+                yn = 0.0
+            elif yn > 1.0:
+                yn = 1.0
+            if yn <= 0.50:
+                u = yn * 2.0
                 br = int(dr + (mr - dr) * u)
                 bg = int(dg + (mg - dg) * u)
                 bb = int(db + (mb - db) * u)
             else:
-                u = (yn - 0.53) * 2.1276596
+                u = (yn - 0.50) * 2.0
                 br = int(mr + (sr - mr) * u)
                 bg = int(mg + (sg - mg) * u)
                 bb = int(mb + (sb - mb) * u)
 
             dw_amp = row_dw[r] * caustic_amp
-            scan = row_scan[r]
-            is_bed = r <= bed_max_r
-            do_hdr_c = r >= caustic_hdr_row
-
-            br_a = row_r1[r] + t1
-            sinB = sin(br_a)
-            cosB = cos(br_a)
-            dr_a = row_r2[r] - t2
-            sinD = sin(dr_a)
-            cosD = cos(dr_a)
+            a1 = row_s1[r] + t1
+            sinB = sin(a1)
+            cosB = cos(a1)
+            a2 = row_s2[r] + t2
+            sinD = sin(a2)
+            cosD = cos(a2)
 
             row_off = r * cols
             o = row_off * 3
             for c in range(cols):
-                w1 = sinA[c] * cosB + cosA[c] * sinB
-                w2 = cosC[c] * cosD + sinC[c] * sinD
-                caustic = 0.5 * (w1 + w2)
-                if caustic > 0.0:
-                    caustic = (caustic ** 1.8) * dw_amp
+                si = surf_i[c]
+                if r > si:
+                    # Sky sliver above undulating water
+                    fb[o] = skr
+                    fb[o + 1] = skg
+                    fb[o + 2] = skb
+                elif r == si:
+                    # Bright shimmering meniscus line
+                    crest = 0.5 + 0.5 * sin(col_x2[c] + sim_t * 2.3)
+                    m_mix = 0.42 + 0.40 * crest
+                    om = 1.0 - m_mix
+                    vr = int(sr * om + cr0 * m_mix)
+                    vg = int(sg * om + cg0 * m_mix)
+                    vb = int(sb * om + cb0 * m_mix)
+                    fb[o] = 255 if vr > 255 else vr
+                    fb[o + 1] = 255 if vg > 255 else vg
+                    fb[o + 2] = 255 if vb > 255 else vb
+                    if crest > 0.90 and len(hdr) < 6:
+                        hdr.append((row_off + c, 55, 85, 95))
+                elif r < sand_h[c]:
+                    # Rippled sand seabed with subtle top-row caustic dance
+                    is_top = (r == sand_h[c] - 1)
+                    if is_top:
+                        w1 = sinA[c] * cosB + cosA[c] * sinB
+                        ca = 0.14 * w1 if w1 > 0.0 else 0.0
+                        sr_c = shr if (sand_rib[c] or (c & 1) == 0) else ((shr + slr) >> 1)
+                        sg_c = shg if (sand_rib[c] or (c & 1) == 0) else ((shg + slg) >> 1)
+                        sb_c = shb if (sand_rib[c] or (c & 1) == 0) else ((shb + slb) >> 1)
+                        vr = int(sr_c + cr0 * ca)
+                        vg = int(sg_c + cg0 * ca)
+                        vb = int(sb_c + cb0 * ca)
+                        fb[o] = 255 if vr > 255 else vr
+                        fb[o + 1] = 255 if vg > 255 else vg
+                        fb[o + 2] = 255 if vb > 255 else vb
+                    else:
+                        if ((c + r) & 1) == 0:
+                            fb[o] = slr
+                            fb[o + 1] = slg
+                            fb[o + 2] = slb
+                        else:
+                            fb[o] = (shr + slr * 2) // 3
+                            fb[o + 1] = (shg + slg * 2) // 3
+                            fb[o + 2] = (shb + slb * 2) // 3
                 else:
-                    caustic = 0.0
-
-                pm = scan * (pebble[c] if is_bed else 1.0)
-                vr = int((br + cr0 * caustic) * pm)
-                vg = int((bg + cg0 * caustic) * pm)
-                vb = int((bb + cb0 * caustic) * pm)
-                fb[o] = 255 if vr > 255 else vr
-                fb[o + 1] = 255 if vg > 255 else vg
-                fb[o + 2] = 255 if vb > 255 else vb
+                    # Midwater + diagonal light shafts
+                    w1 = sinA[c] * cosB + cosA[c] * sinB
+                    w2 = cosC[c] * cosD - sinC[c] * sinD
+                    beam = 0.65 * w1 + 0.35 * w2
+                    if beam > 0.15:
+                        ca = ((beam - 0.15) ** 1.6) * dw_amp
+                    else:
+                        ca = 0.0
+                    # Gentle subsurface sheen 1px below meniscus
+                    if r == si - 1:
+                        ca += 0.14
+                    vr = int(br + cr0 * ca)
+                    vg = int(bg + cg0 * ca)
+                    vb = int(bb + cb0 * ca)
+                    fb[o] = 255 if vr > 255 else vr
+                    fb[o + 1] = 255 if vg > 255 else vg
+                    fb[o + 2] = 255 if vb > 255 else vb
                 o += 3
 
-                if do_hdr_c and caustic > 0.17:
-                    hs = (caustic - 0.17) * 1.1
-                    hdr.append((row_off + c, int(cr0 * hs), int(cg0 * hs), int(cb0 * hs)))
+        # Subtle twinkling stars in dark sky rows (midnight / abyss)
+        if is_dark > 0.5 and hi:
+            for sc, sr_y, sph in ((3, rows - 1, 0.5), (10, rows - 1, 2.3), (17, rows - 1, 4.1)):
+                if sr_y > surf_i[sc] + 1 and sin(sim_t * 1.9 + sph) > 0.35:
+                    _set_px(fb, cols, rows, sc, sr_y, 72, 88, 132)
 
-        # --- Render 2: Swaying kelp fronds ---
-        for base_c, max_h, ph, sway_s in kelp_stalks:
-            max_h_f = float(max(2, max_h))
-            max_h_m1 = float(max(1, max_h - 1))
-            for seg_y in range(max_h):
-                sway_f = (seg_y + 1.0) / max_h_f
-                kx = base_c + sin(sim_t * 1.2 + ph + seg_y * 0.5 * inv_sy) * (sway_s * sway_f)
-                tip_t = seg_y / max_h_m1
-                lr = int(12 + 18 * tip_t)
-                lg = int(68 + 75 * tip_t)
-                lb = int(24 + 32 * tip_t)
-                splat(fb, cols, rows, kx, float(seg_y), lr, lg, lb, 0.82, False)
-                if hi and 2 <= seg_y < max_h - 1 and (seg_y & 1) == 0:
-                    side = 0.65 if ((seg_y >> 1) & 1) == 0 else -0.65
-                    splat(fb, cols, rows, kx + side, seg_y + 0.15, lr + 6, lg + 16, lb + 8, 0.52, False)
+        # =====================================================================
+        # RENDER PASS 2: Background Kelp & Reef Architecture
+        # =====================================================================
+        kelp_list = kelp_lush if decor_key == "kelp" else (kelp_sunken if decor_key == "sunken" else kelp_coral)
+        inv_tm = 1.0 - decor_mix
+        for base_c, max_h, ph, sway_a in kelp_list:
+            y_start = sand_h[base_c] - 1
+            for sy_k in range(max_h):
+                frac = (sy_k + 1.0) / float(max_h)
+                kx = int(round(base_c + sin(sim_t * 1.3 + ph + sy_k * 0.45) * sway_a * frac))
+                ky = y_start + sy_k
+                if ky >= surf_i[base_c] - 1:
+                    break
+                kr = int((22 + 26 * frac) * inv_tm + ar * decor_mix)
+                kg = int((98 + 86 * frac) * inv_tm + ag * decor_mix)
+                kb = int((46 + 38 * frac) * inv_tm + ab * decor_mix)
+                _set_px(fb, cols, rows, kx, ky, kr, kg, kb)
+                if hi and 2 <= sy_k < max_h - 1 and (sy_k & 1) == 0:
+                    side = 1 if ((sy_k >> 1) & 1) == 0 else -1
+                    _set_px(fb, cols, rows, kx + side, ky,
+                            min(255, kr + 12), min(255, kg + 24), min(255, kb + 10))
 
-        # --- Render 3: Rising air bubbles ---
+        if hi:
+            # Left Rock Outcrop + Cave
+            _blit(fb, hdr, cols, rows, _S_ROCK, 0, 0, 2, False, decor_mix, ar, ag, ab)
+            # Swaying Sea Anemone perched on rock (x=1..4, y=9..11)
+            # In dark moods dim lower stalks into ambient so only bioluminescent tips glow
+            for idx, ax_b in enumerate((1, 2, 3, 4)):
+                sw = int(round(sin(sim_t * 2.4 + idx * 1.1) * 0.55))
+                _set_px(fb, cols, rows, ax_b, 9,
+                        int(156 * inv_tm + ar * decor_mix),
+                        int(42 * inv_tm + ag * decor_mix),
+                        int(116 * inv_tm + ab * decor_mix))
+                tip_y = 11 if (idx in (1, 2)) else 10
+                if tip_y == 11:
+                    if is_dark > 0.5:
+                        _set_px(fb, cols, rows, ax_b + sw, 10,
+                                int(185 * inv_tm + ar * decor_mix),
+                                int(54 * inv_tm + ag * decor_mix),
+                                int(146 * inv_tm + ab * decor_mix))
+                    else:
+                        _set_px(fb, cols, rows, ax_b + sw, 10, 235, 76, 178)
+                    _set_px(fb, cols, rows, ax_b + sw, 11, 255, 168, 226)
+                else:
+                    _set_px(fb, cols, rows, ax_b + sw, 10, 245, 96, 192)
+                if is_dark > 0.5:
+                    _add_hdr(hdr, cols, rows, ax_b + sw, tip_y, 55, 22, 68)
+
+            # Right Reef Architecture by decor preset
+            if decor_key == "coral":
+                _blit(fb, hdr, cols, rows, _S_BRAIN, 0, 5, 2, False, decor_mix, ar, ag, ab)
+                _blit(fb, hdr, cols, rows, _S_STAGHORN, 0, 15, 4, False, decor_mix, ar, ag, ab)
+            elif decor_key == "kelp":
+                _blit(fb, hdr, cols, rows, _S_BRAIN, 0, 5, 2, False, decor_mix, ar, ag, ab)
+                _blit(fb, hdr, cols, rows, _S_KELP_STONE, 0, 16, 3, False, decor_mix, ar, ag, ab)
+            else:  # sunken
+                _blit(fb, hdr, cols, rows, _S_AMPHORA, 0, 5, 2, False, decor_mix, ar, ag, ab)
+                _blit(fb, hdr, cols, rows, _S_SUNKEN_ARCH, 0, 15, 3, False, decor_mix, ar, ag, ab)
+
+            # Giant Pearl Clam (x=15..19, y=1..3)
+            clam_open = 0.6 <= clam_phase <= 4.6
+            _blit(fb, hdr, cols, rows, _S_CLAM, 1 if clam_open else 0, 15, 1, False,
+                  decor_mix * 0.45, ar, ag, ab)
+
+            # Cave Moray Eel peeking from left cave mouth (x=3..7, y=4..6)
+            if moray_phase > 0.0:
+                if moray_phase < 1.2:
+                    mx = int(round(1.0 + moray_phase * 1.8))
+                elif moray_phase < 4.8:
+                    mx = 3
+                else:
+                    mx = int(round(3.0 - (moray_phase - 4.8) * 1.8))
+                gape = 1 if (1.8 <= moray_phase <= 4.0 and (int(sim_t * 3.0) & 1)) else 0
+                _blit(fb, hdr, cols, rows, _S_MORAY, gape, mx, 4, False)
+        else:
+            _blit(fb, hdr, cols, rows, _S_ROCK_LO, 0, 0, 1, False, decor_mix, ar, ag, ab)
+            _blit(fb, hdr, cols, rows, _S_CORAL_LO, 0, 8, 2, False, decor_mix, ar, ag, ab)
+
+        # =====================================================================
+        # RENDER PASS 3: Octopus Ink Clouds (alpha-blended darkening!), Bubbles, Food
+        # =====================================================================
+        if ink_puffs:
+            ink_r = 10 if is_dark > 0.5 else 14
+            ink_g = 6 if is_dark > 0.5 else 8
+            ink_b = 22 if is_dark > 0.5 else 28
+            for p in ink_puffs:
+                prog = p[2] / p[3]
+                fade = (1.0 - prog) * 0.78
+                rad = 1.1 + prog * 1.2
+                r2 = rad * rad
+                px0 = int(round(p[0]))
+                py0 = int(round(p[1]))
+                for dy in range(-2, 3):
+                    for dx in range(-2, 3):
+                        d2 = dx * dx + dy * dy
+                        if d2 <= r2:
+                            a = fade * (1.0 - (d2 / (r2 + 0.35)))
+                            if is_dark > 0.5 and d2 > r2 * 0.45:
+                                _blend_px(fb, cols, rows, px0 + dx, py0 + dy, 34, 20, 56, a * 0.85, False)
+                            else:
+                                _blend_px(fb, cols, rows, px0 + dx, py0 + dy, ink_r, ink_g, ink_b, a, False)
+
+        # Rising crisp 1px bubbles + HDR glint (strictly below meniscus)
         if show_bubbles:
             for b in bubbles:
-                bx, by = b[0], b[1]
-                fade = 1.0
-                if by < fade_in_h:
-                    fade = (by - fade_in_base) * inv_fade_in
-                elif by > fade_out_start:
-                    fade = (surface_pop_y - by) * inv_fade_out
-                if fade <= 0.0:
-                    continue
-                if fade > 1.0:
-                    fade = 1.0
-                ba = 0.45 * fade
-                splat(fb, cols, rows, bx, by, 110, 205, 235, ba, True)
-                if hi:
-                    splat(fb, cols, rows, bx - 0.25, by + 0.30, 170, 235, 255, ba * 0.55, True)
-                ix = int(bx + 0.5)
-                iy = int(by + 0.5)
-                if 0 <= ix < cols and 0 <= iy < rows:
-                    hdr.append((iy * cols + ix, int(46 * fade), int(78 * fade), int(96 * fade)))
+                bx = int(round(b[0]))
+                by = int(round(b[1]))
+                if 0 <= bx < cols and by < surf_i[bx]:
+                    _blend_px(fb, cols, rows, bx, by, 178, 236, 255, 0.78, False)
+                    _add_hdr(hdr, cols, rows, bx, by, 42, 72, 92)
 
-        # --- Render 4: Back-to-front aquatic life ---
-        for g in giants:
-            _render_giant(fb, hdr, cols, rows, hi, g, sim_t)
-        for c in cruisers:
-            _render_cruiser(fb, cols, rows, hi, c, sim_t)
-        for s in schools:
-            _render_school(fb, hdr, cols, rows, hi, s, sim_t)
+        # Falling fish food flakes (bright cream-gold so they pop on Sunset & Reef)
+        for f in flakes:
+            fx = int(round(f[0]))
+            fy = int(round(f[1]))
+            if (int(sim_t * 5.0 + f[3]) & 1) == 0:
+                _set_px(fb, cols, rows, fx, fy, 255, 240, 175)
+            else:
+                _set_px(fb, cols, rows, fx, fy, 255, 216, 118)
+
+        # =====================================================================
+        # RENDER PASS 4: Schools, Easter Eggs, Swimmers, Sand Crab & Sparkles
+        # =====================================================================
+        for sc in schools:
+            pal_t = _SCHOOL_PAL[sc[0]]
+            d = sc[1]
+            sx_c, sy_c = sc[2], sc[3]
+            for idx, (ox, oy, ph) in enumerate(sc[7]):
+                fx = int(round(sx_c + ox + cos(sim_t * 2.4 + ph) * 0.45))
+                fy = int(round(sy_c + oy + sin(sim_t * 4.0 + ph) * 0.55))
+                _set_px(fb, cols, rows, fx - d, fy, pal_t[0], pal_t[1], pal_t[2])
+                _set_px(fb, cols, rows, fx, fy, pal_t[3], pal_t[4], pal_t[5])
+                _set_px(fb, cols, rows, fx + d, fy, pal_t[6], pal_t[7], pal_t[8])
+                if (idx & 1) == 0:
+                    _add_hdr(hdr, cols, rows, fx, fy, pal_t[9], pal_t[10], pal_t[11])
+
+        # Chest renders behind crab; other eggs render in midwater
+        if egg is not None and egg[0] == _E_CHEST:
+            _render_egg(fb, hdr, cols, rows, egg, sim_t, surf_i)
+
+        # Swimmers
+        for s in swimmers:
+            _render_swimmer(fb, hdr, cols, rows, hi, s, sim_t)
+
+        # Swimming / surface Easter Eggs
+        if egg is not None and egg[0] != _E_CHEST:
+            _render_egg(fb, hdr, cols, rows, egg, sim_t, surf_i)
+
+        # Scuttling Sand Crab in foreground
+        if hi:
+            if crab[3] > 0.0:
+                c_fr = 2 if (int(sim_t * 6.0) & 1) else 0
+            elif crab[2] > 0.0:
+                c_fr = 0
+            else:
+                c_fr = 1 if (int(sim_t * 7.0) & 1) else 0
+            _blit(fb, hdr, cols, rows, _S_CRAB, c_fr, int(round(crab[0])) - 2, 1, False)
+        else:
+            c_fr = 1 if (crab[2] <= 0.0 and (int(sim_t * 6.0) & 1)) else 0
+            _blit(fb, hdr, cols, rows, _S_CRAB_LO, c_fr, int(round(crab[0])) - 1, 1, False)
+
+        # Splash droplets & food nibble sparkles
+        for sp in splashes:
+            _set_px(fb, cols, rows, int(round(sp[0])), int(round(sp[1])), 235, 248, 255)
+        for nb in nibbles:
+            nx, ny = int(round(nb[0])), int(round(nb[1]))
+            _set_px(fb, cols, rows, nx, ny, 255, 244, 185)
+            _add_hdr(hdr, cols, rows, nx, ny, 95, 85, 45)
 
         ctx.out.hdr = hdr
         await ctx.present()
