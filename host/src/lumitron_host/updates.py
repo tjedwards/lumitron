@@ -14,6 +14,7 @@ import asyncio
 import inspect
 import json
 import logging
+import shlex
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -421,7 +422,7 @@ class HostUpdateSource:
                 self.on_restart()
             return ApplyResult(ok=True, state="restarting", message=f"Installing Lumitron v{info.version}; it restarts by itself")
         if res.kind == "manual":
-            cmd = " ".join(res.command) if res.command else info.command_text
+            cmd = shlex.join(res.command) if res.command else info.command_text  # quoted: it is pasted into a shell
             return ApplyResult(ok=True, state="manual", message=f"To update the PC app, run: {cmd}")
         return ApplyResult(ok=True, state=res.kind, message=res.message)
 

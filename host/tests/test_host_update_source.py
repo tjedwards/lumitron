@@ -1,6 +1,7 @@
 """HostUpdateSource: adapts host_update.check/apply to the UpdateNotifier source interface."""
 
 import asyncio
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -110,6 +111,11 @@ class HostUpdateSourceTests(unittest.TestCase):
         res = asyncio.run(src.apply())
         self.assertEqual(res.state, "manual")
         self.assertIn("uv tool install lumitron@v0.6.0", res.message)
+        real = host_update.ApplyResult("manual", "0.6.0", command=host_update.install_command("0.6.0"))
+        src._apply_fn = lambda info, user_confirmed: real
+        msg = asyncio.run(src.apply()).message
+        cmd = msg.split("run: ", 1)[1]
+        self.assertEqual(shlex.split(cmd), list(host_update.install_command("0.6.0")))   # pastes as one argument
         src._apply_fn = lambda info, user_confirmed: host_update.ApplyResult("restarting", info.version)
         self.assertEqual(asyncio.run(src.apply()).state, "restarting")
         self.assertEqual(restarted, [1])
