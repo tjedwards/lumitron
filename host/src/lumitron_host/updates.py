@@ -418,12 +418,25 @@ class HostUpdateSource:
         if res.kind == "restarting":
             self._restarting = True
             self.scheduled = None  # host_update.apply cleared the pending marker
-            if self.on_restart is not None:
-                self.on_restart()
+            # on_restart returns None once a restart is under way, or why it can't restart (e.g. a Linux daemon
+            # not started by systemd): the new version is installed and runs from the next start
+            why = self.on_restart() if self.on_restart is not None else None
+            if why:
+                self._restarting = False
+                self._info = None
+                return ApplyResult(ok=True, state="installed",
+                                   message=f"Installed Lumitron v{info.version}; restart Lumitron to use it ({why})")
             return ApplyResult(ok=True, state="restarting", message=f"Installing Lumitron v{info.version}; it restarts by itself")
         if res.kind == "manual":
-            cmd = shlex.join(res.command) if res.command else info.command_text  # quoted: it is pasted into a shell
-            return ApplyResult(ok=True, state="manual", message=f"To update the PC app, run: {cmd}")
+            if res.command:   # quoted: it is pasted into a shell
+                msg = f"To update the PC app, run: {shlex.join(res.command)}"
+                if res.message and res.message.startswith("can't update by itself"):
+                    msg = f"Lumitron {res.message}: {shlex.join(res.command)}"
+            elif res.message:
+                msg = res.message
+            else:
+                msg = f"To update the PC app, run: {info.command_text}"
+            return ApplyResult(ok=True, state="manual", message=msg)
         return ApplyResult(ok=True, state=res.kind, message=res.message)
 
     async def schedule(self) -> ApplyResult:
@@ -537,7 +550,7 @@ class UpdateNotifier:
             await self._notify_apply_failed(res.message)
         elif res.ok and res.state in _BUSY_STATES:
             self._pending_apply.add(source_name)
-        elif res.ok and res.state == "manual" and res.message:
+        elif res.ok and res.state in ("manual", "installed") and res.message:
             try:
                 await self.notifier.notify("Lumitron update", res.message)
             except Exception as e:

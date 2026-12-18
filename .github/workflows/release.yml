@@ -178,7 +178,7 @@ jobs:
         env:
           OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
         run: >-
-          python -P tools/release.py sign --version "$VERSION"
+          python -P tools/release.py sign --version "$VERSION" --commit "$GITHUB_SHA"
           --fw "$RUNNER_TEMP/artifacts/fw"
           --installer "$RUNNER_TEMP/artifacts/win/Lumitron-Setup-$VERSION.exe"
           --out "$RUNNER_TEMP/out"

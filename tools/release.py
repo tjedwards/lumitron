@@ -7,7 +7,7 @@ pipeline can be checked without GitHub.
 
   release.py check-tag vX.Y.Z[-beta.N]          tag format + host/pyproject.toml version; writes GITHUB_OUTPUT
   release.py build-fw --out DIR                 compile bundle.OTA_MODULES with the pinned mpy-cross
-  release.py sign --version V --fw DIR --installer EXE --out DIR
+  release.py sign --version V --commit SHA --fw DIR --installer EXE --out DIR
                                                 signed feeds -> DIR/lumitron-feed-V.tar.gz + SHA256SUMS.
                                                 Seed: env OTA_SIGNING_KEY (64 hex), never argv/disk/logs.
   release.py select < releases.json             tags whose feed bundles the Pages site needs
@@ -22,6 +22,7 @@ A stable tag vX.Y.Z publishes stable/ and beta/ (canaries move from X.Y.Z-beta.N
 """
 
 import argparse
+import gzip
 import hashlib
 import io
 import json
@@ -183,7 +184,10 @@ def pinned_public_key():
 def _deterministic_tar(members):
     """gzip'd tar of {name: bytes}, sorted, fixed metadata."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+    # GzipFile with mtime=0: tarfile's "w:gz" stamps the gzip header with the current time, so two builds a
+    # second apart differed (and test_deterministic_bundle failed now and then)
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz, \
+            tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
         for name in sorted(members):
             info = tarfile.TarInfo(name)
             info.size = len(members[name])
@@ -194,10 +198,13 @@ def _deterministic_tar(members):
 
 
 def sign_release(version, fw_files, installer, seed, expected_pub, out_dir, created=None, notes="",
-                 allow_unpinned=False):
-    """Signed feeds for one release. Writes out_dir/lumitron-feed-<V>.tar.gz and SHA256SUMS; returns members."""
+                 allow_unpinned=False, commit=None):
+    """Signed feeds for one release. Writes out_dir/lumitron-feed-<V>.tar.gz and SHA256SUMS; returns members.
+    `commit` (40 hex, the tagged commit) goes into host.json as linux.commit: what a Linux uv tool install pins."""
     if om.version_key(version) is None:
         raise ReleaseError("bad version %r" % version)
+    if commit is not None and not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ReleaseError("commit must be 40 lowercase hex, got %r" % (commit,))
     pub = om.public_key(seed)
     if pub.hex() != expected_pub:
         raise ReleaseError("the signing key does not match the pinned RELEASE_PUBLIC_KEY")
@@ -220,6 +227,8 @@ def sign_release(version, fw_files, installer, seed, expected_pub, out_dir, crea
         h = {"schema": hu.SCHEMA, "product": hu.PRODUCT, "version": version, "channel": ch, "proto": bundle.PROTO,
              "created": created, "notes": hu.clean_notes(notes),
              "windows": {"url": hu.installer_url(version), "sha256": exe_sha, "size": len(exe)}}
+        if commit is not None:
+            h["linux"] = {"commit": commit}
         errs = hu.check_host_manifest(h, ch)
         if errs:
             raise ReleaseError("host manifest: " + ", ".join(errs))
@@ -254,7 +263,7 @@ def cmd_sign(args):
         with open(args.notes_file, encoding="utf-8") as fh:
             notes = fh.read().strip()
     members = sign_release(args.version, read_fw(args.fw), args.installer, seed, expected, args.out,
-                           notes=notes)
+                           notes=notes, commit=args.commit)
     del seed
     print("signed %s: %s" % (args.version, ", ".join(sorted(n for n in members if n.endswith(".json")))))
 
@@ -415,6 +424,16 @@ def previous_version(version):
     return None
 
 
+def _head_commit():
+    """This checkout's HEAD (what a tag here would point at), or a placeholder outside git."""
+    try:
+        out = subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], check=True, capture_output=True,
+                             text=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "0" * 40
+    return out if re.fullmatch(r"[0-9a-f]{40}", out) else "0" * 40
+
+
 def _fake_fw():
     return {f[:-3] + ".mpy": b"M\x06\x00\x1f" + f.encode() for f in bundle.OTA_MODULES}
 
@@ -442,7 +461,7 @@ def dry_run(version, out_dir, installer=None, previous="auto", fake_mpy=False, q
     prev = previous_version(version) if previous == "auto" else previous
     for v in ([prev] if prev else []) + [version]:
         sign_release(v, files, installer, seed, pub.hex(), os.path.join(rel, "v" + v), allow_unpinned=True,
-                     notes="dry run")
+                     notes="dry run", commit=_head_commit())
         log("signed v%s -> %s" % (v, ", ".join(channels_for(v))))
     site = os.path.join(out_dir, "site")
     published = assemble(rel, site, pub)
@@ -483,6 +502,7 @@ def main(argv=None):
     p.add_argument("--fw", required=True)
     p.add_argument("--installer", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--commit", required=True, help="the tagged commit (40 hex); host.json linux.commit")
     p.add_argument("--notes-file")
     p.set_defaults(func=cmd_sign)
     p = sub.add_parser("select")

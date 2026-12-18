@@ -3,8 +3,9 @@
 No UI here: the tray / Manager shows the notification and calls these functions on a user's click.
 
     info = check("stable")             # UpdateInfo, or None when up to date; raises UpdateError / UpdateDisabled
-    apply(info, user_confirmed=True)   # "Install now": Windows runs the installer (caller then quits at once);
-                                       # elsewhere returns the pinned `uv tool install` command to show
+    apply(info, user_confirmed=True)   # "Install now": Windows runs the installer, a Linux `uv tool` install runs
+                                       # `uv tool install` (caller then restarts at once); a git checkout or any
+                                       # other install gets instructions to show instead
     schedule(info, user_confirmed=True)  # "Install at next start": download + verify now, install on next launch
     apply_pending_at_startup(is_primary=True)  # call once at app start, before the UI/daemon, single instance only
 
@@ -13,8 +14,15 @@ below -> the installer URL must be exactly our repo's release download for that 
 downloaded exe, checked again right before it runs. The installer is per-user (no UAC). Nothing here installs
 anything unless a user asked for it: there is no background install path.
 
-Linux never self-updates: `apply()` returns a `uv tool install ...@vX.Y.Z` command built locally from the verified
-version (never a command string from the network).
+Linux (`install_kind()`):
+- "uv-tool" (running from a `uv tool` environment: `uv-receipt.toml` next to the interpreter): `apply()` runs
+  `uv tool install --force "lumitron @ git+<REPO_URL>@<commit>#subdirectory=host"`, pinned to the 40-hex commit the
+  signed host.json names (`linux.commit`, the tagged commit), checks the new environment reports the offered
+  version, and returns "restarting"; the daemon then restarts its systemd unit. No signed commit: manual command.
+- "checkout" (a git work tree of this repo, e.g. `uv sync` + `lumitron install` in a clone): instructions only;
+  nothing touches a working tree someone edits.
+- "command" (anything else): the pinned `uv tool install ...@vX.Y.Z` command to show.
+Commands are built locally from verified values (never a command string from the network).
 
 Stdlib only (tools/release.py imports `check_host_manifest` from here).
 """
@@ -28,9 +36,11 @@ import re
 import shlex
 import subprocess
 import sys
+import shutil
 import tempfile
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -57,6 +67,13 @@ MAX_INSTALLER_BYTES = 400 * 1024 * 1024
 FEED_TIMEOUT_S = 15
 DOWNLOAD_DEADLINE_S = 600
 MAX_REDIRECTS = 5
+UV_INSTALL_TIMEOUT_S = 900      # `uv tool install` from git: clone + resolve + build (first run can be slow)
+VERIFY_TIMEOUT_S = 60
+
+KIND_INSTALLER = "installer"    # the frozen Windows app (Inno Setup install)
+KIND_UV_TOOL = "uv-tool"        # Linux: a `uv tool install` environment; updates itself
+KIND_CHECKOUT = "checkout"      # a git work tree of this repo; shows instructions
+KIND_COMMAND = "command"        # anything else; shows the `uv tool install` command
 
 # Silent Inno Setup run. The installer itself relaunches Lumitron after a silent install (its [Run] entry with
 # `skipifnotsilent`) and waits for APP_MUTEX to be released before copying files.
@@ -66,6 +83,8 @@ APP_MUTEX = "LumitronAppMutex"   # held by the running Windows app; host/packagi
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})(-beta\.([1-9][0-9]{0,3}))?$")
 _PEP440_RE = re.compile(r"^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})(b([1-9][0-9]{0,3}))?$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_EXTRA_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
 _SIG_RE = re.compile(rb"^[0-9a-f]{128}$")
 _CONTROL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
 FEED_PREFIX = b'{"manifest":'
@@ -91,17 +110,21 @@ class UpdateInfo:
     version: str                 # "0.4.1" or "0.4.1-beta.2"
     channel: str                 # "stable" | "beta"
     current: str                 # the running version, same form
-    kind: str                    # "installer" (frozen Windows app) | "command" (show a command to run)
+    kind: str                    # KIND_INSTALLER | KIND_UV_TOOL | KIND_CHECKOUT | KIND_COMMAND
     notes: str = ""              # plain text (render with Text.PlainText)
     created: str = ""
     url: str = ""                # installer URL (kind == "installer")
     sha256: str = ""
     size: int = 0
-    command: tuple[str, ...] = ()   # kind == "command": argv of the pinned install command
+    command: tuple[str, ...] = ()   # uv-tool / command: argv of the pinned install command
+    commit: str = ""             # the signed release commit (host.json linux.commit), "" in older feeds
+    checkout: str = ""           # kind == checkout: the work tree's root
     feed: bytes = field(default=b"", repr=False)   # the signed host.json this came from
 
     @property
     def command_text(self) -> str:
+        if self.kind == KIND_CHECKOUT:
+            return checkout_steps(self.checkout)
         return shlex.join(self.command) if self.command else ""
 
 
@@ -143,20 +166,73 @@ def current_version() -> str | None:
         return None
 
 
+def uv_tool_env(prefix: str | Path | None = None) -> Path | None:
+    """The `uv tool` environment this interpreter runs in (`<uv tool dir>/lumitron`, holding uv-receipt.toml)."""
+    p = Path(sys.prefix if prefix is None else prefix)
+    if p.name == PACKAGE and (p / "uv-receipt.toml").is_file():
+        return p
+    return None
+
+
+def checkout_root(start: str | Path | None = None) -> Path | None:
+    """The root of the git work tree of this repo that this package runs from (editable or a .venv inside it)."""
+    here = Path(__file__ if start is None else start).resolve()
+    for d in here.parents:
+        if (d / ".git").exists() and (d / "host" / "pyproject.toml").is_file():
+            return d
+    return None
+
+
 def install_kind() -> str:
-    """'installer' for the frozen Windows app (Inno Setup install), else 'command'."""
-    return "installer" if sys.platform == "win32" and getattr(sys, "frozen", False) else "command"
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        return KIND_INSTALLER
+    if uv_tool_env() is not None:
+        return KIND_UV_TOOL
+    if checkout_root() is not None:
+        return KIND_CHECKOUT
+    return KIND_COMMAND
+
+
+def receipt_extras(env: Path | None) -> tuple[str, ...]:
+    """Extras the `uv tool` install was made with (e.g. ``ui``), so an update keeps them."""
+    if env is None:
+        return ()
+    try:
+        with open(env / "uv-receipt.toml", "rb") as fh:
+            reqs = tomllib.load(fh).get("tool", {}).get("requirements", [])
+    except (OSError, tomllib.TOMLDecodeError):
+        return ()
+    for r in reqs if isinstance(reqs, list) else []:
+        if isinstance(r, dict) and r.get("name") == PACKAGE:
+            extras = r.get("extras") or []
+            if isinstance(extras, list) and all(isinstance(e, str) and _EXTRA_RE.fullmatch(e) for e in extras):
+                return tuple(sorted(extras))
+    return ()
+
+
+def checkout_steps(root: str) -> str:
+    """What to run to update a git checkout install (shown, never run)."""
+    q = shlex.quote(root or ".")
+    return ("This PC app runs from the git checkout at %s. To update it: git -C %s pull --ff-only && "
+            "uv sync --project %s/host && systemctl --user restart lumitron" % (root or ".", q, q))
 
 
 def installer_url(version: str) -> str:
     return "%sv%s/Lumitron-Setup-%s.exe" % (RELEASES_PREFIX, version, version)
 
 
-def install_command(version: str) -> tuple[str, ...]:
-    """The pinned install command for a source (uv tool) install. `version` must already be validated."""
+def install_command(version: str, commit: str = "", extras: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """The pinned install command for a source (uv tool) install: at `commit` (40 hex, from the signed feed) when
+    given, else at the tag. Arguments must already be validated."""
     if not VERSION_RE.fullmatch(version):
         raise ValueError("bad version %r" % version)
-    return ("uv", "tool", "install", "--force", "%s @ git+%s@v%s#subdirectory=host" % (PACKAGE, REPO_URL, version))
+    if commit and not _COMMIT_RE.fullmatch(commit):
+        raise ValueError("bad commit %r" % commit)
+    if any(not _EXTRA_RE.fullmatch(e) for e in extras):
+        raise ValueError("bad extras %r" % (extras,))
+    name = PACKAGE + ("[%s]" % ",".join(extras) if extras else "")
+    ref = commit or "v" + version
+    return ("uv", "tool", "install", "--force", "%s @ git+%s@%s#subdirectory=host" % (name, REPO_URL, ref))
 
 
 def clean_notes(s: str) -> str:
@@ -200,6 +276,10 @@ def check_host_manifest(m, channel: str | None = None) -> list[str]:
         size = win.get("size")
         if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_INSTALLER_BYTES:
             errs.append("windows.size")
+    if "linux" in m:   # optional (added in 0.5.1; older apps ignore it): the tagged commit a uv tool install pins
+        lin = m["linux"]
+        if not isinstance(lin, dict) or not isinstance(lin.get("commit"), str) or not _COMMIT_RE.fullmatch(lin["commit"]):
+            errs.append("linux.commit")
     return errs
 
 
@@ -249,11 +329,20 @@ def _info_from_feed(raw: bytes, current: str, kind: str, public_key: str | None,
     if version_key(m["version"]) <= version_key(current):
         return None
     win = m["windows"]
+    commit = m.get("linux", {}).get("commit", "")
+    if kind == KIND_UV_TOOL:
+        # pinned to the signed commit; without one (an older feed) the user runs the tag-pinned command by hand
+        command = install_command(m["version"], commit, receipt_extras(uv_tool_env()))
+    elif kind == KIND_COMMAND:
+        command = install_command(m["version"])
+    else:
+        command = ()
+    root = checkout_root() if kind == KIND_CHECKOUT else None
     return UpdateInfo(
         version=m["version"], channel=m["channel"], current=current, kind=kind,
         notes=clean_notes(m.get("notes", "")), created=m.get("created", ""),
-        url=win["url"], sha256=win["sha256"], size=win["size"],
-        command=install_command(m["version"]) if kind == "command" else (), feed=bytes(raw))
+        url=win["url"], sha256=win["sha256"], size=win["size"], command=command, commit=commit,
+        checkout=str(root) if root else "", feed=bytes(raw))
 
 
 # --- HTTP -------------------------------------------------------------------------------------------------
@@ -449,17 +538,89 @@ def _run_verified(info: UpdateInfo, d: Path, launch=None) -> ApplyResult:
     return ApplyResult("restarting", info.version, message="installer started; quit the app now")
 
 
+# --- Linux: uv tool --------------------------------------------------------------------------------------------
+def find_uv() -> str | None:
+    """The uv executable; systemd user units often run with a PATH that lacks ~/.local/bin."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    home = Path.home()
+    for p in (home / ".local" / "bin" / "uv", home / ".cargo" / "bin" / "uv", Path("/usr/local/bin/uv"),
+              Path("/usr/bin/uv")):
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
+def update_log_path() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME")
+    return (Path(base) if base else Path.home() / ".cache") / "lumitron" / "host-update.log"
+
+
+def _installed_version(env: Path, run) -> str | None:
+    """The lumitron version the (re)installed environment reports, in tag form."""
+    py = env / "bin" / "python"
+    proc = run([str(py), "-I", "-c", "import importlib.metadata as m; print(m.version(%r))" % PACKAGE],
+               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=VERIFY_TIMEOUT_S)
+    if proc.returncode != 0:
+        return None
+    return normalize_version(proc.stdout.strip())
+
+
+def _apply_uv_tool(info: UpdateInfo, *, env: Path | None = None, uv: str | None = None, run=None,
+                   log: Path | None = None) -> ApplyResult:
+    env = env or uv_tool_env()
+    uv = uv or find_uv()
+    if not info.commit or not info.command or env is None or uv is None:
+        why = ("this release has no signed commit" if not info.commit else
+               "uv was not found" if uv is None else "not running from a uv tool install")
+        return ApplyResult("manual", info.version, command=install_command(info.version, extras=receipt_extras(env)),
+                           message="can't update by itself (%s): run this command" % why)
+    if info.command != install_command(info.version, info.commit, receipt_extras(env)):
+        raise UpdateError("install command does not match the signed release")
+    run = run or subprocess.run
+    log = log or update_log_path()
+    argv = [uv, *info.command[1:]]
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("$ %s\n" % shlex.join(argv))
+            fh.flush()
+            proc = run(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                       timeout=UV_INSTALL_TIMEOUT_S, env={**os.environ, "UV_NO_PROGRESS": "1"})
+    except subprocess.TimeoutExpired as exc:
+        raise UpdateError("uv tool install took too long; see %s" % log) from exc
+    except OSError as exc:
+        raise UpdateError("could not run uv: %s" % exc) from exc
+    if proc.returncode != 0:
+        raise UpdateError("uv tool install failed (exit %d); see %s" % (proc.returncode, log))
+    try:
+        got = _installed_version(env, run)
+    except (OSError, subprocess.TimeoutExpired):
+        got = None
+    if got != info.version:
+        raise UpdateError("installed version is %s, expected %s; see %s" % (got or "unknown", info.version, log))
+    return ApplyResult("restarting", info.version, message="installed; restart the app now")
+
+
 def apply(info: UpdateInfo, *, user_confirmed: bool, dest_dir: Path | None = None, opener=None, progress=None,
-          cancel=None, launch=None) -> ApplyResult:
+          cancel=None, launch=None, run=None) -> ApplyResult:
     """Install `info` now. Only from an explicit user action ("Install now"): `user_confirmed` must be True.
 
-    kind "command": returns ApplyResult("manual", command=...) for the UI to show; nothing runs.
+    kind "uv-tool": runs `uv tool install` pinned to the signed commit, checks the new version and returns
+    ApplyResult("restarting"); the caller restarts the app (systemd unit). Falls back to "manual" (a command to
+    show) when the release has no signed commit or uv can't be found.
+    kind "checkout" / "command": returns ApplyResult("manual", ...) for the UI to show; nothing runs.
     kind "installer": downloads + verifies (if needed), launches the silent per-user installer and returns
     ApplyResult("restarting"); the caller must quit the app at once (the installer waits for it, then relaunches).
     """
     if user_confirmed is not True:
         raise UpdateError("updates install only when the user asks")
-    if info.kind != "installer":
+    if info.kind == KIND_UV_TOOL:
+        return _apply_uv_tool(info, run=run)
+    if info.kind == KIND_CHECKOUT:
+        return ApplyResult("manual", info.version, message=checkout_steps(info.checkout))
+    if info.kind != KIND_INSTALLER:
         return ApplyResult("manual", info.version, command=info.command or install_command(info.version),
                            message="run this command to update")
     d = Path(dest_dir) if dest_dir else updates_dir()
@@ -504,7 +665,7 @@ def schedule(info: UpdateInfo, *, user_confirmed: bool, dest_dir: Path | None = 
     """"Install at next start" (the roadmap default): download + verify now, run it at the next app launch."""
     if user_confirmed is not True:
         raise UpdateError("updates install only when the user asks")
-    if info.kind != "installer":
+    if info.kind != KIND_INSTALLER:
         return apply(info, user_confirmed=True)
     if not info.feed:
         raise UpdateError("no signed feed to schedule")

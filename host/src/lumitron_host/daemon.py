@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -178,10 +179,11 @@ class LGC6Daemon:
         self.update_notifier.register_source(self.panel_updates)
         self.host_updates: HostUpdateSource | None = None
         if cfg.updates.check_host:
-            # Windows: "Update now" launches the installer, which waits for this process to exit
+            # "Update now": Windows launches the installer, which waits for this process to exit; a Linux uv tool
+            # install has already replaced the app, so systemd restarts the unit
             self.host_updates = HostUpdateSource(
                 get_channel=lambda: self.cfg.updates.channel,
-                on_restart=lambda: self._stop_event.set(),
+                on_restart=self._restart_after_host_update,
             )
             self.update_notifier.register_source(self.host_updates)
         self.inhibitor: KeepAwake | None = None
@@ -1653,6 +1655,13 @@ class LGC6Daemon:
         (logger.info if ok else logger.warning)("Restart panel: %s", msg)
         await self._send_desktop_notification("Lumitron", ("Panel " + msg) if ok else "Couldn't restart the panel: " + msg)
         return ok
+
+    def _restart_after_host_update(self) -> str | None:
+        """HostUpdateSource.on_restart: None once the restart is under way, else why it can't restart."""
+        if sys.platform == "win32":
+            self._stop_event.set()   # the installer waits for this process, then relaunches the app
+            return None
+        return self.restart_service()
 
     def restart_service(self) -> str | None:
         """Tray "Restart Lumitron" on Linux: systemd restarts the unit (daemon + the tray it starts).

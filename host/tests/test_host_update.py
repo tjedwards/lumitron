@@ -420,6 +420,105 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["Lumitron-Setup-0.6.0.exe", "x.part"])
 
 
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def uv_info(version="0.5.0", commit=COMMIT, extras=()):
+    m = manifest(version, **({"linux": {"commit": commit}} if commit else {}))
+    with mock.patch.object(hu, "uv_tool_env", return_value=None), \
+            mock.patch.object(hu, "receipt_extras", return_value=extras):
+        return hu._info_from_feed(feed(m), "0.4.0", hu.KIND_UV_TOOL, PUB, "stable")
+
+
+class FakeRun:
+    """subprocess.run stand-in: the uv call, then the installed-version check."""
+
+    def __init__(self, rc=0, version="0.5.0"):
+        self.rc, self.version, self.calls = rc, version, []
+
+    def __call__(self, argv, **kw):
+        self.calls.append((list(argv), kw))
+        if argv[0].endswith("python"):
+            return mock.Mock(returncode=0, stdout=self.version + "\n")
+        kw["stdout"].write("uv output\n")
+        return mock.Mock(returncode=self.rc)
+
+
+class LinuxTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = Path(self.tmp.name) / "lumitron"
+        self.log = Path(self.tmp.name) / "host-update.log"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def apply_uv(self, info, run, uv="/usr/bin/uv"):
+        with mock.patch.object(hu, "receipt_extras", return_value=()):
+            return hu._apply_uv_tool(info, env=self.env, uv=uv, run=run, log=self.log)
+
+    def test_manifest_linux_commit_optional_but_checked(self):
+        self.assertEqual(hu.check_host_manifest(manifest()), [])               # older feeds: no linux key
+        self.assertEqual(hu.check_host_manifest(manifest(linux={"commit": COMMIT})), [])
+        for bad in ({"commit": "abc"}, {"commit": COMMIT.upper()}, {}, "x", {"commit": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(hu.check_host_manifest(manifest(linux=bad)), ["linux.commit"])
+
+    def test_uv_tool_info_pins_the_signed_commit(self):
+        info = uv_info(extras=("ui",))
+        self.assertEqual(info.commit, COMMIT)
+        self.assertEqual(info.command[-1],
+                         "lumitron[ui] @ git+https://github.com/tjedwards/lumitron@%s#subdirectory=host" % COMMIT)
+
+    def test_uv_tool_update_installs_verifies_and_restarts(self):
+        run = FakeRun()
+        res = self.apply_uv(uv_info(), run)
+        self.assertEqual(res.kind, "restarting")
+        (uv_argv, uv_kw), (py_argv, _) = run.calls
+        self.assertEqual(uv_argv, ["/usr/bin/uv", "tool", "install", "--force",
+                                   "lumitron @ git+https://github.com/tjedwards/lumitron@%s#subdirectory=host" % COMMIT])
+        self.assertEqual(uv_kw["timeout"], hu.UV_INSTALL_TIMEOUT_S)
+        self.assertEqual(py_argv[0], str(self.env / "bin" / "python"))
+        self.assertIn("uv output", self.log.read_text())
+
+    def test_uv_failure_or_wrong_version_never_restarts(self):
+        for run, why in ((FakeRun(rc=2), "exit 2"), (FakeRun(version="0.4.0"), "installed version is 0.4.0")):
+            with self.subTest(why=why), self.assertRaisesRegex(hu.UpdateError, why):
+                self.apply_uv(uv_info(), run)
+
+    def test_no_signed_commit_or_no_uv_falls_back_to_the_command(self):
+        for info, uv, why in ((uv_info(commit=""), "/usr/bin/uv", "no signed commit"), (uv_info(), None, "uv was not found")):
+            run = FakeRun()
+            with self.subTest(why=why), mock.patch.object(hu, "find_uv", return_value=None):
+                res = self.apply_uv(info, run, uv=uv)
+                self.assertEqual(res.kind, "manual")
+                self.assertIn(why, res.message)
+                self.assertTrue(res.command[-1].endswith("@v0.5.0#subdirectory=host"))
+                self.assertEqual(run.calls, [])
+
+    def test_tampered_command_never_runs(self):
+        info = uv_info()
+        bad = hu.UpdateInfo(**{**info.__dict__, "command": ("uv", "tool", "install", "--force", "evil")})
+        run = FakeRun()
+        with self.assertRaises(hu.UpdateError):
+            self.apply_uv(bad, run)
+        self.assertEqual(run.calls, [])
+
+    def test_uv_tool_apply_requires_user_confirmation(self):
+        with self.assertRaises(hu.UpdateError):
+            hu.apply(uv_info(), user_confirmed=False, run=FakeRun())
+
+    def test_checkout_shows_steps_and_runs_nothing(self):
+        with mock.patch.object(hu, "checkout_root", return_value=Path("/home/u/my repo")):
+            info = hu._info_from_feed(feed(manifest()), "0.4.0", hu.KIND_CHECKOUT, PUB, "stable")
+        run = FakeRun()
+        res = hu.apply(info, user_confirmed=True, run=run)
+        self.assertEqual((res.kind, res.command), ("manual", ()))
+        self.assertIn("git -C '/home/u/my repo' pull --ff-only", res.message)
+        self.assertIn("systemctl --user restart lumitron", info.command_text)
+        self.assertEqual(run.calls, [])
+
+
 class MiscTests(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(hu.normalize_version("0.4.1b2"), "0.4.1-beta.2")
@@ -469,8 +568,50 @@ class MiscTests(unittest.TestCase):
         self.assertEqual(values, [hu.RELEASE_PUBLIC_KEY])
         self.assertTrue(hu.RELEASE_PUBLIC_KEY == "" or len(hu.RELEASE_PUBLIC_KEY) == 64)
 
-    def test_install_kind_from_source_is_command(self):
-        self.assertEqual(hu.install_kind(), "command")
+    def test_install_kind_detection(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            env = d / "tools" / "lumitron"
+            (env / "bin").mkdir(parents=True)
+            self.assertIsNone(hu.uv_tool_env(env))                 # no receipt
+            (env / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "lumitron" }]\n')
+            self.assertEqual(hu.uv_tool_env(env), env)
+            other = d / "tools" / "mpremote"
+            other.mkdir()
+            (other / "uv-receipt.toml").write_text("")
+            self.assertIsNone(hu.uv_tool_env(other))               # another tool's environment
+            repo = d / "clone"
+            (repo / ".git").mkdir(parents=True)
+            (repo / "host" / "src" / "lumitron_host").mkdir(parents=True)
+            (repo / "host" / "pyproject.toml").write_text("")
+            self.assertEqual(hu.checkout_root(repo / "host" / "src" / "lumitron_host" / "host_update.py"), repo)
+            self.assertIsNone(hu.checkout_root(env / "lib" / "host_update.py"))
+            with mock.patch.object(hu.sys, "prefix", str(env)):
+                self.assertEqual(hu.install_kind(), hu.KIND_UV_TOOL)
+            with mock.patch.object(hu, "uv_tool_env", return_value=None), \
+                    mock.patch.object(hu, "checkout_root", return_value=None):
+                self.assertEqual(hu.install_kind(), hu.KIND_COMMAND)
+
+    def test_receipt_extras(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = Path(d) / "lumitron"
+            env.mkdir()
+            r = env / "uv-receipt.toml"
+            r.write_text('[tool]\nrequirements = [{ name = "lumitron", git = "https://x", extras = ["ui"] }]\n')
+            self.assertEqual(hu.receipt_extras(env), ("ui",))
+            r.write_text('[tool]\nrequirements = [{ name = "lumitron", extras = ["ui; rm -rf ~"] }]\n')
+            self.assertEqual(hu.receipt_extras(env), ())
+            r.write_text("not toml [")
+            self.assertEqual(hu.receipt_extras(env), ())
+            self.assertEqual(hu.receipt_extras(None), ())
+
+    def test_install_command_pins_commit_and_extras(self):
+        c = "0123456789abcdef0123456789abcdef01234567"
+        self.assertEqual(hu.install_command("0.5.1", c, ("ui",))[-1],
+                         "lumitron[ui] @ git+https://github.com/tjedwards/lumitron@%s#subdirectory=host" % c)
+        for commit, extras in (("abc", ()), (c.upper(), ()), (c, ("ui x",))):
+            with self.subTest(commit=commit, extras=extras), self.assertRaises(ValueError):
+                hu.install_command("0.5.1", commit, extras)
 
 
 if __name__ == "__main__":

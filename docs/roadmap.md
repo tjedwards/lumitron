@@ -46,7 +46,8 @@ sections below where they conflict.
 **Host updates**
 - Windows: per-user install (`%LOCALAPPDATA%\Programs\Lumitron`, no UAC). Installer URLs are accepted only from
   `github.com/tjedwards/lumitron/releases/download/`. Gift README covers SmartScreen and the firewall prompt.
-- Linux self-update deferred (manual `uv tool install ...@vX.Y.Z`).
+- Linux self-update (0.5.1): a `uv tool` install updates to the signed release commit and restarts its systemd
+  unit; a git checkout shows the update steps.
 
 **Displays** — split capabilities:
 - `panel_blank` (keeps HDMI up) vs `standby` (DPMS / 0xD6), `wake_wol`, `brightness`, `input_read`/`input_switch`,

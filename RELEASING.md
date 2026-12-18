@@ -55,7 +55,8 @@ the same version (PEP 440 spelling `X.Y.ZbN` is fine for betas); the workflow re
    - `check`: the tag is on `main` and matches pyproject; release-tool tests run.
    - `firmware`: pinned, hash-checked `mpy-cross` compiles the bundle; size and simulator checks run.
    - `windows`: PyInstaller onedir app and the Inno Setup per-user installer.
-   - `sign`: signs `firmware.json` and `host.json` for the tag's channels.
+   - `sign`: signs `firmware.json` and `host.json` (with the tagged commit as `linux.commit`) for the tag's
+     channels.
    - `publish`: GitHub Release with `Lumitron-Setup-<V>.exe`, `lumitron-feed-<V>.tar.gz` and `SHA256SUMS`.
    - `pages`: rebuilds the whole site from the releases' feed bundles (verifying every signature and hash) and
      deploys it.
@@ -160,5 +161,12 @@ release public key over USB with `firmware/tools/provision.py`:
   - Windows (installed app): downloads the installer from
     `github.com/tjedwards/lumitron/releases/download/` only, checks size and sha256, and runs it silently
     (per-user, no UAC) only after the user clicks *Install now* or *Install at next start*.
-  - Linux: shows the pinned `uv tool install ... @vX.Y.Z` command; it never self-updates.
+  - Linux, installed with `uv tool install`: after the user clicks *Update now*, runs `uv tool install --force`
+    pinned to the release commit that the signed `host.json` names (`linux.commit`, set by `release.py sign
+    --commit "$GITHUB_SHA"`), checks the new environment reports the version, then restarts the systemd unit.
+    Log: `~/.cache/lumitron/host-update.log`. A release without `linux.commit` (0.5.0 and older) gets the
+    tag-pinned command to run by hand.
+  - Linux, running from a git checkout (`uv sync` + `lumitron install` in a clone): shows the `git pull`,
+    `uv sync` and restart steps; it never touches the working tree.
+  - Anything else: shows the pinned `uv tool install ... @vX.Y.Z` command.
 - Windows packaging: `host/packaging/windows/` (`lumitron_app.py` entry, `lumitron.spec`, `lumitron.iss`).

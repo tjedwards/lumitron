@@ -181,7 +181,7 @@ ScrollView {
                 if (!Store.apiUp) return "Daemon offline";
                 if (!Store.hostUpdatesOn) return "Update checks start with the first signed release";
                 if (Store.hostChecking || hu.checking) return "Checking…";
-                if (hu.installing) return "Downloading update…";
+                if (hu.installing) return hu.kind === "uv-tool" ? "Installing update…" : "Downloading update…";
                 if (hu.scheduled && (!Store.hostUpdateVersion || hu.scheduled === Store.hostUpdateVersion))
                     return "v" + hu.scheduled + " installs the next time Lumitron starts";
                 if (Store.hostUpdateVersion) return "v" + Store.hostUpdateVersion + " available";

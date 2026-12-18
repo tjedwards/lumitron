@@ -120,6 +120,24 @@ class HostUpdateSourceTests(unittest.TestCase):
         self.assertEqual(asyncio.run(src.apply()).state, "restarting")
         self.assertEqual(restarted, [1])
 
+    def test_installed_but_cannot_restart(self):
+        src = HostUpdateSource(check_fn=lambda ch: _info(), clock=Clock(), on_restart=lambda: "not started by systemd",
+                               apply_fn=lambda info, user_confirmed: host_update.ApplyResult("restarting", info.version))
+        asyncio.run(src.check())
+        res = asyncio.run(src.apply())
+        self.assertEqual(res.state, "installed")
+        self.assertIn("restart Lumitron", res.message)
+        self.assertIn("not started by systemd", res.message)
+        self.assertFalse(src.status()["installing"])
+
+    def test_checkout_message_is_shown_as_is(self):
+        steps = host_update.checkout_steps("/src/lumitron")
+        src = HostUpdateSource(check_fn=lambda ch: _info(), clock=Clock(),
+                               apply_fn=lambda info, user_confirmed: host_update.ApplyResult(
+                                   "manual", info.version, message=steps))
+        asyncio.run(src.check())
+        self.assertEqual(asyncio.run(src.apply()).message, steps)
+
     def test_notification_action_shows_command_on_linux(self):
         n = FakeNotifier()
         with tempfile.TemporaryDirectory() as d:

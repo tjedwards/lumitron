@@ -41,6 +41,10 @@ class Env:
         return rl.sign_release(version, self.fw, self.installer, seed, om.public_key(seed).hex(),
                                os.path.join(self.rel, "v" + version), allow_unpinned=True, created="2026-12-10T00:00:00Z")
 
+    def sign_commit(self, version, commit):
+        return rl.sign_release(version, self.fw, self.installer, SEED, om.public_key(SEED).hex(),
+                               os.path.join(self.rel, "v" + version), allow_unpinned=True, commit=commit)
+
     def assemble(self, name="site"):
         out = os.path.join(self.root, name)
         return out, rl.assemble(self.rel, out, PUB)
@@ -191,7 +195,9 @@ class SignTests(unittest.TestCase):
         for n, b in self.e.fw.items():
             rl._write(os.path.join(fw, n), b)
         out = os.path.join(self.e.root, "out")
-        args = ["sign", "--version", "0.5.0-beta.1", "--fw", fw, "--installer", self.e.installer, "--out", out]
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        args = ["sign", "--version", "0.5.0-beta.1", "--commit", commit, "--fw", fw, "--installer", self.e.installer,
+                "--out", out]
         with mock.patch.dict(os.environ, {rl.SEED_ENV: SEED.hex()}), \
                 mock.patch.object(rl.bundle, "RELEASE_PUBLIC_KEY", PUB.hex()), \
                 mock.patch.object(hu, "RELEASE_PUBLIC_KEY", PUB.hex()), \
@@ -203,6 +209,14 @@ class SignTests(unittest.TestCase):
         for name in os.listdir(out):
             with open(os.path.join(out, name), "rb") as fh:
                 self.assertNotIn(SEED.hex().encode(), fh.read())
+        members = rl.read_feed_bundle(os.path.join(out, "lumitron-feed-0.5.0-beta.1.tar.gz"), "0.5.0-beta.1")
+        hm = hu.verify_feed(members["host-beta.json"], PUB.hex(), "beta")
+        self.assertEqual(hm["linux"], {"commit": commit})   # what a Linux uv tool install pins
+
+    def test_commit_must_be_full_hex(self):
+        for bad in ("abc123", "0123456789ABCDEF0123456789ABCDEF01234567", "v0.5.0", "0" * 39 + "\n"):
+            with self.subTest(bad=bad), self.assertRaises(rl.ReleaseError):
+                self.e.sign_commit("0.5.0", bad)
 
 
 class AssembleTests(unittest.TestCase):
