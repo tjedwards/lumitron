@@ -84,7 +84,7 @@ def describe_boot(diag: dict[str, Any]) -> str:
         # MicroPython reports a brownout as a power-on; RTC memory survives a dip but not a real power cut
         what = ("lost power briefly (likely a brownout: the supply dipped)" if prev_up is not None
                 else "powered on (or a brownout deep enough to clear its memory)")
-    elif cause in _CAUSE_TEXT:
+    elif isinstance(cause, str) and cause in _CAUSE_TEXT:
         what = _CAUSE_TEXT[cause]
     else:
         what = "reset cause unknown" if cause else "reset cause not reported"

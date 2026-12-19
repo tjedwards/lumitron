@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from lumitron_host.lumitron import (
+    DIAG_RETRY_S,
     LumitronClient,
     LumitronController,
     LumitronError,
@@ -64,6 +65,7 @@ class FakePanel(asyncio.DatagramProtocol):
         self.fail_scenes: set[str] = set()  # these are queued, then fail with scene_error
         self.catalog_extra: dict[str, dict] = {}  # extra catalogue fields per scene (max_brightness, ...)
         self.diag: dict | None = None   # the `diag` reply (lumitron_diag); None: older firmware ("unknown cmd")
+        self.diag_error: str | None = None  # `diag` answers {"ok": false, "error": this} (a transient failure)
         self._switch_at = 0.0
         self.transport: asyncio.DatagramTransport | None = None
         self.udp_port = 0
@@ -155,6 +157,8 @@ class FakePanel(asyncio.DatagramProtocol):
             elif req["name"] == "resume":
                 self.rail = "main"
             res["rail"] = self.rail
+        elif cmd == "diag" and self.diag_error:
+            res = {"ok": False, "error": self.diag_error}
         elif cmd == "diag" and self.diag is not None:
             res.update(self.diag)
         else:
@@ -213,6 +217,7 @@ class PureHelpers(unittest.TestCase):
         self.assertIn("reset cause not reported", describe_boot({"boot": boot(None)}))
         self.assertIn("reset cause unknown", describe_boot({"boot": boot("unknown")}))
         self.assertEqual(describe_boot({}), "booted: reset cause not reported")  # malformed: never raises
+        self.assertIn("reset cause unknown", describe_boot({"boot": {"cause": ["hard"]}}))  # unhashable cause
         self.assertIn("booted 3 d 2 h ago", describe_boot({"boot": None, "up_s": 266400}))
 
     def test_parse_pong(self) -> None:
@@ -590,6 +595,27 @@ class WithFakePanel(unittest.IsolatedAsyncioTestCase):
             await ctl._step(t + 11.1)  # then diag again
             self.assertEqual(len(self.panel.cmds("diag")), 2)
             self.assertEqual(ctl.diag["boot"]["why"], "crash OSError")
+            ctl._lost("test")  # no stale diag beside "online": false, and read again once found
+            self.assertIsNone(ctl.get_state()["diag"])
+        finally:
+            await ctl.stop()
+
+    async def test_diag_error_retried_later(self) -> None:
+        """A `diag` error other than "unknown cmd" is retried after DIAG_RETRY_S, not given up for the boot."""
+        self.panel.diag_error = "busy"
+        ctl = self.controller({"presence": "present", "screen_state": "off"})
+        try:
+            await self.found(ctl)
+            t = await self.settle(ctl, time.monotonic())
+            await ctl._step(t)
+            await ctl._step(t + 5.5)
+            self.assertEqual(len(self.panel.cmds("diag")), 1)
+            self.assertIsNone(ctl.diag)
+            self.panel.diag_error = None
+            self.panel.diag = {"boot": {"cause": "wdt"}, "temp_c": 40, "max_c": 41, "up_s": 90}
+            await ctl._step(t + DIAG_RETRY_S + 1)
+            self.assertEqual(len(self.panel.cmds("diag")), 2)
+            self.assertEqual(ctl.diag["max_c"], 41)
         finally:
             await ctl.stop()
 

@@ -466,6 +466,9 @@ class Updater:
         if not self._healthy and self._app_health() is None:
             self._healthy = True
             self._with_root(slotboot.healthy)
+            diag = getattr(self.coord, "diag", None)
+            if diag is not None:
+                diag.crash_cleared()
         if self.trial:
             why = self._health()
             if why is None:

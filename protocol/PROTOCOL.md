@@ -144,7 +144,7 @@ state reply has no room left under the UDP limit. The PC reads it once per `boot
 | key | type | meaning |
 |---|---|---|
 | `boot.cause` | str or null | `machine.reset_cause()`: `power` / `hard` / `wdt` / `soft` / `deepsleep` / `unknown`; null in the simulator |
-| `boot.why` | str or null | set when the firmware reset on purpose: `heap`, `update`, `trial`, or `crash <ExceptionType>` (the coordinator died; slotboot reset the board) |
+| `boot.why` | str or null | set when the firmware reset on purpose: `heap`, `update`, `trial`, `crash <ExceptionType>` (the coordinator died; slotboot reset the board), or plain `crash` (an early boot crash before the coordinator could say why, from slotboot's crash counter) |
 | `boot.prev_up_s`, `boot.prev_temp_c`, `boot.prev_max_c` | int or null | the previous boot's uptime, last and hottest chip temperature (C), saved to RTC memory every 30 s |
 | `temp_c`, `max_c` | int or null | chip temperature now and the hottest since this boot (`esp32.mcu_temperature()`, whole C) |
 | `up_s` | int | seconds since boot |

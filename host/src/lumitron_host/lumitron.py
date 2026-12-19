@@ -107,6 +107,8 @@ class LumitronController(LumitronApiMixin):
         self.caps: dict[str, bool | None] = {"scenes": None, "check_config": None}
         self.catalog: list[dict[str, Any]] | None = None
         self._catalog_key: tuple[Any, Any] | None = None
+        self.diag = None       # a new session (lost / switched / rebooted panel): read `diag` again
+        self._diag_boot = None
 
     def _warn_once(self, key: str, msg: str, *args: Any) -> None:
         if key not in self._logged:
@@ -364,9 +366,11 @@ class LumitronController(LumitronApiMixin):
             self.keeper.stale()
             self._next_poll = 0.0
             return
+        t0 = _elapsed_clock()
         if self.boot_id is not None and self._diag_boot != self.boot_id and not self._held("diag", now):
             await self._read_diag(host, now)
-        t0 = _elapsed_clock()
+            if self.suspended or self.host != host:
+                return
         for stage in (self._maybe_push, self._maybe_refresh_catalog, self._apply_intent,
                       self._lease_preview, self._drive_switch):
             await stage(host, now + (_elapsed_clock() - t0))
@@ -434,11 +438,15 @@ class LumitronController(LumitronApiMixin):
             return
         if self.host != host or self.boot_id != boot:
             return  # another panel or another boot by now: read it again for that one
-        self._diag_boot = boot
-        if not r.get("ok"):  # older firmware answers "unknown cmd"
-            self.diag = None
-            logger.debug("Lumitron diag unavailable: %s", r.get("error"))
+        if not r.get("ok"):
+            err = str(r.get("error", ""))
+            if "unknown cmd" in err:  # older firmware: don't ask again this boot
+                self._diag_boot = boot
+            else:
+                self._hold["diag"] = now + DIAG_RETRY_S
+            logger.debug("Lumitron diag unavailable: %s", err)
             return
+        self._diag_boot = boot
         self.diag = {k: r.get(k) for k in ("boot", "temp_c", "max_c", "up_s")}
         logger.info("Lumitron %s %s", self._device(), describe_boot(self.diag))
 

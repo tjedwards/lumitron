@@ -7,8 +7,12 @@ every reset but not a real power cut, and costs no flash wear):
 
   "why"    written just before the board resets on purpose: "heap", "update", "trial", or
            "crash <ExceptionType>" when the coordinator dies and slotboot's crash handler resets it
-  "crash"  slotboot's crash counter (frozen layer): > 0 after an early boot crash (the fallback for
-           a crash before the coordinator could write "why")
+  "crash"  slotboot's crash counter (frozen layer): incremented by an early boot crash (the fallback
+           for a crash before the coordinator could write "why"), cleared only once the app is healthy
+  "crash_seen"  the counter as the last boot that reached Diag found it (0 again once slotboot clears
+           it): a crash is reported only when the counter grew since, so a manual reset before the app
+           turned healthy is not mistaken for another crash. A crash that ends in a rollback is not
+           seen here (slotboot clears the counter for the fallback slot): the update event reports it.
   "diag"   [uptime_s, temp_c, max_c], written at boot and every SAVE_MS
 
 MicroPython reports a brownout as PWRON_RESET, exactly like a real power-on. RTC memory tells
@@ -74,8 +78,9 @@ def boot_info(rtc, cause):
     """The state reply's `boot` object, from the RTC JSON exactly as this boot found it."""
     why = rtc.get("why")
     why = why[:32] if isinstance(why, str) and why else None
-    crash = rtc.get("crash")
-    if why is None and cause == "hard" and isinstance(crash, int) and crash > 0:
+    crash = _int_or_none(rtc.get("crash")) or 0
+    seen = _int_or_none(rtc.get("crash_seen")) or 0
+    if why is None and cause == "hard" and crash > seen:
         why = "crash"
     d = rtc.get("diag")
     if not (isinstance(d, list) and len(d) == 3):
@@ -92,18 +97,20 @@ class Diag:
     def __init__(self, load, save, now_ms, cause=None, temp=read_temp):
         self._save = save
         self._temp = temp
-        self.boot = boot_info(load(), reset_cause() if cause is None else cause)
+        rtc = load()
+        self.boot = boot_info(rtc, reset_cause() if cause is None else cause)
         self.temp_c = self.max_c = None
+        self._up_s = 0    # whole seconds plus a ms remainder: stays a small int (a ms total passes 2**30 in 12 days)
         self._up_ms = 0
         self._last = now_ms
         self._saved = now_ms
         self._sample()
         # This boot's own record starts now (a reset before the first tick still leaves one); "why" is spent
-        save({"why": None, "diag": self._record()})
+        save({"why": None, "diag": self._record(), "crash_seen": _int_or_none(rtc.get("crash")) or 0})
 
     @property
     def up_s(self):
-        return self._up_ms // 1000
+        return self._up_s
 
     def _sample(self):
         t = self._temp()
@@ -120,7 +127,9 @@ class Diag:
         d = ticks_diff(now_ms, self._last)
         self._last = now_ms
         if d > 0:
-            self._up_ms += d
+            ms = self._up_ms + d
+            self._up_s += ms // 1000
+            self._up_ms = ms % 1000
         if ticks_diff(now_ms, self._saved) < SAVE_MS:
             return False
         self._saved = now_ms
@@ -128,9 +137,14 @@ class Diag:
         self._save({"diag": self._record()})
         return True
 
+    def crash_cleared(self):
+        """slotboot.healthy() just cleared its crash counter: the next early crash counts from 0."""
+        self._save({"crash_seen": 0})
+
     def mark_crash(self, e):
-        """The coordinator is dying of `e`: slotboot's crash handler resets the board next."""
-        self.mark_restart("crash " + type(e).__name__)
+        """The coordinator is dying of `e`: slotboot's crash handler resets the board next.
+        The stamped why names this crash; the counter it bumps (or clears) is no longer this boot's to track."""
+        self._save({"why": "crash " + type(e).__name__, "diag": self._record(), "crash_seen": 0})
 
     def mark_restart(self, why):
         """Just before a deliberate machine.reset(): the next boot reports `why`."""

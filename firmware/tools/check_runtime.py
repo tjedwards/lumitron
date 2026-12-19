@@ -3135,6 +3135,10 @@ def check_diag():
     check(ld.boot_info({"crash": 1}, "hard")["why"] == "crash"
           and ld.boot_info({"crash": 1}, "power")["why"] is None,
           "diag: slotboot's crash counter means crash only after a hard reset")
+    check(ld.boot_info({"crash": 1, "crash_seen": 1}, "hard")["why"] is None
+          and ld.boot_info({"crash": 2, "crash_seen": 1}, "hard")["why"] == "crash"
+          and ld.boot_info({"crash": True}, "hard")["why"] is None,
+          "diag: only a crash counter that grew since the last boot means a new crash (a manual reset is not one)")
     check(ld.boot_info({"diag": "junk", "why": 5}, "hard")["prev_up_s"] is None
           and ld.boot_info({"diag": [1, "x", True]}, "wdt")["prev_temp_c"] is None,
           "diag: malformed RTC values are dropped, never raise")
@@ -3170,9 +3174,29 @@ def check_diag():
         d.mark_crash(e)
     check(rtc["why"] == "crash MemoryError" and rtc["diag"][0] == 3 * ld.SAVE_MS // 1000,
           "diag: mark_crash stamps the exception type with the latest record")
+    check(rtc["crash_seen"] == 0, "diag: mark_crash hands the crash counter back to slotboot")
     nxt = ld.Diag(load, save, 0, cause="hard", temp=lambda: None)
     check(nxt.boot["why"] == "crash MemoryError" and nxt.boot["prev_max_c"] == 58 and nxt.temp_c is None,
           "diag: the next boot reports the crash and the previous boot's hottest temperature")
+
+    # An early crash before Diag ran bumps slotboot's counter; a reset before healthy() must not repeat it
+    rtc.clear()
+    rtc.update({"crash": 1, "crash_seen": 0})
+    b2 = ld.Diag(load, save, 0, cause="hard", temp=lambda: None)
+    check(b2.boot["why"] == "crash" and rtc["crash_seen"] == 1, "diag: an early boot crash is reported once and remembered")
+    b3 = ld.Diag(load, save, 0, cause="hard", temp=lambda: None)  # RST before the app turned healthy
+    check(b3.boot["why"] is None, "diag: a manual reset after a crash, before healthy(), is not another crash")
+    rtc["crash"] = 0  # slotboot.healthy()
+    b3.crash_cleared()
+    rtc["crash"] = 1  # the next boot crashes early again
+    check(ld.Diag(load, save, 0, cause="hard", temp=lambda: None).boot["why"] == "crash",
+          "diag: after healthy() clears the counter the next early crash is reported")
+
+    # Uptime is whole seconds plus a remainder (stays a small int on the board), across ticks_ms steps
+    u = ld.Diag(load, save, 0, cause="hard", temp=lambda: None)
+    for i in range(1, 2501):
+        u.tick(i * 7)
+    check(u.up_s == 17 and u._up_ms == 500, "diag: up_s counts whole seconds from 7 ms ticks")
 
 
 def check_protocol_fixtures():

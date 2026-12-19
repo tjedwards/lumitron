@@ -1335,7 +1335,10 @@ def main(config=None):
         stopped = True
         print("\n[coord] stopped")
     except BaseException as e:  # noqa: B036 -- slotboot resets the board next: tell the next boot why
-        coord.diag.mark_crash(e)
+        try:
+            coord.diag.mark_crash(e)
+        except Exception:  # noqa: S110 -- e.g. MemoryError with the heap exhausted: never mask the crash itself
+            pass
         raise
     finally:
         coord.out.blank()
