@@ -32,7 +32,7 @@ TOKEN_MASK = "********"
 PUSH_DEBOUNCE_S = 1.0
 OVERLAY_DEFAULTS: dict[str, dict[str, Any]] = {"clock": {"layout": "row"}}
 REPORTED_KEYS = (
-    "scene", "scene_seq", "pending", "scene_error", "selection", "config_hash",
+    "scene", "playing", "scene_seq", "pending", "scene_error", "selection", "config_hash",
     "boot_id", "dim", "rail", "led", "overlays", "clock", "time_valid", "orientation",
     "version", "channel", "update",
 )

@@ -103,6 +103,7 @@ import random
 import socket
 
 import lumitron_picture
+import scenes
 from lumitron_run import IS_MICROPYTHON, asyncio, frame_hash, sleep_ms, ticks_diff, ticks_ms
 
 PROTO = 1
@@ -262,10 +263,16 @@ class Control:
     def state(self):
         c = self.coord
         out = c.out
+        scene, pending = c.current, c.pending_scene()
+        if c.random_round and c.selection == scenes.RANDOM_SCENE:
+            # the PC confirms a switch by `scene` == its selection: report the selection, and the real one in `playing`
+            scene = scenes.RANDOM_SCENE
+            if pending is not None and not (c.pending is not None and c.pending.get("leased")):
+                pending = None
         st = {
-            "scene": c.current,
+            "scene": scene,
             "scene_seq": c.scene_seq,
-            "pending": c.pending_scene(),
+            "pending": pending,
             "scene_error": c.scene_error,
             "selection": {"scene": c.selection},
             "scenes": c.scene_names(),
@@ -286,6 +293,8 @@ class Control:
             "manual_dim": _r3(c.manual_dim),
             "picture": lumitron_picture.state(),
         }
+        if scene != c.current:
+            st["playing"] = c.current  # "random": the scene it is playing now (absent otherwise: UDP reply size)
         ota = c.ota
         st["version"] = ota.version if ota is not None else "dev"
         st["channel"] = ota.settings["channel"] if ota is not None else "stable"

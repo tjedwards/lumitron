@@ -70,6 +70,11 @@ Card {
                         text: "Active"; solid: true
                     }
                     Badge { visible: !insp.isOverlay && Store.switchingTo(insp.entry.name); text: "Switching…" }
+                    Badge {      // "random": the scene it is playing this round
+                        visible: !insp.isOverlay && insp.entry.name === "random" && Store.reported.scene === "random"
+                                 && typeof Store.reported.playing === "string" && Store.reported.playing !== ""
+                        text: visible ? "Now: " + Store.sceneTitle(Store.reported.playing) : ""
+                    }
                 }
             }
         }

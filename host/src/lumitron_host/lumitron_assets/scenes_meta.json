@@ -1989,6 +1989,23 @@
       }
     ]
   },
+  "random": {
+    "title": "Random",
+    "kind": "ambient",
+    "color": "#3c656b",
+    "options": [
+      {
+        "key": "duration",
+        "label": "Time per scene",
+        "type": "number",
+        "min": 5,
+        "max": 600,
+        "step": 5,
+        "unit": "s",
+        "default": 30
+      }
+    ]
+  },
   "blank": {
     "title": "Blank",
     "kind": "ambient",

@@ -296,6 +296,27 @@ def mean_color(img):
     return "#%02x%02x%02x" % tuple(int(round(sum(p[i] for p in px) / n)) for i in range(3))
 
 
+RANDOM_MIX = ("fire", "aquarium", "forest", "tetris", "skycolor")
+
+
+def random_collage(out_dir):
+    """Thumbnail for "random" (no module of its own): diagonal bands cut from other scenes' thumbnails."""
+    from PIL import Image
+    srcs = []
+    for n in RANDOM_MIX:
+        try:
+            with Image.open(os.path.join(out_dir, n + ".png")) as im:
+                srcs.append(im.convert("RGB").copy())
+        except OSError:
+            pass
+    if not srcs:
+        raise SystemExit("random: render %s first" % ", ".join(RANDOM_MIX))
+    cols, rows = srcs[0].size
+    span = cols + rows
+    return [[srcs[min(len(srcs) - 1, (x + y) * len(srcs) // span)].getpixel((x, y)) for x in range(cols)]
+            for y in range(rows)]
+
+
 def write_png(img, path, scale=1):
     from PIL import Image
     rows, cols = len(img), len(img[0])
@@ -326,8 +347,12 @@ def main():
     except (OSError, ValueError):
         meta = {}
     _pin_clock()
+    names.sort(key=lambda n: n == "random")  # its collage reuses the other thumbnails
     for name in names:
-        img, raw = render_scene(name, a.seconds, a.seed)
+        if name == "random":
+            img, raw = random_collage(a.out), False
+        else:
+            img, raw = render_scene(name, a.seconds, a.seed)
         write_png(img, os.path.join(a.out, name + ".png"))
         if a.scale > 1:
             write_png(img, os.path.join(a.out, "%s@%dx.png" % (name, a.scale)), a.scale)

@@ -289,6 +289,8 @@ class Coordinator:
         self.switch_to = None      # set by commands: fade out the current scene now
         self.pending = None        # leased (or parameterized) entry to play next
         self.selection = scenes.DEFAULT_SCENE
+        self.random_round = False  # the scene playing (or about to) was picked by the "random" selection
+        self._random_last = None   # its last pick: the next round picks another
         self.current = None
         self.current_entry = None
         self.current_ctx = None
@@ -774,16 +776,42 @@ class Coordinator:
             return False
         return True
 
+    def _random_entry(self, now):
+        """One round of the "random" selection: another playable scene from scenes.random_pool(), played for the
+        random scene's `duration` param. Not a lease: commands and config pushes treat it as the selection."""
+        pool = [n for n in scenes.random_pool()
+                if n != self._random_last and self._playable({"scene": n}, now)]
+        if not pool:
+            return None
+        import random
+        name = pool[random.getrandbits(16) % len(pool)]
+        dur = (self.scene_params.get(scenes.RANDOM_SCENE) or {}).get("duration", scenes.RANDOM_DEFAULT_S)
+        if not isinstance(dur, (int, float)) or isinstance(dur, bool):
+            dur = scenes.RANDOM_DEFAULT_S
+        e = make_entry(name, max(5.0, min(3600.0, float(dur))), self.scene_params.get(name))
+        e["leased"] = False
+        e["random"] = True
+        self._random_last = name
+        return e
+
     def _next_entry(self):
         now = ticks_ms()
         if self.pending is not None:
             e = self.pending
             self.pending = None
-            if self._playable(e, now):
+            if e["scene"] == scenes.RANDOM_SCENE:
+                e = self._random_entry(now)
+            if e is not None and self._playable(e, now):
+                self.random_round = bool(e.get("random"))
                 return e
-        e = make_entry(self.selection, params=self.scene_params.get(self.selection))
+        if self.selection == scenes.RANDOM_SCENE:
+            e = self._random_entry(now)
+        else:
+            e = make_entry(self.selection, params=self.scene_params.get(self.selection))
         if e is not None and self._playable(e, now):
+            self.random_round = bool(e.get("random"))
             return e
+        self.random_round = False
         # Selected scene is failing: fall back to blank instead of idling or reboot looping
         fb = make_entry("blank")
         if fb is not None and self._playable(fb, now):
@@ -896,7 +924,7 @@ class Coordinator:
         self.current_ctx = ctx
         self.plays += 1
         dur_s = entry.get("for_s")
-        tag = "lease %ds" % int(dur_s) if dur_s is not None else "forever"
+        tag = ("random %ds" if entry.get("random") else "lease %ds") % int(dur_s) if dur_s is not None else "forever"
         print("[coord] > %s (%s, loaded in %d ms%s)" % (
             name, tag, ticks_diff(ticks_ms(), t_load),
             (", %d KB" % ((free0 - gc.mem_free()) // 1024)) if IS_MICROPYTHON else ""))

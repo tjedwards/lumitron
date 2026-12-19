@@ -63,7 +63,8 @@ class ProtocolFixtureTests(unittest.TestCase):
     def test_state_has_every_key_the_host_reads(self):
         cases = {c["name"]: c for c in _load("udp_5007.json")["cases"]}
         for name in ("state", "hello"):
-            missing = set(REPORTED_KEYS) - set(cases[name]["reply"])
+            # `playing` is sent only while the "random" selection plays (PROTOCOL.md 4.1)
+            missing = set(REPORTED_KEYS) - set(cases[name]["reply"]) - {"playing"}
             self.assertFalse(missing, f"{name} reply lacks {sorted(missing)}")
 
     def test_replies_have_the_other_keys_the_host_reads(self):

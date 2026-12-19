@@ -758,6 +758,15 @@ SCENES = {
             },
         ],
     },
+    # Cycles through the other scenes, one per round (lumitron_coord picks them; random_pool() below). Never run as a
+    # module itself: the coordinator always resolves it to a real scene, so module/max_brightness are placeholders.
+    "random": {
+        "module": "scenes", "params": {}, "title": "Random", "kind": "ambient",
+        "max_brightness": 0.0, "hdr": False, "needs_pc": False,
+        "options": [
+            {"key": "duration", "label": "Time per scene", "type": "number", "min": 5, "max": 600, "step": 5, "unit": "s", "default": 30},
+        ],
+    },
     "blank": {
         "module": "scenes", "params": {}, "title": "Blank", "kind": "ambient",
         "max_brightness": 0.0, "hdr": False, "needs_pc": False,
@@ -770,6 +779,15 @@ SCENES = {
 }
 
 DEFAULT_SCENE = "forest"
+RANDOM_SCENE = "random"
+RANDOM_DEFAULT_S = 30
+
+
+def random_pool():
+    """Scenes "random" cycles through: every ambient and clock scene but blank and itself. Live scenes (screen
+    mirror, mouse) need the PC streaming to them, and notify scenes are never selectable."""
+    return [n for n, e in SCENES.items()
+            if e.get("kind") in ("ambient", "clock") and n not in ("blank", RANDOM_SCENE)]
 
 # Built-in "blank" scene (module == "scenes"): black frames through Output so overlays still draw.
 TITLE = "BLANK"

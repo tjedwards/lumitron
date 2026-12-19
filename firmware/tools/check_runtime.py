@@ -1798,6 +1798,60 @@ def _coord_1a(config=None):
     return lumitron_coord.Coordinator(cfg)
 
 
+def check_random_scene():
+    """"random": one pool scene per round for its duration, never a lease; the state reports the selection."""
+    import lumitron_control
+    import scenes
+    from lumitron_run import ticks_ms
+
+    pool = scenes.random_pool()
+    check("random" in scenes.SCENES and not ({"screen", "mouse", "blank", "picture", "random"} & set(pool))
+          and {"fire", "clock", "forest"} <= set(pool),
+          "random: pool skips live, blank, notify and itself (%d scenes)" % len(pool))
+    opt = scenes.SCENES["random"]["options"][0]
+    check(opt["key"] == "duration" and opt["default"] == scenes.RANDOM_DEFAULT_S == 30,
+          "random: duration option defaults to 30 s")
+    c = _coord_1a({"selection": {"scene": "random"},
+                   "scenes": {"random": {"params": {"duration": 12}}, "fire": {"params": {"palette": "blue"}}}})
+    picks = []
+    for _ in range(40):
+        e = c._next_entry()
+        picks.append(e["scene"])
+        ok = (e["scene"] in pool and e.get("random") and not e["leased"] and e["for_s"] == 12.0
+              and c.random_round)
+        if not ok:
+            break
+    check(ok and all(a != b for a, b in zip(picks, picks[1:])) and len(set(picks)) > 3,
+          "random: 12 s rounds from the pool, never the same twice in a row (%d different)" % len(set(picks)))
+    c._random_last = None
+    while c._next_entry()["scene"] != "fire":
+        pass
+    check(c._random_last == "fire" and c._next_entry()["scene"] != "fire", "random: remembers its last pick")
+    fire = None
+    for _ in range(200):
+        fire = c._next_entry()
+        if fire["scene"] == "fire":
+            break
+    check(fire["params"].get("palette") == "blue", "random: a picked scene keeps its own params")
+    for n in pool:
+        if n != "tetris":
+            c.failed_until[n] = ticks_ms() + 60000
+    c._random_last = None
+    check(c._next_entry()["scene"] == "tetris", "random: failing scenes are skipped")
+    c.failed_until = {}
+    c.current, c.current_entry = "tetris", {"scene": "tetris", "random": True, "leased": False}
+    st = lumitron_control.Control(c).state()
+    check(st["scene"] == "random" and st["playing"] == "tetris" and st["selection"] == {"scene": "random"},
+          "random: state reports scene random, playing tetris")
+    c.request_scene("fire", for_s=5)
+    lease = c._next_entry()
+    check(lease["scene"] == "fire" and lease["leased"] and not c.random_round,
+          "random: a lease still plays over it")
+    c.selection = "forest"
+    e = c._next_entry()
+    check(e["scene"] == "forest" and not c.random_round and e["for_s"] is None, "random: leaving it plays forever")
+
+
 def check_dim_and_state():
     """Replace-mode dim (manual / lease), cap mode rejected, state reply shape."""
     import lumitron_control
@@ -3232,6 +3286,7 @@ if __name__ == "__main__":
     check_coordinator()
     check_time()
     check_scene_catalog()
+    check_random_scene()
     check_brightness_model()
     check_global_master()
     check_blank_scene()

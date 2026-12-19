@@ -107,7 +107,8 @@ Returned by `hello` and `state`. The host reads at least the keys in `host/src/l
 
 | key | type | meaning |
 |---|---|---|
-| `scene` | str or null | running scene |
+| `scene` | str or null | running scene; `"random"` while the random selection plays one of its rounds |
+| `playing` | str, optional | only while `scene` is `"random"`: the scene that round is playing |
 | `scene_seq` | int | +1 when a newly switched-to scene presents its first frame |
 | `pending` | str or null | scene being switched to |
 | `scene_error` | `{scene, error}` or null | last failed switch/crash; cleared by the next successful switch |
