@@ -327,8 +327,10 @@ Checked before every install (a check alone needs only Wi-Fi):
 
 **No-change releases:** a newer, verified, ABI-compatible manifest whose `entry` and file list (path, size and
 `sha256` of every file) equal the active slot's manifest is not installed: the check reports `state: idle`,
-`available: null`, and the panel keeps reporting its installed `version`. The next release that changes a file
-installs normally.
+`available: null`. Instead the panel takes its version tag: it writes the verified signed manifest over the
+active slot's `manifest.json` (temp file + rename) and reports the new `version` at once, with no download, slot
+flip or restart. Like every flash write this is skipped on the USB rail (the panel keeps its old `version` until a
+check on main power). The next release that changes a file installs normally.
 
 When a gate blocks an install after a newer verified version is found, `update.state` stays `available`, `available`
 holds the version, and `reason` holds the machine-readable gate name (`rail usb`, `no time`, `user present`,

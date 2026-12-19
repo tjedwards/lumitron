@@ -598,15 +598,51 @@ class TestUpdater(Base):
     def test_same_files_newer_version_installs_nothing(self):
         b = self.migrated("0.4.0")
         b.publish("0.4.1", files=files_for("0.4.0"))  # a release that changed only the PC app
+        def slot_files():
+            out = {}
+            for p in os.listdir(b.root + "slot_a"):
+                if p != "manifest.json":
+                    with open(b.root + "slot_a/" + p, "rb") as f:
+                        out[p] = f.read()
+            return out
+
+        before = slot_files()
+        st0 = b.state()
+        fetched = []
+        orig = b.http
+        b.http = lambda url: (fetched.append(url.rsplit("/", 1)[1]), orig(url))[1]
         up = b.updater()
         up.request("install")
         run_jobs(up)  # no SimReset: no slot flip, no restart
         self.assertEqual((up.state, up.available, up.reason), ("idle", None, None))
-        self.assertEqual(b.state()["active"], "a")
+        self.assertEqual(b.state(), st0)  # slot.json untouched
         self.assertFalse(os.path.exists(b.root + "slot_b/manifest.json"))
+        # ...but it takes the new version tag: reported now, and after a restart, with the same files
+        self.assertEqual(up.version, "0.4.1")  # what `state` reports as `version`
+        self.assertEqual(fetched, ["firmware.json"])  # the feed only: no file downloaded
+        self.assertEqual(slot_files(), before)
+        self.assertFalse(os.path.exists(b.root + "slot_a/manifest.json.tmp"))
+        self.assertEqual(slotboot.slot_manifest("a")["version"], "0.4.1")
+        self.assertEqual(b.boot(), "ran")
+        self.assertEqual(b.updater().version, "0.4.1")
+        b.http = orig
         b.publish("0.4.2")  # real changes still install
         up2, res = self.update_to(b, "0.4.2")
         self.assertEqual(res, "reset")
+
+    def test_same_files_on_usb_keeps_the_old_tag(self):
+        b = self.migrated("0.4.0")
+        b.publish("0.4.1", files=files_for("0.4.0"))
+        b.rail = "usb"  # no flash writes on USB power
+        up = b.updater()
+        up.request("check")
+        run_jobs(up)
+        self.assertEqual((up.state, up.available, up.version), ("idle", None, "0.4.0"))
+        self.assertEqual(slotboot.slot_manifest("a")["version"], "0.4.0")
+        b.rail = "main"  # the next check on main power takes it
+        up.request("check")
+        run_jobs(up)
+        self.assertEqual(up.version, "0.4.1")
 
     def test_not_newer_does_nothing(self):
         b = self.migrated("0.4.1")

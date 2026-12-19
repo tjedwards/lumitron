@@ -591,14 +591,39 @@ class Updater:
             raise Fail("abi")
         self.abi_blocked = None
         if self._same_files(m):
-            # a release that changed only the PC app: installing it would flip slots and restart for nothing
+            # a release that changed only the PC app: installing it would flip slots and restart for nothing.
+            # Take its version tag instead, so the panel reports the latest release rather than an older one
             self.state, self.available = "idle", None
-            print("[ota] %s has the same files as %s: nothing to install" % (v, self.version))
+            self._adopt(raw, v)
             return None, None
         self.available = v
         self.state = "available"
         print("[ota] %s available (running %s)" % (v, self.version))
         return raw, m
+
+    def _adopt(self, raw, v):
+        """Same-files release `v`: write its verified signed manifest over the active slot's (written to a
+        temp file, then renamed), so the panel runs and reports `v`. Only the version tag changes: no download,
+        slot flip or restart. Skipped on the USB rail like any flash write (the next check retries)."""
+        p = self.coord.power
+        p.poll()
+        if p.rail != "main" and not self._usb_ok:
+            print("[ota] %s has the same files as %s: version kept (USB power)" % (v, self.version))
+            return
+        st = self._slots()
+        if not st:
+            return
+        d = self.root + "slot_" + st["active"]
+        try:
+            tmp = d + "/manifest.json.tmp"
+            with open(tmp, "wb") as fo:
+                fo.write(raw)
+            os.rename(tmp, d + "/manifest.json")
+        except Exception as e:  # the old tag stays: still runs, the next check retries
+            print("[ota] could not take version %s: %r" % (v, e))
+            return
+        print("[ota] %s has the same files as %s: now %s (nothing to install)" % (v, self.version, v))
+        self.version = v
 
     def _same_files(self, m):
         """True if every file of manifest `m` (path, size, sha256) and its entry match the active slot's."""
