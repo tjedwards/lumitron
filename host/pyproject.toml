@@ -1,6 +1,6 @@
 [project]
 name = "lumitron"
-version = "0.5.1b5"
+version = "0.5.1b6"
 description = "Lumitron PC companion: LED panel control daemon, CLI and desktop integration (KDE Plasma, optional LG webOS TV)"
 readme = "README.md"
 license = "MIT"
