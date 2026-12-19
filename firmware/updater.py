@@ -226,6 +226,7 @@ class Updater:
         self._away_day = None            # day of the last away-triggered daily check (at most one a day)
         self._auto_min = WINDOW_START_MIN + random.getrandbits(8) % CHECK_SPREAD_MIN
         self._install_attempt = None     # (day, version) of last auto-install attempt (at most 1/version/day)
+        self._usb_ok = False             # this manual install may run on the USB rail (the user is at the PC)
         self.key, self.key_name = self._load_key()
         st = self._slots()
         self.slot = st["active"] if st else None
@@ -355,7 +356,7 @@ class Updater:
             raise ValueError("on trial")
         if self.busy:  # a resent request (same id) or a second click: report progress, start nothing
             return self.status()
-        self._start(action, True)
+        self._start(action, True, action == "install" and bool((req or {}).get("usb_ok")))
         return self.status()
 
     def set_settings(self, req):
@@ -395,19 +396,22 @@ class Updater:
                 self.state, self.reason = "idle", None
         return self.status()
 
-    def _start(self, action, manual):
+    def _start(self, action, manual, usb_ok=False):
         self.busy = True
         self.state, self.reason = "checking", None
+        self._usb_ok = bool(manual and usb_ok)
 
         async def job():
             try:
                 await self.check_and_install(action == "install", manual)
             finally:
                 self.busy = False
+                self._usb_ok = False
         try:
             self.coord.request_maintenance(job)
         except Exception:
             self.busy = False
+            self._usb_ok = False
             self.state = "idle"
             raise
 
@@ -593,7 +597,7 @@ class Updater:
         if not lumitron_time.time_valid():
             return "no time"
         self.coord.power.poll()  # the check took seconds: the PC may have gone to sleep meanwhile
-        if self.coord.power.rail != "main":
+        if self.coord.power.rail != "main" and not (manual and self._usb_ok):
             return "rail usb"
         if not manual:
             away = self.host_away()
@@ -650,7 +654,7 @@ class Updater:
                 fo.write(raw)
             os.rename(tmp, d + "/manifest.json")
         except BaseException:
-            if self.coord.power.rail == "main":  # no flash writes on USB standby power; the next install wipes
+            if self.coord.power.rail == "main" or self._usb_ok:  # no flash writes on USB standby power; the next install wipes
                 self._wipe(d)
             raise
         st = self._slots()
@@ -666,10 +670,11 @@ class Updater:
         self._do_reset()
 
     def _rail_ok(self):
-        """The PC can go to sleep mid-download: stop writing flash on the USB rail."""
+        """The PC can go to sleep mid-download: stop writing flash on the USB rail (unless the user asked for a
+        manual install on USB power: `usb_ok`, OTA.md section 6.2)."""
         p = self.coord.power
         p.poll()
-        if p.rail != "main":
+        if p.rail != "main" and not self._usb_ok:
             raise Fail("rail usb")
 
     def _do_reset(self):

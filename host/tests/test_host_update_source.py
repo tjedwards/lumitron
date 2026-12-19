@@ -48,6 +48,24 @@ class HostUpdateSourceTests(unittest.TestCase):
         asyncio.run(src.check("stable"))
         self.assertEqual(calls, ["beta", "beta"])
 
+    def test_beta_build_follows_the_beta_feed(self):
+        calls = []
+
+        def check(ch):
+            calls.append(ch)
+            return None
+
+        cur = ["0.5.1-beta.1"]
+        src = HostUpdateSource(get_channel=lambda: "stable", check_fn=check, current_fn=lambda: cur[0])
+        asyncio.run(src.check())
+        self.assertEqual((calls, src.status()["channel"]), (["beta"], "beta"))  # newer betas and the stable release
+        cur[0] = "0.5.1"   # after installing the stable release: back on the configured channel
+        self.assertEqual(src.channel(), "stable")
+        cur[0] = None      # unknown version: the configured channel
+        self.assertEqual(src.channel(), "stable")
+        beta_cfg = HostUpdateSource(get_channel=lambda: "beta", check_fn=check, current_fn=lambda: "0.5.1")
+        self.assertEqual(beta_cfg.channel(), "beta")
+
     def test_check_now_skips_the_daily_wait_and_reports_status(self):
         calls, clock = [], Clock()
 

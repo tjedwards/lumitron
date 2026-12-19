@@ -187,7 +187,7 @@ class FakeHostSource:
 
 class HumanReasonTests(unittest.TestCase):
     def test_known_gate_and_failure_reasons(self) -> None:
-        self.assertEqual(human_reason("rail usb"), "Panel is on USB power")
+        self.assertEqual(human_reason("rail usb"), "The panel's main power (its Molex cable) isn't connected, so it can't update")
         self.assertEqual(human_reason("no time"), "Panel clock not set yet")
         self.assertEqual(human_reason("bad signature"), "Update signature could not be verified")
         self.assertEqual(human_reason("no wifi"), "Panel has no Wi-Fi connection")
@@ -212,7 +212,7 @@ class HumanReasonTests(unittest.TestCase):
         self.assertEqual(view["available"], "0.4.1")
         self.assertEqual(view["current"], "0.4.0")
         self.assertEqual(view["reason"], "rail usb")
-        self.assertEqual(view["reason_text"], "Panel is on USB power")
+        self.assertEqual(view["reason_text"], "The panel's main power (its Molex cable) isn't connected, so it can't update")
         self.assertEqual(panel_update_view({})["state"], "unknown")
 
 
@@ -284,7 +284,7 @@ class UpdateNotifierTests(unittest.IsolatedAsyncioTestCase):
         await notifier.poll_once("beta")
         await rec.sent[0]["on_action"](ACTION_UPDATE_NOW)
         self.assertEqual(len(rec.sent), 2)
-        self.assertIn("Panel is on USB power", rec.sent[1]["body"])
+        self.assertIn("The panel's main power (its Molex cable) isn't connected, so it can't update", rec.sent[1]["body"])
 
     async def test_panel_source_tcp_apply_gate_reason_and_udp_fallback(self) -> None:
         panel = FakeUpdatePanel()
@@ -316,8 +316,12 @@ class UpdateNotifierTests(unittest.IsolatedAsyncioTestCase):
             res = await src.apply()
             self.assertFalse(res.ok)
             self.assertEqual(res.reason, "rail usb")
-            self.assertEqual(res.message, "Panel is on USB power")
+            self.assertEqual(res.message, "The panel's main power (its Molex cable) isn't connected, so it can't update")
             self.assertEqual(panel.tcp_log[-1], {"cmd": "update", "action": "install"})
+
+            # The user's "Update on USB power" override is sent as usb_ok
+            await src.apply(usb_ok=True)
+            self.assertEqual(panel.tcp_log[-1], {"cmd": "update", "action": "install", "usb_ok": True})
 
             # Successful TCP install
             panel.update_reply_override = None
@@ -376,7 +380,7 @@ class UpdateNotifierTests(unittest.IsolatedAsyncioTestCase):
             await notifier.poll_once("beta")
             self.assertEqual(len(rec.sent), 2)
             self.assertEqual(rec.sent[1]["title"], "Lumitron update could not start")
-            self.assertEqual(rec.sent[1]["body"], "Panel is on USB power")
+            self.assertEqual(rec.sent[1]["body"], "The panel's main power (its Molex cable) isn't connected, so it can't update")
             self.assertFalse(notifier.last_apply["panel"].ok)
             self.assertEqual(notifier.last_apply["panel"].reason, "rail usb")
 
@@ -676,7 +680,7 @@ class NotifierActionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(ok_bus.handlers), 1)
 
             # Action-less Lumitron notification uses app_name "Lumitron"; LG C6 alert keeps "LG C6"
-            await fn.notify("Lumitron update could not start", "Panel is on USB power")
+            await fn.notify("Lumitron update could not start", "The panel's main power (its Molex cable) isn't connected, so it can't update")
             await fn.notify("LG C6 Alert", "hello")
             notify_calls = [m for m in ok_bus.calls if m.member == "Notify"]
             self.assertEqual(notify_calls[-2].body[0], "Lumitron")
@@ -909,11 +913,11 @@ class AwayAndHttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(code, 200)
             self.assertEqual(upd["state"], "available")
             self.assertEqual(upd["available"], "0.4.1")
-            self.assertEqual(upd["reason_text"], "Panel is on USB power")
+            self.assertEqual(upd["reason_text"], "The panel's main power (its Molex cable) isn't connected, so it can't update")
 
             code, st = await http("GET", "/lumitron/state")
             self.assertEqual(code, 200)
-            self.assertEqual(st["update"]["reason_text"], "Panel is on USB power")
+            self.assertEqual(st["update"]["reason_text"], "The panel's main power (its Molex cable) isn't connected, so it can't update")
             self.assertEqual(st["reported"]["update"]["available"], "0.4.1")
 
             code, res = await http("POST", "/lumitron/update", {"action": "install"})

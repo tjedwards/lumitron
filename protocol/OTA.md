@@ -304,7 +304,7 @@ shipped it.
 - **Manual "Check now" / "Update now"**: the UDP or TCP `update` command (section 11): `check` (fetch + verify +
   report) or `install` (check, then install if newer). Manual skips the away/time window and the
   `notify`/`off`/`hold` settings, not the safety gates (`time_valid`, `rail == "main"`, signature, ABI, `min_boot`,
-  space).
+  space). The one exception: an `install` with `usb_ok: true` skips the rail gate (section 6.2).
 
 ### 6.2 Gates
 
@@ -312,7 +312,12 @@ Checked before every install (a check alone needs only Wi-Fi):
 
 1. `time_valid()` (NTP set), reason `no time`; a manual `update check` doesn't need it;
 2. power rail == `main`, never `usb` (reason `rail usb`; brownout risk on USB standby power while writing flash with
-   Wi-Fi on). Re-checked (`power.poll()`) before every file and before the flip: the PC may sleep mid-download;
+   Wi-Fi on). Re-checked (`power.poll()`) before every file and before the flip: the PC may sleep mid-download.
+   **Override:** a manual `install` with `usb_ok: true` skips this gate (and the re-checks) for that one install.
+   The PC app sends it only after the user confirms "Update on USB power" and is warned to keep the PC on and
+   awake: a user clicking in the app means the PC is running, so the USB header gives full (not standby) power and
+   the LEDs are blank while installing. A power cut mid-install leaves the active slot untouched (section 6.3).
+   Automatic installs never use it;
 3. for automatic installs only: host reports `away: true` within the last 5 min, **or** (when no fresh away report
    exists) local time is inside 03:00-05:00. Blocked with `user present` when the host freshly reports `away: false`,
    or `outside window` when no fresh report exists outside 03:00-05:00;
@@ -474,7 +479,7 @@ New UDP 5007 and TCP 5008 command (identical validation, idempotence and reply s
 
 | transport / cmd | args | reply extras | effect |
 |---|---|---|---|
-| UDP `update` / TCP `update` | `action`: `check` / `install` / `dismiss` / `settings`; for `settings`: `auto?`, `channel?` | `update` | `check`: fetch + verify + report (runs in the background; poll `state`). `install`: the same, then install if newer and the gates pass (manual "Update now"; clears `hold`). `dismiss`: clear `event` (stops the `rolled_back` LED) and a `failed` state. `settings`: save `auto_update` / `channel` into `device.json` (the manager's per-panel setting). While a check runs, `check`/`install` just return the status (idempotent for a resent `id` or repeated click). On trial: `"on trial"`; disabled: `"updates disabled: <reason>"`. TCP `update` was added under proto 1: older firmware answers `"unknown cmd"` (the host falls back to UDP `update`). |
+| UDP `update` / TCP `update` | `action`: `check` / `install` / `dismiss` / `settings`; for `settings`: `auto?`, `channel?`; for `install`: `usb_ok?` (bool) | `update` | `check`: fetch + verify + report (runs in the background; poll `state`). `install`: the same, then install if newer and the gates pass (manual "Update now"; clears `hold`; `usb_ok: true` skips the rail gate, section 6.2; older firmware ignores it and still answers `rail usb`). `dismiss`: clear `event` (stops the `rolled_back` LED) and a `failed` state. `settings`: save `auto_update` / `channel` into `device.json` (the manager's per-panel setting). While a check runs, `check`/`install` just return the status (idempotent for a resent `id` or repeated click). On trial: `"on trial"`; disabled: `"updates disabled: <reason>"`. TCP `update` was added under proto 1: older firmware answers `"unknown cmd"` (the host falls back to UDP `update`). |
 
 Optional away report on UDP `state` (and `hello`):
 

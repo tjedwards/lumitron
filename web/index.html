@@ -31,8 +31,11 @@
 
 <section id="panel">
 <h2>The panel</h2>
-<p>The panel is built into your PC and gets its power from it, so it lights up when the PC is on. It plays its
-animated scenes (forest, desert, fire, aquarium, a big clock and more) by itself, with or without the app.</p>
+<p>The panel is built into your PC and gets its power from it. It plays its animated scenes (forest, desert,
+fire, aquarium, a big clock and more) by itself, with or without the app.</p>
+<p>It has two power sources: the PC's power supply (a Molex cable) for full brightness while the PC is on, and a
+USB header on the motherboard. Most motherboards keep USB power on while the PC is asleep or shut down (but
+still plugged in and switched on at the wall), so the panel keeps going in a dimmer low-power mode then.</p>
 <p>Connect it to your Wi-Fi once (below) and it also:</p>
 <ul>
   <li>shows the right time on its clock</li>
@@ -70,15 +73,34 @@ firewall</i> → tick Lumitron under <i>Private</i>.</p>
 
 <section id="connect">
 <h2>Connect the panel</h2>
-<p>Done once, over the panel's USB cable. It should already be plugged into the PC; it must be a data cable,
-not a charge-only one.</p>
+<h3>Plug it in</h3>
+<p>With the PC shut down and switched off at the wall, connect both of the panel's cables inside the PC:</p>
+<ol>
+  <li><b>USB:</b> the panel's USB lead goes on a spare <b>USB 2.0 header</b> on the motherboard (a 9-pin header,
+    usually labelled <i>USB</i> or <i>F_USB</i>; your motherboard manual shows where). It runs the panel's
+    controller and is how the app talks to it, even without Wi-Fi. A header is best: it's inside the case, and it
+    keeps the panel going in low-power mode while the PC is off. (A USB port on the PC also works, with a 9-pin to
+    USB-A adapter, but it's often switched off with the PC.)</li>
+  <li><b>Molex power:</b> a 4-pin Molex plug from the PC's power supply goes on the panel's power lead. It powers
+    the LEDs at full brightness, and the panel only updates itself while it has it. It only has power while the PC
+    is on.</li>
+</ol>
+<p class="hint">Without the Molex cable the panel still works, dimmed, on USB power alone, but it won't update by
+itself. Without the USB lead it stays dark: the Molex cable doesn't power the controller.</p>
+
+<h3>Set up Wi-Fi and pair the app</h3>
+<p>Done once, over the USB lead, with the PC on.</p>
 <ol>
   <li>Start Lumitron. The first time, its window opens with <b>Set up panel over USB</b>. (Closed it? Click the
-    Lumitron icon in the taskbar tray, then <b>Pair over USB…</b> in the yellow bar.)</li>
-  <li>Pick the port marked <i>Lumitron</i> and click <b>Connect</b>.</li>
-  <li>Choose your home Wi-Fi and type its password. Only <b>2.4 GHz</b> networks work; most home routers offer one.</li>
+    Lumitron icon in the taskbar tray, then <b>Pair over USB…</b> in the yellow bar at the top of the window.)</li>
+  <li>Pick the port marked <i>Lumitron</i> and click <b>Connect</b>. The panel's lights pause while it's being set
+    up.</li>
+  <li>Already on your Wi-Fi? Leave <b>Keep the panel's Wi-Fi</b> on. Otherwise turn it off, pick your home network
+    and type its password. Only <b>2.4 GHz</b> networks work; most home routers offer one.</li>
+  <li>Check the <b>Timezone</b> (hours from UTC in standard time, e.g. <code>-5</code>) and <b>US daylight
+    saving</b>, so the clock shows your local time.</li>
   <li>Click <b>Save and restart panel</b>. The panel goes dark for a few seconds; the window says <b>Done</b> when
-    the app has found it.</li>
+    the app has found it on the network.</li>
 </ol>
 <p class="hint">The PC and the panel must be on the same home network. New PC, or the app says <i>Not paired with
 this panel</i>? Do these steps again.</p>
@@ -111,8 +133,10 @@ shows so you can share it back.</p>
 <section id="updates">
 <h2>Updates</h2>
 <ul>
-  <li><b>The panel</b> updates itself while you're away (PC locked or idle) or overnight. Its lights go dark for
-    a few minutes while it does.</li>
+  <li><b>The panel</b> updates itself while you're away (PC locked or idle) or overnight, as long as the PC is on
+    and the panel has its Molex power. Its lights go dark for a few minutes while it does.</li>
+  <li>Molex cable not connected? The app says so instead of updating. Plug it in, or click <b>Update on USB
+    power…</b> and keep the PC on and awake until the panel lights up again.</li>
   <li><b>The app</b> checks once a day and asks first: <b>Install now</b> (it closes and reopens in a few seconds)
     or <b>Install at next start</b>. It never installs anything without your click.</li>
   <li>Updates only come from this project's GitHub releases and are signature-checked before they run.</li>
@@ -128,6 +152,10 @@ shows so you can share it back.</p>
   <li><b>App can't find the panel:</b> check the PC is on your home network (not a guest network), then do
     <a href="#connect">Connect the panel</a> again.</li>
   <li><b>Clock shows no time:</b> the panel isn't on Wi-Fi yet; see <a href="#connect">Connect the panel</a>.</li>
+  <li><b>Panel dim and never updates:</b> its Molex power cable isn't connected; see
+    <a href="#connect">Connect the panel</a>.</li>
+  <li><b>Panel dark while the PC is off:</b> the motherboard switches USB power off when the PC shuts down (some
+    have a BIOS setting for this, often called <i>ErP</i>). The panel comes back when the PC starts.</li>
 </ul>
 
 <details>

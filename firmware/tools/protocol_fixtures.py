@@ -95,6 +95,7 @@ TCP_CASES = [
     ("update_dismiss", {"cmd": "update", "action": "dismiss"}, None),
     ("update_check_disabled", {"cmd": "update", "action": "check"}, None),
     ("update_install_disabled", {"cmd": "update", "action": "install"}, None),
+    ("update_install_usb_ok_disabled", {"cmd": "update", "action": "install", "usb_ok": True}, None),
     ("update_bad_action", {"cmd": "update", "action": "explode"}, None),
 ]
 

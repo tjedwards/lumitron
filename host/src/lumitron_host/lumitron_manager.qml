@@ -335,10 +335,11 @@ ApplicationWindow {
                         && Store.update.reason !== "abi" && Store.update.reason !== "boot layer too old"
                         && (updateBanner.uState === "available" || updateBanner.uState === "failed")
                         && Store.updateVersion !== ""       // nothing to install after a failed check
-                    text: "Update now"
+                    text: Store.updateNeedsMain ? "Update on USB power…" : "Update now"
                     size: 11; implicitHeight: 24; selected: true
-                    onClicked: Store.installUpdate()
+                    onClicked: Store.updateNeedsMain ? usbUpdatePopup.open() : Store.installUpdate()
                 }
+                UsbUpdatePopup { id: usbUpdatePopup }
                 Pill {      // a failed check, or a rolled-back panel that hasn't found its update yet
                     visible: !Store.updateBusy && !Store.updateRequested && !Store.panelChecking && Store.updateVersion === ""
                         && (Store.checkFailed || Store.updateHold)

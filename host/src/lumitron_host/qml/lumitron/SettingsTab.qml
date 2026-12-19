@@ -179,7 +179,7 @@ ScrollView {
             readonly property var hu: Store.hostUpdate
             readonly property string hostLine: {
                 if (!Store.apiUp) return "Daemon offline";
-                if (!Store.hostUpdatesOn) return "Update checks start with the first signed release";
+                if (!Store.hostUpdatesOn) return hu.disabled ? "Update checks are off: " + hu.disabled : "Update checks are off";
                 if (Store.hostChecking || hu.checking) return "Checking…";
                 if (hu.installing) return hu.kind === "uv-tool" ? "Installing update…" : "Downloading update…";
                 if (hu.scheduled && (!Store.hostUpdateVersion || hu.scheduled === Store.hostUpdateVersion))
@@ -254,7 +254,7 @@ ScrollView {
                 canUpdate: hasUpdate && !Store.updateBusy && !Boolean(Store.update.trial)
                     && Store.update.reason !== "abi" && Store.update.reason !== "boot layer too old"
                 onCheck: Store.checkPanelUpdate()
-                onInstall: Store.installUpdate()
+                onInstall: Store.updateNeedsMain ? usbUpdatePopup.open() : Store.installUpdate()
             }
             Hint { text: "Lumitron checks once a day and shows a notification when an update is ready." }
         }
@@ -271,4 +271,5 @@ ScrollView {
 
     ColorPickerPopup { id: picker }
     PanelSetup { id: setup }
+    UsbUpdatePopup { id: usbUpdatePopup }
 }

@@ -1266,6 +1266,21 @@ class TestAwayWindowAndTcp(Base):
         self.assertEqual((up.state, up.available, up.reason), ("available", "0.4.1", "no time"))
         self.assertEqual(b.state()["active"], "a")
 
+    def test_manual_install_on_usb_rail_with_usb_ok(self):
+        b = self.migrated()
+        b.publish("0.4.1")
+        b.rail = "usb"
+        up = b.updater(clock=self.DAYTIME)
+        up.request("check", {"usb_ok": True})  # only an install takes usb_ok
+        run_jobs(up)
+        self.assertFalse(up._usb_ok)
+        up.request("install", {"action": "install", "usb_ok": True})
+        with self.assertRaises(SimReset):
+            run_jobs(up)
+        self.assertEqual(b.state()["active"], "b")
+        self.assertFalse(up._usb_ok)  # one install only: automatic ones still need main power
+        self.assertEqual(up.gates(manual=False), "rail usb")
+
     def test_away_respects_hold_and_bad_list(self):
         b = self.migrated()
         b.write_state(active="a", hold=True)

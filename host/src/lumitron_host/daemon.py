@@ -1801,10 +1801,12 @@ class LGC6Daemon:
                 src = getattr(self, "panel_updates", None) or PanelUpdateSource(b)
                 notifier = getattr(self, "update_notifier", None)
                 if action == "install":
+                    # usb_ok: the user confirmed updating without the panel's main (Molex) power
+                    kw = {"usb_ok": True} if data.get("usb_ok") is True else {}
                     if notifier is not None and notifier.get_source("panel") is not None:
-                        res = await notifier.apply("panel")
+                        res = await notifier.apply("panel", **kw)
                     else:
-                        res = await src.apply()
+                        res = await src.apply(**kw)
                 elif action == "check":
                     res = await src.check_now()
                 else:

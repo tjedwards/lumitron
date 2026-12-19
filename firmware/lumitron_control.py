@@ -43,8 +43,9 @@ UDP 5007 -- discovery, state, commands, events (JSON datagrams < 1.4 KB)
   reload        -                                          re-read lumitron.json at the
                                                            next scene boundary
   update        action: check|install|dismiss|settings,    OTA "Check now" (protocol/OTA.md section 11):
-                auto?, channel? (settings)                 check = fetch + verify + report, install =
-                                                           also install a newer version, dismiss =
+                auto?, channel? (settings),                check = fetch + verify + report, install =
+                usb_ok? (install)                          also install a newer version (usb_ok: even
+                                                           on the USB rail, user confirmed), dismiss =
                                                            clear the rolled-back event, settings =
                                                            save auto_update/channel in device.json
   led           color [r,g,b] 0..255 | null,               debug override of the board's status LED

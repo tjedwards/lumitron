@@ -33,7 +33,7 @@ ACTION_UPDATE_AT_START = "update_at_start"  # PC app installer only: download no
 _BUSY_STATES = ("checking", "downloading", "installing")
 
 _REASON_TEXT: dict[str, str] = {
-    "rail usb": "Panel is on USB power",
+    "rail usb": "The panel's main power (its Molex cable) isn't connected, so it can't update",
     "no time": "Panel clock not set yet",
     "outside window": "Outside automatic update window",
     "user present": "Waiting until you're away",
@@ -237,8 +237,9 @@ class PanelUpdateSource:
             update=upd if isinstance(upd, dict) else None,
         )
 
-    async def apply(self) -> ApplyResult:
-        return await self._command("install")
+    async def apply(self, usb_ok: bool = False) -> ApplyResult:
+        """Manual install. ``usb_ok``: the user chose to update without the main (Molex) power (OTA.md 6.2)."""
+        return await self._command("install", **({"usb_ok": True} if usb_ok else {}))
 
     async def check_now(self) -> ApplyResult:
         return await self._command("check")
@@ -298,11 +299,13 @@ class HostUpdateSource:
         apply_fn: Callable[..., Any] | None = None,
         schedule_fn: Callable[..., Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        current_fn: Callable[[], str | None] | None = None,
     ):
         from . import host_update
 
         self._hu = host_update
         self.get_channel = get_channel
+        self._current_fn = current_fn or host_update.current_version
         self.on_restart = on_restart
         self.interval_s = host_update.CHECK_INTERVAL_S if interval_s is None else interval_s
         self.retry_s = retry_s
@@ -322,15 +325,30 @@ class HostUpdateSource:
         self.checking = False
         self._lock = asyncio.Lock()
 
+    def channel(self) -> str:
+        """The feed to check: the configured channel, except that a beta build follows ``beta``. Every stable tag
+        also publishes to ``beta`` (RELEASING.md), so a beta install gets both newer betas and the next stable
+        release; once it runs a stable version it is back on the configured channel."""
+        ch = self.get_channel() or "stable"
+        if ch == "stable":
+            try:
+                cur = self._current_fn() or ""
+            except Exception:
+                cur = ""
+            if "-beta." in cur:
+                return "beta"
+        return ch
+
     async def check(self, channel: str = "stable") -> UpdateInfo | None:
         if self.disabled:
             return None
-        ch = self.get_channel() or "stable"
+        ch = self.channel()
         if ch == self._checked_channel and self._clock() < self._next_at:
             return self._view()
         async with self._lock:
             if self.disabled:
                 return None
+            ch = self.channel()
             if ch == self._checked_channel and self._clock() < self._next_at:
                 return self._view()
             self.checking = True
@@ -378,7 +396,7 @@ class HostUpdateSource:
             current = ""
         out: dict[str, Any] = {
             "enabled": self.disabled is None,
-            "channel": self.get_channel() or "stable",
+            "channel": self.channel(),
             "current": current,
             "checking": self.checking,
             "last_checked": self.last_checked,
@@ -596,14 +614,14 @@ class UpdateNotifier:
                     self._mark_notified(info.source, info.version)
         return found
 
-    async def apply(self, source_name: str = "panel") -> ApplyResult:
+    async def apply(self, source_name: str = "panel", **kwargs: Any) -> ApplyResult:
         src = self._sources.get(source_name)
         if src is None:
             res = ApplyResult(ok=False, state="failed", reason="unknown source",
                               message=f"Unknown update source {source_name!r}")
             self.last_apply[source_name] = res
             return res
-        res = await _maybe_await(src.apply())
+        res = await _maybe_await(src.apply(**kwargs))
         if not isinstance(res, ApplyResult):
             if isinstance(res, dict):
                 res = ApplyResult(

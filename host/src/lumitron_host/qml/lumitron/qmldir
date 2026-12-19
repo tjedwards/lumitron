@@ -21,3 +21,4 @@ SettingsTab SettingsTab.qml
 SharePaste SharePaste.qml
 StyledSlider StyledSlider.qml
 ToggleSwitch ToggleSwitch.qml
+UsbUpdatePopup UsbUpdatePopup.qml

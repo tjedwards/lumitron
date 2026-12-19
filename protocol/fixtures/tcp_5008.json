@@ -2245,6 +2245,19 @@
       }
     },
     {
+      "name": "update_install_usb_ok_disabled",
+      "header": {
+        "cmd": "update",
+        "action": "install",
+        "usb_ok": true
+      },
+      "reply": {
+        "ok": false,
+        "error": "updates disabled: no slot",
+        "v": 1
+      }
+    },
+    {
       "name": "update_bad_action",
       "header": {
         "cmd": "update",

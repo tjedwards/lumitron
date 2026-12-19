@@ -50,8 +50,9 @@ same steps.
 ## Updates
 
 - The panel updates itself while you're away from the PC (screen locked or idle for a while; the PC app tells it)
-  or at night (03:00-05:00) if the PC is on, and only when it's on the PC's main power. The LEDs go dark for a few
-  minutes while it does.
+  or at night (03:00-05:00) if the PC is on, and only when it's on the PC's main power (the Molex cable). The LEDs
+  go dark for a few minutes while it does. Molex cable not connected? The app says so, and offers **Update on USB
+  power...**: keep the PC on and awake until the panel lights up again.
 - The PC app checks once a day. When there's an update it asks first: **Install now** (the app closes, updates
   and reopens in a few seconds) or **Install at next start**. It never installs anything without your click.
 - Updates only come from this project's GitHub releases and are signature-checked before they run.

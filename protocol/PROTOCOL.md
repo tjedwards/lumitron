@@ -93,7 +93,7 @@ Reply: one JSON object, `{"id": 7, "v": 1, "ok": true, ...}` or `{"id": 7, "v": 
 | `reload` | - | - | re-read `lumitron.json` at the next scene boundary |
 | `led` | `color` [r,g,b] or `null`, `pattern?` solid/blink/breathe/flash, `period_ms?`, `for_s?` (default 10) | `led` | debug override of the status LED; `null` clears |
 | `picture` | `action`: `dismiss` / `replay` | `picture` (as in 4.1), `play_s` (replay) | the last share-code picture (section 5.2): `dismiss` turns the badge off and stops it if it is playing; `replay` plays it again (`"no picture"` if none) |
-| `update` | `action`: `check` / `install` / `dismiss` / `settings`; `auto?`, `channel?` (settings) | `update` (as in 4.1) | OTA "Check now" and settings, [`OTA.md`](OTA.md) section 11. Added under proto 1: older firmware answers `"unknown cmd"` |
+| `update` | `action`: `check` / `install` / `dismiss` / `settings`; `auto?`, `channel?` (settings); `usb_ok?` (install: update without main power, user confirmed) | `update` (as in 4.1) | OTA "Check now" and settings, [`OTA.md`](OTA.md) section 11. Added under proto 1: older firmware answers `"unknown cmd"` |
 
 Removed in the 2026-12 refactor (refused as unknown or invalid): `next`, `dim` with `mode: "cap"`.
 

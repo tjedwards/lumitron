@@ -47,6 +47,8 @@ QtObject {
     readonly property bool updateBusy: updateState === "checking" || updateState === "downloading" || updateState === "installing"
     // automatic installs paused after a rollback (USB "Roll back" or BOOT); a manual "Update now" resumes them
     readonly property bool updateHold: update.hold === true
+    // the panel won't install without its main (Molex) power; the user can still choose to update on USB power
+    readonly property bool updateNeedsMain: update.reason === "rail usb"
     // "failed" with no version found: the check itself failed (feed unreachable, bad signature), not an install
     readonly property bool checkFailed: updateState === "failed" && updateVersion === ""
     // The PC app's own updates (host_update.py via HostUpdateSource), from /lumitron/state.host_update
@@ -380,11 +382,12 @@ QtObject {
     function preview(show, ix, iy) {
         request("POST", "/lumitron/orientation-preview", show ? { "show": true, "invert_x": ix, "invert_y": iy } : { "show": false }, null);
     }
-    function installUpdate() {
+    function installUpdate(usbOk) {
         if (updateRequested || updateBusy) return;
         updateRequested = true;
         updateError = "";
-        request("POST", "/lumitron/update", { "action": "install" }, function(code, body) {
+        var req = usbOk === true ? { "action": "install", "usb_ok": true } : { "action": "install" };
+        request("POST", "/lumitron/update", req, function(code, body) {
             updateRequested = false;
             if (code !== 200 || (body && body.ok === false))
                 updateError = (body && (body.message || body.error)) || errText(code, body);
