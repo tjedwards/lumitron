@@ -130,6 +130,27 @@ def restart_tally(cache: dict[str, Any]) -> dict[str, int]:
     return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
+# Chip temperature bands (the ESP32-S3's own sensor: rough, and well above room temperature at 240 MHz with Wi-Fi)
+TEMP_WARM_C = 70   # from here: check the airflow around the board
+TEMP_HOT_C = 85    # the module's maximum rated air temperature: expect crashes or brownouts
+
+
+def temp_band(c: Any) -> str | None:
+    """"normal", "warm" or "hot" for a chip temperature in C; None when there is no reading."""
+    if _int(c) is None:
+        return None
+    return "hot" if c >= TEMP_HOT_C else "warm" if c >= TEMP_WARM_C else "normal"
+
+
+def temp_view(diag: Any, at: Any = None) -> dict[str, Any]:
+    """The live chip temperature for the Manager: now, hottest since boot, their bands and the band limits."""
+    d = diag if isinstance(diag, dict) else {}
+    c, mx = _int(d.get("temp_c")), _int(d.get("max_c"))
+    return {"c": c, "max_c": mx, "band": temp_band(c), "max_band": temp_band(mx),
+            "at": at if isinstance(at, (int, float)) and c is not None else None,
+            "warm_c": TEMP_WARM_C, "hot_c": TEMP_HOT_C}
+
+
 def _int(v: Any) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
@@ -370,6 +391,7 @@ class LumitronApiMixin:
             "orientation_preview": self.preview_view(),
             "update": panel_update_view(p),
             "diag": self.diag,
+            "temp": temp_view(self.diag, getattr(self, "temp_at", None)),
             "restarts": {"by_scene": restart_tally(self.cache),
                          "recent": restart_log(self.cache)[-10:]},
         }

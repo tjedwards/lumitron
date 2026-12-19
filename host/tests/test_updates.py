@@ -118,6 +118,13 @@ class FakeUpdatePanel(FakePanel):
         if action == "dismiss":
             self.update_status = {**self.update_status, "event": None}
             return {"ok": True, "update": dict(self.update_status)}
+        if action == "settings":  # firmware Updater.set_settings: a new channel drops what the old feed offered
+            if req.get("channel") not in ("stable", "beta"):
+                return {"ok": False, "error": "channel must be stable or beta"}
+            if req["channel"] != self.channel:
+                self.channel = req["channel"]
+                self.update_status = {**self.update_status, "available": None, "state": "idle", "reason": None}
+            return {"ok": True, "update": dict(self.update_status)}
         return {"ok": False, "error": "action must be check, install, dismiss or settings"}
 
     async def _tcp(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -214,6 +221,9 @@ class HumanReasonTests(unittest.TestCase):
         self.assertEqual(view["reason"], "rail usb")
         self.assertEqual(view["reason_text"], "The panel's main power (its Molex cable) isn't connected, so it can't update")
         self.assertEqual(panel_update_view({})["state"], "unknown")
+        self.assertIsNone(view["channel"])  # older firmware: not reported
+        self.assertEqual(panel_update_view({"channel": "beta", "update": {}})["channel"], "beta")
+        self.assertIsNone(panel_update_view({"channel": "nightly"})["channel"])
 
 
 class UpdateNotifierTests(unittest.IsolatedAsyncioTestCase):
@@ -929,6 +939,19 @@ class AwayAndHttpTests(unittest.IsolatedAsyncioTestCase):
 
             code, _ = await http("POST", "/lumitron/update", {"action": "bogus"})
             self.assertEqual(code, 400)
+
+            # The Manager's Stable / Beta switch: saved on the panel, shown at once
+            self.assertEqual(upd["channel"], self.panel.channel)
+            other = "beta" if self.panel.channel == "stable" else "stable"
+            code, res = await http("POST", "/lumitron/update", {"action": "settings", "channel": other})
+            self.assertEqual((code, res["ok"]), (200, True))
+            self.assertEqual(self.panel.channel, other)
+            code, upd = await http("GET", "/lumitron/update")
+            self.assertEqual((upd["channel"], upd["available"]), (other, None))
+            for bad in ({"action": "settings"}, {"action": "settings", "channel": "nightly"}):
+                code, _ = await http("POST", "/lumitron/update", bad)
+                self.assertEqual(code, 400)
+            self.assertEqual(self.panel.channel, other)
 
             # Panel offline -> 503 Service Unavailable
             ctl.host = None

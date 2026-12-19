@@ -264,7 +264,57 @@ ScrollView {
                 onCheck: Store.checkPanelUpdate()
                 onInstall: Store.updateNeedsMain ? usbUpdatePopup.open() : Store.installUpdate()
             }
+            RowLayout {      // the panel's update channel (its device.json): beta gets new features first
+                Layout.fillWidth: true; Layout.leftMargin: 18
+                spacing: 10
+                visible: Store.panelOnline && Store.updateChannel !== ""
+                Text { text: "Panel channel"; color: Theme.dim; font.pixelSize: 12; Layout.alignment: Qt.AlignVCenter }
+                SegmentedChoice {
+                    stretch: false
+                    options: [{ "value": "stable", "label": "Stable" },
+                              { "value": "beta", "label": "Beta", "tip": "Test releases: new features first, may have bugs" }]
+                    enabled: !Store.updateBusy && !Store.panelChecking && !Store.channelSaving
+                    current: Store.updateChannel
+                    onPicked: (v) => { if (v !== Store.updateChannel) Store.setPanelChannel(v); }
+                }
+                Item { Layout.fillWidth: true }
+            }
             Hint { text: "Lumitron checks once a day and shows a notification when an update is ready." }
+        }
+
+        Card {      // live chip temperature (the daemon re-reads the panel's `diag` every minute)
+            id: healthCard
+            title: "Panel health"
+            Layout.fillWidth: true
+            readonly property var t: Store.temp
+            readonly property bool has: Store.panelOnline && typeof t.c === "number"
+            function bandColor(b) { return b === "hot" ? Theme.err : b === "warm" ? Theme.warn : Theme.ok; }
+            function bandText(b) { return b === "hot" ? "Hot" : b === "warm" ? "Warm" : "Normal"; }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                Rectangle {
+                    implicitWidth: 8; implicitHeight: 8; radius: 4
+                    color: healthCard.has ? healthCard.bandColor(healthCard.t.band) : Theme.dim
+                    Layout.alignment: Qt.AlignVCenter
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: !Store.panelOnline ? "Panel offline"
+                        : !healthCard.has ? "Chip temperature not reported (needs panel firmware 0.5.1-beta.5 or newer)"
+                        : "Chip " + healthCard.t.c + " °C · " + healthCard.bandText(healthCard.t.band)
+                          + (typeof healthCard.t.max_c === "number" ? "  ·  hottest " + healthCard.t.max_c + " °C since it started" : "")
+                    color: healthCard.has && healthCard.t.band !== "normal" ? healthCard.bandColor(healthCard.t.band) : Theme.text
+                    font { pixelSize: 13; weight: Font.Medium }
+                    elide: Text.ElideRight
+                }
+            }
+            Hint {
+                text: "The ESP32's own sensor runs well above room temperature. Normal: under " + (healthCard.t.warm_c || 70)
+                    + " °C. Warm: " + (healthCard.t.warm_c || 70) + "–" + ((healthCard.t.hot_c || 85) - 1)
+                    + " °C, check the airflow around the board. Hot: " + (healthCard.t.hot_c || 85)
+                    + " °C or more, the module's limit: expect restarts."
+            }
         }
 
         Card {

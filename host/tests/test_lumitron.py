@@ -26,7 +26,7 @@ from lumitron_host.lumitron import (
 )
 from lumitron_host.lumitron_rules import resolve
 from lumitron_host.lumitron_state import (
-    describe_boot, record_restart, restart_log, restart_tally, scene_text, unexpected_restart,
+    describe_boot, record_restart, restart_log, restart_tally, scene_text, temp_band, temp_view, unexpected_restart,
 )
 
 
@@ -224,6 +224,17 @@ class PureHelpers(unittest.TestCase):
         sc = {"name": "aquarium", "stage": "load", "from": "forest"}
         self.assertIn("crashed (MemoryError) while loading aquarium (after forest);",
                       describe_boot({"boot": dict(boot("hard", "crash MemoryError", 60, 50, 52), prev_scene=sc)}))
+
+    def test_temp_bands(self) -> None:
+        self.assertEqual([temp_band(c) for c in (25, 69, 70, 84, 85, 120)],
+                         ["normal", "normal", "warm", "warm", "hot", "hot"])
+        self.assertIsNone(temp_band(None))
+        self.assertIsNone(temp_band(True))
+        v = temp_view({"temp_c": 61, "max_c": 72}, at=5.0)
+        self.assertEqual((v["c"], v["band"], v["max_c"], v["max_band"], v["at"]), (61, "normal", 72, "warm", 5.0))
+        self.assertEqual((v["warm_c"], v["hot_c"]), (70, 85))
+        none = temp_view(None, at=5.0)  # no diag (older firmware, panel lost): no reading, no time
+        self.assertEqual((none["c"], none["band"], none["at"]), (None, None, None))
 
     def test_scene_text(self) -> None:
         self.assertEqual(scene_text({"name": "fire", "stage": "play", "from": None}), "playing fire")
@@ -705,6 +716,33 @@ class WithFakePanel(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(again.get_state()["restarts"]["by_scene"], {"desert": 1, "matrix": 1})
             finally:
                 await again.stop()
+        finally:
+            await ctl.stop()
+
+    async def test_live_temperature_refresh(self) -> None:
+        """After the boot's `diag`, the temperature is re-read every TEMP_REFRESH_S for the Manager; once per boot
+        stays the only INFO log."""
+        from lumitron_host.lumitron import TEMP_REFRESH_S
+
+        ctl = self.controller({"presence": "present", "screen_state": "off"})
+        try:
+            self.panel.diag = {"boot": {"cause": "power"}, "temp_c": 52, "max_c": 55, "up_s": 9}
+            await self.found(ctl)
+            t = await self.settle(ctl, time.monotonic())
+            await ctl._step(t)
+            self.assertEqual(len(self.panel.cmds("diag")), 1)
+            tv = ctl.get_state()["temp"]
+            self.assertEqual((tv["c"], tv["max_c"], tv["band"]), (52, 55, "normal"))
+            self.assertIsInstance(tv["at"], float)
+            self.panel.diag = {"boot": {"cause": "power"}, "temp_c": 78, "max_c": 86, "up_s": 70}
+            await ctl._step(t + TEMP_REFRESH_S / 2)
+            self.assertEqual(ctl.get_state()["temp"]["c"], 52)  # not yet
+            with self.assertNoLogs("lumitron_host.lumitron", "INFO"):
+                await ctl._step(t + TEMP_REFRESH_S + 0.5)
+            self.assertEqual(len(self.panel.cmds("diag")), 2)
+            tv = ctl.get_state()["temp"]
+            self.assertEqual((tv["c"], tv["band"], tv["max_c"], tv["max_band"]), (78, "warm", 86, "hot"))
+            self.assertEqual(ctl.diag["boot"], {"cause": "power"})  # the boot record is kept
         finally:
             await ctl.stop()
 

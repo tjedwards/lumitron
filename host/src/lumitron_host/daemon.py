@@ -1820,11 +1820,17 @@ class LGC6Daemon:
                         return 400, {"error": 'POST {"source": "host", "action": "check" | "install" | "schedule"}'}
                     res = await self.update_notifier.apply("host")
                     return (200 if res.ok else 502), res.to_dict()
-                if action not in ("check", "install", "dismiss"):
-                    return 400, {"error": 'POST {"action": "check" | "install" | "dismiss"}'}
+                if action not in ("check", "install", "dismiss", "settings"):
+                    return 400, {"error": 'POST {"action": "check" | "install" | "dismiss" | "settings"}'}
+                if action == "settings" and data.get("channel") not in ("stable", "beta"):
+                    return 400, {"error": 'POST {"action": "settings", "channel": "stable" | "beta"}'}
                 src = getattr(self, "panel_updates", None) or PanelUpdateSource(b)
                 notifier = getattr(self, "update_notifier", None)
-                if action == "install":
+                if action == "settings":
+                    res = await src.set_channel(data["channel"])
+                    if res.ok:
+                        logger.info("Panel update channel: %s", data["channel"])
+                elif action == "install":
                     # usb_ok: the user confirmed updating without the panel's main (Molex) power
                     kw = {"usb_ok": True} if data.get("usb_ok") is True else {}
                     if notifier is not None and notifier.get_source("panel") is not None:

@@ -41,9 +41,14 @@ QtObject {
     readonly property var switching: obj(st.switching)
     readonly property var push: obj(st.push)
     readonly property var update: obj(st.update)
+    // the panel's chip temperature: { c, max_c, band, max_band ("normal" | "warm" | "hot"), at, warm_c, hot_c }
+    readonly property var temp: obj(st.temp)
     readonly property string updateState: String(update.state || "")
     readonly property string updateVersion: typeof update.available === "string" ? update.available : ""
     readonly property string updateReason: String(update.reason_text || "")
+    // the panel's update channel: "stable", "beta", or "" (older firmware / not reported)
+    readonly property string updateChannel: update.channel === "stable" || update.channel === "beta" ? update.channel : ""
+    property bool channelSaving: false
     readonly property bool updateBusy: updateState === "checking" || updateState === "downloading" || updateState === "installing"
     // automatic installs paused after a rollback (USB "Roll back" or BOOT); a manual "Update now" resumes them
     readonly property bool updateHold: update.hold === true
@@ -440,6 +445,20 @@ QtObject {
             if (code !== 200 || (body && body.ok === false))
                 updateError = (body && (body.message || body.error)) || errText(code, body);
             poll();
+        });
+    }
+    function setPanelChannel(ch) {      // Settings: the panel's update channel, then a check on the new feed
+        if (channelSaving || updateBusy) return;
+        channelSaving = true;
+        updateError = "";
+        request("POST", "/lumitron/update", { "action": "settings", "channel": ch }, function(code, body) {
+            channelSaving = false;
+            if (code !== 200 || (body && body.ok === false)) {
+                updateError = (body && (body.message || body.error)) || errText(code, body);
+                poll();
+                return;
+            }
+            checkPanelUpdate();
         });
     }
     function dismissUpdate() {

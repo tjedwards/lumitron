@@ -136,11 +136,14 @@ def panel_update_view(panel: dict[str, Any] | None) -> dict[str, Any]:
     p = panel if isinstance(panel, dict) else {}
     upd = p.get("update")
     current = str(p.get("version") or "dev")
+    ch = p.get("channel")
+    channel = ch if ch in ("stable", "beta") else None  # the panel's update channel (device.json), None: unknown
     if not isinstance(upd, dict):
         return {
             "state": "unknown",
             "available": None,
             "current": current,
+            "channel": channel,
             "reason": None,
             "reason_text": "",
             "progress": None,
@@ -154,6 +157,7 @@ def panel_update_view(panel: dict[str, Any] | None) -> dict[str, Any]:
         "state": str(upd.get("state") or "idle"),
         "available": upd.get("available"),
         "current": current,
+        "channel": channel,
         "reason": reason,
         "reason_text": human_reason(reason),
         "progress": upd.get("progress"),
@@ -243,6 +247,14 @@ class PanelUpdateSource:
 
     async def check_now(self) -> ApplyResult:
         return await self._command("check")
+
+    async def set_channel(self, channel: str) -> ApplyResult:
+        """The panel's update channel (`stable` / `beta`), saved in its device.json (OTA.md `update settings`)."""
+        res = await self._command("settings", channel=channel)
+        panel = getattr(self.controller, "panel", None)
+        if res.ok and isinstance(panel, dict) and panel:
+            panel["channel"] = channel  # shown at once; the next `state` poll confirms it
+        return res
 
     async def dismiss(self) -> ApplyResult:
         return await self._command("dismiss")

@@ -44,6 +44,7 @@ TICK_S, HEARTBEAT_S, LOST_AFTER = 0.25, 5.0, 3
 PROBE_EVERY_S, SWEEP_FIRST_S, SWEEP_MAX_S = 3.0, 30.0, 300.0
 PUSH_RETRY_S, CATALOG_RETRY_S, RETRY_S, RELOAD_CHECK_S = 30.0, 30.0, 1.0, 1.0
 DIAG_RETRY_S = 30.0
+TEMP_REFRESH_S = 60.0   # live chip temperature for the Manager (the panel samples it every 30 s)
 POST_PUSH_HOLD_S, POST_RELEASE_HOLD_S, SWITCH_FRESH_S = 2.0, 1.5, 0.5
 
 
@@ -113,6 +114,7 @@ class LumitronController(LumitronApiMixin):
         self._catalog_key: tuple[Any, Any] | None = None
         self.diag = None       # a new session (lost / switched / rebooted panel): read `diag` again
         self._diag_boot = None
+        self.temp_at: float | None = None  # wall-clock time of the last temperature in `diag`
 
     def _warn_once(self, key: str, msg: str, *args: Any) -> None:
         if key not in self._logged:
@@ -375,6 +377,11 @@ class LumitronController(LumitronApiMixin):
             await self._read_diag(host, now)
             if self.suspended or self.host != host:
                 return
+        elif (self.diag is not None and self._diag_boot == self.boot_id and not self.switch.busy
+              and not self._held("temp", now)):
+            await self._refresh_temp(host, now)  # not mid-switch: the panel may be busy loading a scene
+            if self.suspended or self.host != host:
+                return
         for stage in (self._maybe_push, self._maybe_refresh_catalog, self._apply_intent,
                       self._lease_preview, self._drive_switch):
             await stage(host, now + (_elapsed_clock() - t0))
@@ -458,6 +465,8 @@ class LumitronController(LumitronApiMixin):
             return
         self._diag_boot = boot
         self.diag = {k: r.get(k) for k in ("boot", "temp_c", "max_c", "up_s")}
+        self.temp_at = time.time()
+        self._hold["temp"] = now + TEMP_REFRESH_S
         b = self.diag.get("boot")
         prev, self._prev_seen = self._prev_seen, None
         # The panel kept no record (older firmware without the key, or RTC memory wiped by a power cut): use what
@@ -471,6 +480,22 @@ class LumitronController(LumitronApiMixin):
             save_state_cache(self.cache, self.state_path)
             logger.info("Lumitron unexpected restarts by scene (last %d): %s", sum(tally.values()),
                         ", ".join(f"{k} {v}" for k, v in tally.items()))
+
+    async def _refresh_temp(self, host: str, now: float) -> None:
+        """Every TEMP_REFRESH_S after the boot's `diag`: the panel's latest chip temperature, its hottest since boot
+        and its uptime, for the Manager's live readout. Nothing logged or tallied: that is once per boot."""
+        self._hold["temp"] = now + TEMP_REFRESH_S
+        boot = self.boot_id
+        try:
+            r = await self.client.request(host, "diag")
+        except LumitronError as e:
+            logger.debug("Lumitron temperature read failed: %s", e)
+            return
+        if self.host != host or self.boot_id != boot or self.diag is None or not r.get("ok"):
+            return
+        for k in ("temp_c", "max_c", "up_s"):
+            self.diag[k] = r.get(k)
+        self.temp_at = time.time()
 
     def _seen_scene(self, boot_id: int | None) -> dict[str, Any] | None:
         """The PC's view of the scene boot `boot_id` was in, as a diag scene record (source "pc")."""
