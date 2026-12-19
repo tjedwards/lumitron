@@ -9,7 +9,7 @@ request and compares the replies with protocol/fixtures/*.json:
   python3 tools/protocol_fixtures.py --write   # regenerate the fixtures from the firmware
 
 The check compares the case list, every request/header/body exactly, and the key set and
-value types of every reply (recursively for "selection", "orientation", "update" and scene catalogue
+value types of every reply (recursively for "selection", "orientation", "update", "boot" and scene catalogue
 entries) plus ok/error/v, not volatile values (boot_id, uptime, est_ma, heap ...). A firmware change that adds or removes a reply key fails here
 until the fixtures are regenerated, so both sides of the contract change in one commit.
 The host checks the same files in host/tests/test_protocol_fixtures.py.
@@ -36,7 +36,7 @@ import lumitron_picture  # noqa: E402
 ADDR = ("127.0.0.1", 9999)
 TOKEN = "fixture-token"
 VOLATILE = {"boot_id", "uptime_s", "heap", "est_ma", "budget_ma", "config_hash", "hash", "device_id"}
-NESTED = ("selection", "orientation", "update")
+NESTED = ("selection", "orientation", "update", "boot")
 
 # (fixture file, case name, request); requests are sent exactly as written.
 UDP_CASES = [
@@ -56,6 +56,7 @@ UDP_CASES = [
     ("event_resume", {"id": 12, "cmd": "event", "name": "resume"}),
     ("event_presence", {"id": 13, "cmd": "event", "name": "presence", "value": "away"}),
     ("reload", {"id": 14, "cmd": "reload"}),
+    ("diag", {"id": 27, "cmd": "diag"}),
     ("led_override", {"id": 15, "cmd": "led", "color": [0, 40, 0], "pattern": "blink", "for_s": 5}),
     ("led_clear", {"id": 16, "cmd": "led", "color": None}),
     ("unknown_cmd", {"id": 17, "cmd": "next"}),

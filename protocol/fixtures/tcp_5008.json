@@ -2080,6 +2080,26 @@
             ]
           },
           {
+            "name": "random",
+            "title": "Random",
+            "kind": "ambient",
+            "max_brightness": 0.0,
+            "hdr": false,
+            "needs_pc": false,
+            "options": [
+              {
+                "key": "duration",
+                "label": "Time per scene",
+                "type": "number",
+                "min": 5,
+                "max": 600,
+                "step": 5,
+                "unit": "s",
+                "default": 30
+              }
+            ]
+          },
+          {
             "name": "blank",
             "title": "Blank",
             "kind": "ambient",

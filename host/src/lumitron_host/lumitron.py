@@ -26,7 +26,8 @@ from .lumitron_rules import (
     resolve,
 )
 from .lumitron_state import (
-    REPORTED_KEYS, STATE_PATH, LumitronApiMixin, load_state_cache, migrate_legacy_files, save_state_cache,
+    REPORTED_KEYS, STATE_PATH, LumitronApiMixin, describe_boot, load_state_cache, migrate_legacy_files,
+    save_state_cache,
 )
 
 # Wall time spent inside one _step(), added to its `now` (tests freeze it: their clock is virtual).
@@ -42,6 +43,7 @@ OK, REFUSED, LOST = "ok", "refused", "lost"
 TICK_S, HEARTBEAT_S, LOST_AFTER = 0.25, 5.0, 3
 PROBE_EVERY_S, SWEEP_FIRST_S, SWEEP_MAX_S = 3.0, 30.0, 300.0
 PUSH_RETRY_S, CATALOG_RETRY_S, RETRY_S, RELOAD_CHECK_S = 30.0, 30.0, 1.0, 1.0
+DIAG_RETRY_S = 30.0
 POST_PUSH_HOLD_S, POST_RELEASE_HOLD_S, SWITCH_FRESH_S = 2.0, 1.5, 0.5
 
 
@@ -72,6 +74,8 @@ class LumitronController(LumitronApiMixin):
         self.pong: Pong | None = None
         self.boot_id: int | None = None
         self.panel: dict[str, Any] = {}
+        self.diag: dict[str, Any] | None = None  # the panel's `diag` reply for this boot (None: not read / older firmware)
+        self._diag_boot: int | None = None       # boot_id that `diag` was read (or given up) for
         self.suspended = self.started = self._stopping = self._force_push = False
         self.still_until = self._next_poll = self._next_probe = self._next_reload_check = self._push_after = 0.0
         self._next_sweep = time.monotonic() + PROBE_EVERY_S
@@ -103,6 +107,8 @@ class LumitronController(LumitronApiMixin):
         self.caps: dict[str, bool | None] = {"scenes": None, "check_config": None}
         self.catalog: list[dict[str, Any]] | None = None
         self._catalog_key: tuple[Any, Any] | None = None
+        self.diag = None       # a new session (lost / switched / rebooted panel): read `diag` again
+        self._diag_boot = None
 
     def _warn_once(self, key: str, msg: str, *args: Any) -> None:
         if key not in self._logged:
@@ -361,6 +367,10 @@ class LumitronController(LumitronApiMixin):
             self._next_poll = 0.0
             return
         t0 = _elapsed_clock()
+        if self.boot_id is not None and self._diag_boot != self.boot_id and not self._held("diag", now):
+            await self._read_diag(host, now)
+            if self.suspended or self.host != host:
+                return
         for stage in (self._maybe_push, self._maybe_refresh_catalog, self._apply_intent,
                       self._lease_preview, self._drive_switch):
             await stage(host, now + (_elapsed_clock() - t0))
@@ -416,6 +426,29 @@ class LumitronController(LumitronApiMixin):
             save_state_cache(self.cache, self.state_path)
         if self.switch.busy and (outcome := self.switch.check(st, now)) is not None:
             self._switch_ended(outcome, now)
+
+    async def _read_diag(self, host: str, now: float) -> None:
+        """Once per panel boot: log why it (re)started and how warm its chip ran (firmware lumitron_diag)."""
+        boot = self.boot_id
+        try:
+            r = await self.client.request(host, "diag")
+        except LumitronError as e:
+            logger.debug("Lumitron diag failed: %s", e)
+            self._hold["diag"] = now + DIAG_RETRY_S
+            return
+        if self.host != host or self.boot_id != boot:
+            return  # another panel or another boot by now: read it again for that one
+        if not r.get("ok"):
+            err = str(r.get("error", ""))
+            if "unknown cmd" in err:  # older firmware: don't ask again this boot
+                self._diag_boot = boot
+            else:
+                self._hold["diag"] = now + DIAG_RETRY_S
+            logger.debug("Lumitron diag unavailable: %s", err)
+            return
+        self._diag_boot = boot
+        self.diag = {k: r.get(k) for k in ("boot", "temp_c", "max_c", "up_s")}
+        logger.info("Lumitron %s %s", self._device(), describe_boot(self.diag))
 
     async def _send(self, host: str, cmd: str, **args: Any) -> str:
         if self.suspended:

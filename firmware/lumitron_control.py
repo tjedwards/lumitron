@@ -251,7 +251,7 @@ class Control:
         try:
             res = fn(req) or {}
             res["ok"] = True
-            if cmd not in ("hello", "state", "led"):
+            if cmd not in ("hello", "state", "led", "diag"):  # read-only: no "accepted a change" flash
                 self.coord.led.flash("cmd")
         except Exception as e:
             res = {"ok": False, "error": str(e)}
@@ -384,6 +384,14 @@ class Control:
         else:
             raise ValueError("unknown event")
         return {"rail": power.rail}
+
+    def cmd_diag(self, req):
+        """Why this boot happened and the chip temperature (lumitron_diag). Its own command, not in `state`:
+        the state reply has no room left under the UDP limit."""
+        d = getattr(self.coord, "diag", None)
+        if d is None:
+            return {"boot": None, "temp_c": None, "max_c": None, "up_s": self.uptime_s}
+        return {"boot": d.boot, "temp_c": d.temp_c, "max_c": d.max_c, "up_s": d.up_s}
 
     def cmd_reload(self, req):
         self.coord.request_reload()

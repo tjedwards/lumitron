@@ -44,6 +44,7 @@ RUNTIME_MODULES = [
     "lumitron_font.py",
     "lumitron_net.py",
     "lumitron_led.py",
+    "lumitron_diag.py",     # reset cause + chip temperature (state `boot`, `temp_c`)
     "lumitron_control.py",
     "lumitron_coord.py",
     "lumitron_mouse.py",

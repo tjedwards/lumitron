@@ -44,6 +44,7 @@
           "mouse",
           "wordmark",
           "static_color",
+          "random",
           "blank"
         ],
         "rail": "main",
@@ -126,6 +127,7 @@
           "mouse",
           "wordmark",
           "static_color",
+          "random",
           "blank"
         ],
         "rail": "main",
@@ -209,6 +211,7 @@
           "mouse",
           "wordmark",
           "static_color",
+          "random",
           "blank"
         ],
         "rail": "main",
@@ -431,6 +434,28 @@
       }
     },
     {
+      "name": "diag",
+      "request": {
+        "id": 27,
+        "cmd": "diag"
+      },
+      "reply": {
+        "boot": {
+          "cause": null,
+          "why": null,
+          "prev_up_s": null,
+          "prev_temp_c": null,
+          "prev_max_c": null
+        },
+        "temp_c": null,
+        "max_c": null,
+        "up_s": 0,
+        "ok": true,
+        "id": 27,
+        "v": 1
+      }
+    },
+    {
       "name": "led_override",
       "request": {
         "id": 15,
@@ -622,6 +647,7 @@
           "mouse",
           "wordmark",
           "static_color",
+          "random",
           "blank"
         ],
         "rail": "main",

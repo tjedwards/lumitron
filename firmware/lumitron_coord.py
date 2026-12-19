@@ -56,6 +56,7 @@ import json
 import os
 import sys
 
+import lumitron_diag
 import lumitron_led
 import lumitron_net
 import lumitron_run
@@ -103,7 +104,7 @@ DEFAULTS = {
 KEEP_MODULES = (
     "devices", "scenes", "local_secrets", "lumitron_coord", "lumitron_run", "lumitron_out",
     "lumitron_power", "lumitron_net", "lumitron_time", "lumitron_font", "lumitron_mock",
-    "lumitron_control", "lumitron_picture", "lumitron_led", "ov_clock", "ov_orient", "json", "math", "random", "array", "socket",
+    "lumitron_control", "lumitron_picture", "lumitron_led", "lumitron_diag", "ov_clock", "ov_orient", "json", "math", "random", "array", "socket",
     "struct", "select", "errno", "updater", "slotboot", "ota_ed25519",
 )
 WDT_FEED_MS = 1000           # feed the frozen layer's trial watchdog (slotboot, 60 s timeout) this often
@@ -332,6 +333,8 @@ class Coordinator:
             self._apply_config(loaded, loaded_path)
         resume = load_resume()
         self.resets = int(resume.get("resets", 0))
+        # Why this boot happened (before slotboot.healthy() clears its crash counter), chip temperature
+        self.diag = lumitron_diag.Diag(load_resume, save_resume, ticks_ms())
         stop_s = _env("LUMITRON_COORD_S")
         if stop_s:
             self.stop_at = ticks_add(ticks_ms(), int(float(stop_s) * 1000))
@@ -760,6 +763,7 @@ class Coordinator:
         st = sb.load_state() if sb is not None and IS_MICROPYTHON else None
         if st and st.get("trials_left") is not None:
             print("[coord] on trial with a broken updater: restarting")
+            self.diag.mark_restart("trial")
             machine.reset()
 
     def _ctx(self, title, frame_ms, params):
@@ -1035,6 +1039,7 @@ class Coordinator:
         if low or low_exec:
             print("[coord] %s low: resetting" % ("heap" if low else "exec heap"))
             save_resume({"resets": self.resets + 1})
+            self.diag.mark_restart("heap")
             self.out.blank()
             await sleep_ms(100)  # let the log reach USB before the reset
             self.led.off()       # after the await: the LED task cannot relight it now
@@ -1066,6 +1071,7 @@ class Coordinator:
                 if ticks_diff(now, self._wdt_t) >= WDT_FEED_MS:
                     self._wdt_t = now
                     _feed_wdt()
+                self.diag.tick(now)
                 # Power rail (sense pin) even when no scene is presenting
                 self.power.poll()
                 if self.failed_until:
@@ -1328,6 +1334,12 @@ def main(config=None):
     except KeyboardInterrupt:
         stopped = True
         print("\n[coord] stopped")
+    except BaseException as e:  # noqa: B036 -- slotboot resets the board next: tell the next boot why
+        try:
+            coord.diag.mark_crash(e)
+        except Exception:  # noqa: S110 -- e.g. MemoryError with the heap exhausted: never mask the crash itself
+            pass
+        raise
     finally:
         coord.out.blank()
         if hasattr(coord.np, "close"):
