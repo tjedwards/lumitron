@@ -1852,6 +1852,50 @@ def check_random_scene():
     check(e["scene"] == "forest" and not c.random_round and e["for_s"] is None, "random: leaving it plays forever")
 
 
+def check_button_skip():
+    """BOOT button: a debounced short press skips the current "random" round; nothing else reacts."""
+    import lumitron_coord
+
+    class Pin:
+        v = 0  # held from slotboot's boot window
+
+        def value(self):
+            return self.v
+
+    pin = Pin()
+    b = lumitron_coord.Button(pin)
+
+    def run(level, t0, ms, step=10):
+        pin.v = 0 if level else 1
+        return [t for t in range(t0, t0 + ms, step) if b.poll(t)]
+
+    check(not run(True, 0, 500) and not run(False, 500, 200), "button: held at boot, release does not press")
+    check(run(True, 700, 100) == [] and run(False, 800, 100) == [830], "button: short press fires once on release")
+    check(not run(True, 900, 20) and not run(False, 920, 100), "button: a 20 ms bounce is not a press")
+    check(not run(True, 1100, 2000) and not run(False, 3100, 100), "button: a long hold is not a press")
+    check(not lumitron_coord.Button().poll(0), "button: no pin off the board")
+
+    c = _coord_1a({"selection": {"scene": "random"}})
+    e = c._next_entry()
+    c.current, c.current_entry = e["scene"], e
+    check(c.skip_random(1000) and c.switch_to == "random" and c.pending_scene() == "random",
+          "button: a random round fades to the next pick")
+    check(not c.skip_random(1100), "button: ignored while a switch is under way")
+    c.switch_to = None
+    check(not c.skip_random(1300) and c.skip_random(1700), "button: at most one skip per %d ms" % lumitron_coord.BUTTON_GAP_MS)
+    c.switch_to = None
+    c._starting = e["scene"]
+    check(not c.skip_random(5000), "button: ignored until the new scene shows")
+    c._starting = None
+    nxt = c._next_entry()
+    check(nxt["random"] and nxt["scene"] != e["scene"], "button: the next round is another pool scene")
+    c.current, c.current_entry = "fire", {"scene": "fire", "leased": True, "for_s": 5}
+    check(not c.skip_random(9000), "button: a lease is not skipped")
+    c.selection = "forest"
+    c.current, c.current_entry = "forest", {"scene": "forest", "leased": False}
+    check(not c.skip_random(12000) and c.switch_to is None, "button: a fixed scene is not skipped")
+
+
 def check_dim_and_state():
     """Replace-mode dim (manual / lease), cap mode rejected, state reply shape."""
     import lumitron_control
@@ -3393,6 +3437,7 @@ if __name__ == "__main__":
     check_time()
     check_scene_catalog()
     check_random_scene()
+    check_button_skip()
     check_brightness_model()
     check_global_master()
     check_blank_scene()

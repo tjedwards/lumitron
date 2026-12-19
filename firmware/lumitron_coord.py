@@ -108,6 +108,44 @@ KEEP_MODULES = (
     "struct", "select", "errno", "updater", "slotboot", "ota_ed25519",
 )
 WDT_FEED_MS = 1000           # feed the frozen layer's trial watchdog (slotboot, 60 s timeout) this often
+BUTTON_PIN = 0               # BOOT button (GPIO0, active low): a short press skips to the next "random" pick
+BUTTON_DEBOUNCE_MS = 30      # a level must hold this long to count
+BUTTON_LONG_MS = 1500        # held longer: not a press (slotboot's boot window uses a hold)
+BUTTON_GAP_MS = 600          # at most one skip this often
+
+
+class Button:
+    """Debounced BOOT button, polled: poll(now) is True once per short press, on release. Starts as if held,
+    so it arms only once seen released (BOOT still held from slotboot's window never skips)."""
+
+    def __init__(self, pin=None):
+        self.pin = pin
+        if pin is None and IS_MICROPYTHON:
+            try:
+                self.pin = machine.Pin(BUTTON_PIN, machine.Pin.IN, machine.Pin.PULL_UP)
+            except Exception:
+                self.pin = None
+        self._raw = True       # last raw level (True = pressed)
+        self._raw_t = 0        # when it last changed
+        self._down = True      # debounced level
+        self._down_t = None    # debounced press start, None until armed
+
+    def poll(self, now):
+        if self.pin is None:
+            return False
+        raw = self.pin.value() == 0
+        if raw != self._raw:
+            self._raw = raw
+            self._raw_t = now
+            return False
+        if raw == self._down or ticks_diff(now, self._raw_t) < BUTTON_DEBOUNCE_MS:
+            return False
+        self._down = raw
+        if raw:
+            self._down_t = now
+            return False
+        t, self._down_t = self._down_t, None
+        return t is not None and ticks_diff(now, t) < BUTTON_LONG_MS
 
 
 def _env(name, default=None):
@@ -325,6 +363,8 @@ class Coordinator:
         self.config_hash = None
         self.maintenance = None    # async job (OTA check/install) to run between scenes, LEDs blank
         self._wdt_t = 0
+        self.button = Button()
+        self._skip_t = None        # last button skip (ticks)
         self.ota = None
         if config is not None:
             self._apply_config(config)
@@ -1072,6 +1112,8 @@ class Coordinator:
                     self._wdt_t = now
                     _feed_wdt()
                 self.diag.tick(now)
+                if self.button.poll(now) and self.skip_random(now):
+                    print("[coord] button: next random scene")
                 # Power rail (sense pin) even when no scene is presenting
                 self.power.poll()
                 if self.failed_until:
@@ -1160,6 +1202,21 @@ class Coordinator:
 
     def request_reload(self):
         self._reload = True
+
+    def skip_random(self, now=None):
+        """BOOT button: in a "random" round, fade to the next random pick now. Ignored while a switch, lease or
+        maintenance is under way, or when the selection is not random. Returns True if it skipped."""
+        now = ticks_ms() if now is None else now
+        e = self.current_entry
+        if (self.selection != scenes.RANDOM_SCENE or e is None or not e.get("random")
+                or self._fading_out or self._starting is not None or self.switch_to is not None
+                or self.pending is not None or self.maintenance is not None):
+            return False
+        if self._skip_t is not None and ticks_diff(now, self._skip_t) < BUTTON_GAP_MS:
+            return False
+        self._skip_t = now
+        self.switch_to = scenes.RANDOM_SCENE  # play() fades out, _next_entry() picks another pool scene
+        return True
 
     def request_maintenance(self, job):
         """Run `await job()` between scenes (OTA): the scene fades out and is unloaded, LEDs stay blank."""
