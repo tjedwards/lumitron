@@ -595,6 +595,19 @@ class TestUpdater(Base):
         self.assertIn("per_version.mpy", fetched)
         self.assertNotIn("common.mpy", fetched)
 
+    def test_same_files_newer_version_installs_nothing(self):
+        b = self.migrated("0.4.0")
+        b.publish("0.4.1", files=files_for("0.4.0"))  # a release that changed only the PC app
+        up = b.updater()
+        up.request("install")
+        run_jobs(up)  # no SimReset: no slot flip, no restart
+        self.assertEqual((up.state, up.available, up.reason), ("idle", None, None))
+        self.assertEqual(b.state()["active"], "a")
+        self.assertFalse(os.path.exists(b.root + "slot_b/manifest.json"))
+        b.publish("0.4.2")  # real changes still install
+        up2, res = self.update_to(b, "0.4.2")
+        self.assertEqual(res, "reset")
+
     def test_not_newer_does_nothing(self):
         b = self.migrated("0.4.1")
         up, res = self.update_to(b, "0.4.1")

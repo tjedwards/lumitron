@@ -587,10 +587,30 @@ class Updater:
             self.available = None
             raise Fail("abi")
         self.abi_blocked = None
+        if self._same_files(m):
+            # a release that changed only the PC app: installing it would flip slots and restart for nothing
+            self.state, self.available = "idle", None
+            print("[ota] %s has the same files as %s: nothing to install" % (v, self.version))
+            return None, None
         self.available = v
         self.state = "available"
         print("[ota] %s available (running %s)" % (v, self.version))
         return raw, m
+
+    def _same_files(self, m):
+        """True if every file of manifest `m` (path, size, sha256) and its entry match the active slot's."""
+        st = self._slots()
+        if not st:
+            return False
+        cur = self._with_root(slotboot.slot_manifest, st["active"])
+        if not isinstance(cur, dict) or cur.get("entry") != m["entry"] or not isinstance(cur.get("files"), list):
+            return False
+        have = set()
+        for f in cur["files"]:
+            if not isinstance(f, dict):
+                return False
+            have.add((f.get("path"), f.get("size"), f.get("sha256")))
+        return have == set((f["path"], f["size"], f["sha256"]) for f in m["files"])
 
     def gates(self, manual):
         """Reason an install can't start now, or None."""

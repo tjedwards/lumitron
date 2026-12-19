@@ -325,6 +325,11 @@ Checked before every install (a check alone needs only Wi-Fi):
    manifest rounded up to 4 KB blocks + 64 KB for LittleFS metadata and the `.tmp` files;
 5. manifest checks (section 4.3): newer, not bad (unless manual), channel, ABI, `min_boot`.
 
+**No-change releases:** a newer, verified, ABI-compatible manifest whose `entry` and file list (path, size and
+`sha256` of every file) equal the active slot's manifest is not installed: the check reports `state: idle`,
+`available: null`, and the panel keeps reporting its installed `version`. The next release that changes a file
+installs normally.
+
 When a gate blocks an install after a newer verified version is found, `update.state` stays `available`, `available`
 holds the version, and `reason` holds the machine-readable gate name (`rail usb`, `no time`, `user present`,
 `outside window`, `bad version`) so the host can display human-readable text.
