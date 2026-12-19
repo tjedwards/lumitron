@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from lumitron_host import host_update as hu
 
@@ -509,7 +509,7 @@ class LinuxTests(unittest.TestCase):
             hu.apply(uv_info(), user_confirmed=False, run=FakeRun())
 
     def test_checkout_shows_steps_and_runs_nothing(self):
-        with mock.patch.object(hu, "checkout_root", return_value=Path("/home/u/my repo")):
+        with mock.patch.object(hu, "checkout_root", return_value=PurePosixPath("/home/u/my repo")):
             info = hu._info_from_feed(feed(manifest()), "0.4.0", hu.KIND_CHECKOUT, PUB, "stable")
         run = FakeRun()
         res = hu.apply(info, user_confirmed=True, run=run)
@@ -570,7 +570,7 @@ class MiscTests(unittest.TestCase):
 
     def test_install_kind_detection(self):
         with tempfile.TemporaryDirectory() as d:
-            d = Path(d)
+            d = Path(d).resolve()                                  # Windows temp can be an 8.3 short name
             env = d / "tools" / "lumitron"
             (env / "bin").mkdir(parents=True)
             self.assertIsNone(hu.uv_tool_env(env))                 # no receipt
