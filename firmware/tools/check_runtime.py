@@ -3169,7 +3169,8 @@ def check_diag():
           and ld.read_temp(object()) is None, "diag: read_temp returns int C, None on errors / no sensor")
 
     b = ld.boot_info({}, "power")
-    check(b == {"cause": "power", "why": None, "prev_up_s": None, "prev_temp_c": None, "prev_max_c": None},
+    check(b == {"cause": "power", "why": None, "prev_up_s": None, "prev_temp_c": None, "prev_max_c": None,
+                 "prev_scene": None},
           "diag: a real power-on (empty RTC memory) reports no previous boot")
     b = ld.boot_info({"diag": [3600, 61, 64]}, "power")
     check(b["prev_up_s"] == 3600 and b["prev_temp_c"] == 61 and b["prev_max_c"] == 64 and b["why"] is None,
@@ -3241,6 +3242,27 @@ def check_diag():
     for i in range(1, 2501):
         u.tick(i * 7)
     check(u.up_s == 17 and u._up_ms == 500, "diag: up_s counts whole seconds from 7 ms ticks")
+
+    # Scene tracking: written the moment it changes, reported by the next boot, cleared at boot
+    rtc.clear()
+    s = ld.Diag(load, save, 0, cause="hard", temp=lambda: None)
+    check(rtc["scene"] is None and s.boot["prev_scene"] is None, "diag: no scene recorded before the first one starts")
+    s.note_scene("forest", "load")
+    s.note_scene("forest", "start")
+    s.note_scene("forest", "play")
+    check(rtc["scene"] == ["forest", "play", None], "diag: a scene's stages are saved as it moves through them")
+    s.note_scene("aquarium", "load")
+    check(rtc["scene"] == ["aquarium", "load", "forest"], "diag: loading the next scene names the one before it")
+    nb = ld.Diag(load, save, 0, cause="hard", temp=lambda: None)
+    check(nb.boot["prev_scene"] == {"name": "aquarium", "stage": "load", "from": "forest"} and rtc["scene"] is None,
+          "diag: the next boot reports the scene a restart hit mid-switch, then clears the record")
+    nb.note_scene("mouse", "start")  # a lease straight to start (no load seen): from = last played this boot
+    check(rtc["scene"] == ["mouse", "start", None], "diag: a stage without its load still records the scene")
+    for bad in ("junk", ["x"], [None, "play", None], ["x", "flying", 5], ["y" * 40, "play", "z"]):
+        rtc["scene"] = bad
+        p = ld.boot_info(rtc, "hard")["prev_scene"]
+        check(p is None or (p["stage"] in (None, "play") and len(p["name"]) <= 24 and p["from"] in (None, "z")),
+              "diag: a malformed scene record %r is dropped or sanitised, never raises" % (bad,))
 
 
 def check_protocol_fixtures():

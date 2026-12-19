@@ -54,6 +54,69 @@ _CAUSE_TEXT = {
 }
 
 
+_STAGE_TEXT = {"load": "loading", "start": "starting", "play": "playing", "switch": "switching to"}
+RESTARTS_KEEP = 50      # unexpected restarts kept in the state cache (the per-scene tally counts these)
+_SEEN_KEEP = 20         # boot_ids already recorded: re-reading `diag` after an app restart never counts twice
+
+
+def scene_text(sc: Any) -> str | None:
+    """"loading aquarium (after forest)" from a {name, stage, from[, source]} scene record."""
+    if not isinstance(sc, dict) or not isinstance(sc.get("name"), str) or not sc["name"]:
+        return None
+    stage = sc.get("stage")
+    s = f"{_STAGE_TEXT.get(stage, 'on') if isinstance(stage, str) else 'on'} {sc['name']}"
+    frm = sc.get("from")
+    if isinstance(frm, str) and frm and frm != sc["name"]:
+        s += f" (after {frm})"
+    if sc.get("source") == "pc":
+        s += ", as last seen by the PC"
+    return s
+
+
+def unexpected_restart(boot: Any) -> bool:
+    """A restart worth tallying: a crash, the watchdog, a likely brownout, a low-memory restart or an
+    unexplained hard reset. Updates, normal power-ons and REPL soft resets are expected."""
+    if not isinstance(boot, dict):
+        return False
+    why, cause = boot.get("why"), boot.get("cause")
+    if isinstance(why, str) and why:
+        return why == "heap" or why.startswith("crash")
+    if cause == "power":
+        return _int(boot.get("prev_up_s")) is not None   # RTC memory survived: a brownout, not a power cut
+    return cause in ("wdt", "hard", "unknown")
+
+
+def record_restart(cache: dict[str, Any], device: str, boot_id: int, diag: dict[str, Any],
+                   version: Any = None, at: float | None = None) -> dict[str, int] | None:
+    """Add an unexpected restart to the cache's per-scene log, once per boot_id. Returns the per-scene
+    tally when this call recorded one, else None (expected restart, or this boot is already recorded)."""
+    boot = diag.get("boot") if isinstance(diag.get("boot"), dict) else {}
+    r = cache.setdefault("restarts", {})
+    seen = r.get("seen") if isinstance(r.get("seen"), list) else []
+    if boot_id in seen or not unexpected_restart(boot):
+        return None
+    sc = boot.get("prev_scene") if isinstance(boot.get("prev_scene"), dict) else {}
+    log = r.get("log") if isinstance(r.get("log"), list) else []
+    log.append({
+        "at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() if at is None else at)),
+        "device": device, "boot_id": boot_id, "cause": boot.get("cause"), "why": boot.get("why"),
+        "scene": sc.get("name"), "stage": sc.get("stage"), "from": sc.get("from"), "source": sc.get("source", "panel") if sc else None,
+        "prev_up_s": _int(boot.get("prev_up_s")), "prev_max_c": _int(boot.get("prev_max_c")), "version": version,
+    })
+    r["log"], r["seen"] = log[-RESTARTS_KEEP:], (seen + [boot_id])[-_SEEN_KEEP:]
+    return restart_tally(cache)
+
+
+def restart_tally(cache: dict[str, Any]) -> dict[str, int]:
+    """Unexpected restarts per scene (most first); "unknown" when no scene was recorded."""
+    log = (cache.get("restarts") or {}).get("log") if isinstance(cache.get("restarts"), dict) else None
+    counts: dict[str, int] = {}
+    for e in log if isinstance(log, list) else []:
+        name = e.get("scene") if isinstance(e, dict) and isinstance(e.get("scene"), str) else "unknown"
+        counts[name] = counts.get(name, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
 def _int(v: Any) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
@@ -88,6 +151,8 @@ def describe_boot(diag: dict[str, Any]) -> str:
         what = _CAUSE_TEXT[cause]
     else:
         what = "reset cause unknown" if cause else "reset cause not reported"
+    if (scene := scene_text(boot.get("prev_scene"))) is not None:
+        what += f" while {scene}"
     up = _int(diag.get("up_s"))
     parts = [(f"booted {_duration(up)} ago: " if up is not None else "booted: ") + what]
     if prev_up is not None:
@@ -292,6 +357,8 @@ class LumitronApiMixin:
             "orientation_preview": self.preview_view(),
             "update": panel_update_view(p),
             "diag": self.diag,
+            "restarts": {"by_scene": restart_tally(self.cache),
+                         "recent": ((self.cache.get("restarts") or {}).get("log") or [])[-10:]},
         }
 
     # ------------------------------------------------------------------ config & selection API

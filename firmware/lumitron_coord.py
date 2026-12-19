@@ -931,6 +931,7 @@ class Coordinator:
         self._recovering_error = False
         self.switch_to = None
         self._starting = name
+        self.diag.note_scene(name, "load")  # a restart from here on names this scene
         before = set(sys.modules)
         gc.collect()
         free0 = gc.mem_free() if IS_MICROPYTHON else 0
@@ -946,6 +947,7 @@ class Coordinator:
             self._unload(before)
             return
 
+        self.diag.note_scene(name, "start")
         reg = scenes.SCENES.get(name) or {}
         self.out.reset_scene(reg.get("max_brightness", getattr(mod, "BRIGHTNESS", 0.30)))
         self._sync_output_brightness(name)
@@ -959,6 +961,7 @@ class Coordinator:
         def _on_first_frame():
             self._starting = None
             self.scene_seq += 1
+            self.diag.note_scene(name, "play")
             if clear_err:
                 self.scene_error = None
 

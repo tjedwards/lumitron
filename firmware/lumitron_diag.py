@@ -14,6 +14,10 @@ every reset but not a real power cut, and costs no flash wear):
            turned healthy is not mistaken for another crash. A crash that ends in a rollback is not
            seen here (slotboot clears the counter for the fallback slot): the update event reports it.
   "diag"   [uptime_s, temp_c, max_c], written at boot and every SAVE_MS
+  "scene"  [name, stage, from]: the scene this boot was on, written the moment it changes (note_scene):
+           stage "load" (importing it), "start" (loaded, before its first frame) or "play" (showing);
+           from = the scene that played before it. Cleared at boot, so a restart before the first
+           scene reports none rather than the previous boot's.
 
 MicroPython reports a brownout as PWRON_RESET, exactly like a real power-on. RTC memory tells
 them apart: a real power cut empties it, while the supply dipping just far enough to trip the
@@ -37,6 +41,7 @@ except ImportError:
 from lumitron_run import ticks_diff
 
 SAVE_MS = 30000   # RTC write period: how stale "the last temperature before a reset" can be
+SCENE_STAGES = ("load", "start", "play")
 
 _CAUSES = (("PWRON_RESET", "power"), ("HARD_RESET", "hard"), ("WDT_RESET", "wdt"),
            ("DEEPSLEEP_RESET", "deepsleep"), ("SOFT_RESET", "soft"))
@@ -86,7 +91,20 @@ def boot_info(rtc, cause):
     if not (isinstance(d, list) and len(d) == 3):
         d = (None, None, None)
     return {"cause": cause, "why": why, "prev_up_s": _int_or_none(d[0]),
-            "prev_temp_c": _int_or_none(d[1]), "prev_max_c": _int_or_none(d[2])}
+            "prev_temp_c": _int_or_none(d[1]), "prev_max_c": _int_or_none(d[2]),
+            "prev_scene": _scene_or_none(rtc.get("scene"))}
+
+
+def _str_or_none(v):
+    return v[:24] if isinstance(v, str) and v else None
+
+
+def _scene_or_none(s):
+    """The previous boot's "scene" record as {name, stage, from}, or None."""
+    if not (isinstance(s, list) and len(s) == 3) or _str_or_none(s[0]) is None:
+        return None
+    stage = s[1] if s[1] in SCENE_STAGES else None
+    return {"name": _str_or_none(s[0]), "stage": stage, "from": _str_or_none(s[2])}
 
 
 class Diag:
@@ -102,11 +120,14 @@ class Diag:
         self.temp_c = self.max_c = None
         self._up_s = 0    # whole seconds plus a ms remainder: stays a small int (a ms total passes 2**30 in 12 days)
         self._up_ms = 0
+        self._played = None   # the last scene that reached "play" this boot (`from` of the next one)
+        self._scene = None
         self._last = now_ms
         self._saved = now_ms
         self._sample()
         # This boot's own record starts now (a reset before the first tick still leaves one); "why" is spent
-        save({"why": None, "diag": self._record(), "crash_seen": _int_or_none(rtc.get("crash")) or 0})
+        save({"why": None, "diag": self._record(), "scene": None,
+              "crash_seen": _int_or_none(rtc.get("crash")) or 0})
 
     @property
     def up_s(self):
@@ -136,6 +157,19 @@ class Diag:
         self._sample()
         self._save({"diag": self._record()})
         return True
+
+    def note_scene(self, name, stage):
+        """The coordinator moved `name` to `stage` (load / start / play): saved at once, so a restart
+        in the middle of a switch names the scene it was loading."""
+        if stage == "load":
+            self._scene = [name, stage, self._played]
+        elif self._scene is not None and self._scene[0] == name:
+            self._scene = [name, stage, self._scene[2]]
+        else:
+            self._scene = [name, stage, self._played]
+        if stage == "play":
+            self._played = name
+        self._save({"scene": self._scene})
 
     def crash_cleared(self):
         """slotboot.healthy() just cleared its crash counter: the next early crash counts from 0."""
