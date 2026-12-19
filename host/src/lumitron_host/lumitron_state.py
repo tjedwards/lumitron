@@ -91,12 +91,13 @@ def record_restart(cache: dict[str, Any], device: str, boot_id: int, diag: dict[
     """Add an unexpected restart to the cache's per-scene log, once per boot_id. Returns the per-scene
     tally when this call recorded one, else None (expected restart, or this boot is already recorded)."""
     boot = diag.get("boot") if isinstance(diag.get("boot"), dict) else {}
-    r = cache.setdefault("restarts", {})
+    r = _restarts(cache)
     seen = r.get("seen") if isinstance(r.get("seen"), list) else []
     if boot_id in seen or not unexpected_restart(boot):
         return None
+    cache["restarts"] = r  # replaces a malformed entry only once there is something to record
     sc = boot.get("prev_scene") if isinstance(boot.get("prev_scene"), dict) else {}
-    log = r.get("log") if isinstance(r.get("log"), list) else []
+    log = list(restart_log(cache))
     log.append({
         "at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() if at is None else at)),
         "device": device, "boot_id": boot_id, "cause": boot.get("cause"), "why": boot.get("why"),
@@ -107,12 +108,24 @@ def record_restart(cache: dict[str, Any], device: str, boot_id: int, diag: dict[
     return restart_tally(cache)
 
 
+def _restarts(cache: dict[str, Any]) -> dict[str, Any]:
+    """The cache's "restarts" entry, or a fresh one when it is missing or malformed (a hand-edited cache)."""
+    r = cache.get("restarts")
+    return r if isinstance(r, dict) else {}
+
+
+def restart_log(cache: dict[str, Any]) -> list[Any]:
+    """The logged unexpected restarts, oldest first ([] when missing or malformed)."""
+    log = _restarts(cache).get("log")
+    return log if isinstance(log, list) else []
+
+
 def restart_tally(cache: dict[str, Any]) -> dict[str, int]:
     """Unexpected restarts per scene (most first); "unknown" when no scene was recorded."""
-    log = (cache.get("restarts") or {}).get("log") if isinstance(cache.get("restarts"), dict) else None
     counts: dict[str, int] = {}
-    for e in log if isinstance(log, list) else []:
-        name = e.get("scene") if isinstance(e, dict) and isinstance(e.get("scene"), str) else "unknown"
+    for e in restart_log(cache):
+        sc = e.get("scene") if isinstance(e, dict) else None
+        name = sc if isinstance(sc, str) and sc else "unknown"
         counts[name] = counts.get(name, 0) + 1
     return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
@@ -358,7 +371,7 @@ class LumitronApiMixin:
             "update": panel_update_view(p),
             "diag": self.diag,
             "restarts": {"by_scene": restart_tally(self.cache),
-                         "recent": ((self.cache.get("restarts") or {}).get("log") or [])[-10:]},
+                         "recent": restart_log(self.cache)[-10:]},
         }
 
     # ------------------------------------------------------------------ config & selection API

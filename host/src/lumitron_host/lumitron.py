@@ -269,8 +269,6 @@ class LumitronController(LumitronApiMixin):
 
     def _lost(self, why: str) -> None:
         logger.info("Lumitron at %s lost (%s); searching", self.host, why)
-        if self.switch.busy and self._last_seen.get("boot_id") == self.boot_id:
-            self._last_seen["switch"] = self.switch.target  # the switch the panel went silent in
         self.switch.abort(f"the panel was lost ({why})", sw.LOST)
         self.host, self.panel, self._state_at, self._fails = None, {}, float("-inf"), 0
         self._next_probe, self._next_sweep, self._sweep_every = 0.0, time.monotonic() + PROBE_EVERY_S, SWEEP_FIRST_S
@@ -422,14 +420,17 @@ class LumitronController(LumitronApiMixin):
                 self.host, st["v"], PROTOS,
             )
         boot = st.get("boot_id")
-        if self.boot_id is not None and boot != self.boot_id:
+        rebooted = self.boot_id is not None and boot != self.boot_id
+        if rebooted:
             logger.info("Lumitron rebooted (boot %s -> %s): resume + re-sending leases", self.boot_id, boot)
             self._prev_seen = self._seen_scene(self.boot_id)
             self._reset_session()
         self.boot_id = boot if isinstance(boot, int) else None
         self.panel, self._state_at = st, now
+        # A switch still marked busy across a reboot belonged to the old boot (switch.check aborts it below)
         self._last_seen = {"boot_id": self.boot_id, "scene": st.get("playing") or st.get("scene"),
-                           "pending": st.get("pending"), "switch": self.switch.target if self.switch.busy else None}
+                           "pending": st.get("pending"),
+                           "switch": self.switch.target if self.switch.busy and not rebooted else None}
         if self.cache.get("last_host") != self.host:
             self.cache["last_host"] = self.host
             save_state_cache(self.cache, self.state_path)
@@ -459,8 +460,11 @@ class LumitronController(LumitronApiMixin):
         self.diag = {k: r.get(k) for k in ("boot", "temp_c", "max_c", "up_s")}
         b = self.diag.get("boot")
         prev, self._prev_seen = self._prev_seen, None
-        if isinstance(b, dict) and not b.get("prev_scene") and prev is not None:
-            self.diag["boot"] = b = dict(b, prev_scene=prev)  # the panel kept no record: use what the PC saw
+        # The panel kept no record (older firmware without the key, or RTC memory wiped by a power cut): use what
+        # the PC saw. An explicit null with RTC memory intact means no scene had started: keep it.
+        if (isinstance(b, dict) and not b.get("prev_scene") and prev is not None
+                and ("prev_scene" not in b or b.get("prev_up_s") is None)):
+            self.diag["boot"] = b = dict(b, prev_scene=prev)
         logger.info("Lumitron %s %s", self._device(), describe_boot(self.diag))
         if isinstance(boot, int) and (tally := record_restart(self.cache, self._device(), boot, self.diag,
                                                               self.panel.get("version"))) is not None:
@@ -763,6 +767,8 @@ class LumitronController(LumitronApiMixin):
                     s.settled(want)
                 return
         s.begin(want, self.panel, now)
+        if self._last_seen.get("boot_id") == self.boot_id:
+            self._last_seen["switch"] = want  # kept if the panel goes silent (or reboots) in this switch
         self._next_poll = now + sw.SWITCH_POLL_S
         if self.panel.get("pending") == want:
             return

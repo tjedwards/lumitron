@@ -16,8 +16,8 @@ every reset but not a real power cut, and costs no flash wear):
   "diag"   [uptime_s, temp_c, max_c], written at boot and every SAVE_MS
   "scene"  [name, stage, from]: the scene this boot was on, written the moment it changes (note_scene):
            stage "load" (importing it), "start" (loaded, before its first frame) or "play" (showing);
-           from = the scene that played before it. Cleared at boot, so a restart before the first
-           scene reports none rather than the previous boot's.
+           from = the scene that played before it. Cleared at boot and while an update check runs
+           (no scene loaded), so a restart then reports none rather than a scene that wasn't running.
 
 MicroPython reports a brownout as PWRON_RESET, exactly like a real power-on. RTC memory tells
 them apart: a real power cut empties it, while the supply dipping just far enough to trip the
@@ -170,6 +170,13 @@ class Diag:
         if stage == "play":
             self._played = name
         self._save({"scene": self._scene})
+
+    def clear_scene(self):
+        """No scene is loaded (maintenance: OTA check/install): a restart from here on names none. The next
+        scene's `from` is still the last one that played."""
+        if self._scene is not None:
+            self._scene = None
+            self._save({"scene": None})
 
     def crash_cleared(self):
         """slotboot.healthy() just cleared its crash counter: the next early crash counts from 0."""

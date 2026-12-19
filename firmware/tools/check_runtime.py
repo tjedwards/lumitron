@@ -3258,6 +3258,11 @@ def check_diag():
           "diag: the next boot reports the scene a restart hit mid-switch, then clears the record")
     nb.note_scene("mouse", "start")  # a lease straight to start (no load seen): from = last played this boot
     check(rtc["scene"] == ["mouse", "start", None], "diag: a stage without its load still records the scene")
+    nb.note_scene("mouse", "play")
+    nb.clear_scene()
+    check(rtc["scene"] is None, "diag: an update check clears the scene record (no scene is loaded)")
+    nb.note_scene("fire", "load")
+    check(rtc["scene"] == ["fire", "load", "mouse"], "diag: the scene after an update check still names the one before")
     for bad in ("junk", ["x"], [None, "play", None], ["x", "flying", 5], ["y" * 40, "play", "z"]):
         rtc["scene"] = bad
         p = ld.boot_info(rtc, "hard")["prev_scene"]

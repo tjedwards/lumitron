@@ -25,7 +25,9 @@ from lumitron_host.lumitron import (
     parse_pong,
 )
 from lumitron_host.lumitron_rules import resolve
-from lumitron_host.lumitron_state import describe_boot, record_restart, restart_tally, scene_text, unexpected_restart
+from lumitron_host.lumitron_state import (
+    describe_boot, record_restart, restart_log, restart_tally, scene_text, unexpected_restart,
+)
 
 
 # --------------------------------------------------------------------------- fake panel
@@ -261,6 +263,14 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(len(cache["restarts"]["log"]), 50)
         self.assertEqual(len(cache["restarts"]["seen"]), 20)
         self.assertEqual(restart_tally({"restarts": "junk"}), {})
+        junk: dict = {"restarts": "junk"}  # a hand-edited cache never breaks recording or the state view
+        self.assertIsNone(record_restart(junk, "d", 1, boot("soft")))
+        self.assertEqual(junk, {"restarts": "junk"})  # untouched by an expected restart
+        self.assertEqual(record_restart(junk, "d", 2, boot("wdt", scene="fire")), {"fire": 1})
+        bad_log: dict = {"restarts": {"log": 5, "seen": "x"}}
+        self.assertEqual(restart_log(bad_log), [])
+        self.assertEqual(record_restart(bad_log, "d", 3, boot("wdt")), {"unknown": 1})
+        self.assertEqual(restart_tally({"restarts": {"log": [{"scene": ""}, "x"]}}), {"unknown": 2})
 
     def test_parse_pong(self) -> None:
         p = parse_pong(b"BPONG C 21 31 987654 desktop 1\n")

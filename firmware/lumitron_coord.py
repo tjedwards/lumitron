@@ -1231,6 +1231,7 @@ class Coordinator:
         job = self.maintenance
         self.out.level = 0.0
         self.out.blank()
+        self.diag.clear_scene()  # no scene runs now: a restart during the update check names none
         gc.collect()
         try:
             await job()
