@@ -1,7 +1,11 @@
 """"Set up panel" over USB: Wi-Fi, timezone and the LAN token into the panel's device.json, then pair this PC.
 
-Recipient-facing (roadmap section 0 "Provisioning"): no esptool, only the raw REPL (panel_usb.py).
-Used by ``lumitron setup`` (cli.py) and the Manager (daemon ``/lumitron/setup/*``).
+Recipient-facing (roadmap section 0 "Provisioning"): the raw REPL (panel_usb.py). Used by ``lumitron setup`` (cli.py)
+and the Manager (daemon ``/lumitron/setup/*``).
+
+A blank board (an ESP32-S3 not running MicroPython yet, ``probe`` says ``board.blank``) first gets Lumitron itself
+when the request says ``install`` (panel_install.py): release -> image -> flash (esptool) -> install; then the
+steps below run on the new firmware. Only such a board is ever erased.
 
 Steps: connect -> check (board info; refuse old firmware / a corrupt device.json) -> wifi test (on the panel)
 -> write device.json (atomic, verified) -> save the pairing on this PC -> reboot -> find on the LAN (BPONG
@@ -24,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import panel_install as pi
 from . import panel_usb
 from .panel_usb import Panel, PanelUsbError
 
@@ -32,7 +37,8 @@ logger = logging.getLogger(__name__)
 TOKEN_CHARS = set(string.ascii_letters + string.digits + "_-")
 FIND_TIMEOUT_S = 90.0   # reset + Wi-Fi connect (12 s) + NTP + coordinator start, with margin
 PAIR_TIMEOUT_S = 30.0   # state replies after the first BPONG (the control loop settles after boot)
-STEPS = ("connect", "check", "wifi", "write", "save", "reboot", "find", "pair")
+INSTALL_STEPS = ("release", "image", "flash", "install")   # blank boards only (panel_install.py)
+STEPS = INSTALL_STEPS + ("connect", "check", "wifi", "write", "save", "reboot", "find", "pair")
 
 Progress = Callable[[str, str, str], None]   # (step, state: running/done/skipped/failed, detail)
 
@@ -212,6 +218,8 @@ class SetupRequest:
     tz: tuple[float, bool] | None = None   # None: keep the panel's timezone
     test_wifi: bool = True
     hardware: dict[str, Any] | None = None  # None: keep the panel's profile and power settings
+    install: bool = False            # a blank board: erase it and install Lumitron first (needs hardware)
+    channel: str = "stable"          # with install: the release channel to install and follow
 
 
 @dataclass
@@ -227,16 +235,25 @@ class SetupResult:
                 "message": self.message}
 
 
+def hardware_info() -> dict[str, Any]:
+    return {"presets": HARDWARE_PRESETS, "profiles": list(PROFILES), "min_usb_ma": {p: min_usb_ma(p) for p in PROFILES}}
+
+
 def probe(port: str, transport: Any = None, scan: bool = True) -> dict[str, Any]:
-    """Board info (+ the networks it sees), then reset it so it isn't left halted. Blocking."""
+    """Board info (+ the networks it sees), then reset it so it isn't left halted. Blocking.
+    A blank board (no MicroPython yet) isn't opened: ``board`` is ``{"blank": true, ...}``."""
+    usb = pi.port_info(port)
+    if usb is not None and pi.is_blank(usb):
+        return {"board": {"blank": True, "device_id": None, "version": None, "supports_setup": False,
+                          "usb_id": f"{usb.vid:04x}:{usb.pid:04x}", "description": usb.description},
+                "networks": [], "hardware": hardware_info()}
     panel = Panel.open(port, transport)
     try:
         info = panel.info()
         nets = panel.scan_wifi() if scan else []
     finally:
         panel.reset()
-    return {"board": info, "networks": nets, "hardware": {"presets": HARDWARE_PRESETS, "profiles": list(PROFILES),
-                                                          "min_usb_ma": {p: min_usb_ma(p) for p in PROFILES}}}
+    return {"board": info, "networks": nets, "hardware": hardware_info()}
 
 
 RESTART_KEYS = ("device_id", "version", "reset_cause", "uptime_ms", "power", "wifi_ssid", "wifi_networks")
@@ -265,6 +282,56 @@ def rollback(port: str, transport: Any = None) -> dict[str, Any]:
     if not res.get("ok"):
         raise PanelUsbError(str(res.get("problem") or "the panel refused the roll back"))
     return res
+
+
+def _percent(progress: Progress, step: str, what: str) -> Callable[[int, int], None]:
+    last = [-1]
+
+    def cb(done: int, total: int) -> None:
+        pct = int(done * 100 / total) if total else 0
+        if pct // 5 != last[0]:
+            last[0] = pct // 5
+            progress(step, "running", f"{what} {pct}%")
+    return cb
+
+
+def install_phase(req: SetupRequest, progress: Progress, transport: Any = None) -> str:
+    """Blocking: put Lumitron on a blank board (panel_install.py). Returns the board's MicroPython port.
+    Refuses (nothing erased) unless the port is an Espressif board that isn't running MicroPython."""
+    usb = pi.port_info(req.port)
+    if usb is None or not pi.is_blank(usb):
+        raise SetupError(f"{req.port} is not a blank ESP32 board (it is missing or already runs MicroPython): "
+                         "nothing was erased")
+    try:
+        progress("release", "running", req.channel)
+        rel = pi.fetch_release(req.channel, progress=_percent(progress, "release", "downloading"))
+        progress("release", "done", f"Lumitron {rel.version} ({rel.channel})")
+        mp = rel.manifest["micropython"]
+        progress("image", "running", f"MicroPython {mp['version']}")
+        image = pi.fetch_micropython(rel, progress=_percent(progress, "image", f"MicroPython {mp['version']}"))
+        progress("image", "done", f"MicroPython {mp['version']} ({mp['build']}), verified")
+        progress("flash", "running", "erasing and writing the board (about a minute)")
+        pi.flash(req.port, image)
+        port = pi.wait_for_micropython()
+        if port is None:
+            raise SetupError("the board did not come back after the flash: unplug it, plug it back in, then run the "
+                             "setup again (it will skip straight to the install)")
+        progress("flash", "done", f"MicroPython {mp['version']} on {port}")
+        progress("install", "running", f"Lumitron {rel.version}")
+        try:
+            panel = Panel.open(port, transport)
+        except PanelUsbError as e:
+            raise SetupError(str(e)) from e
+        try:
+            pi.install_release(panel, rel, progress=_percent(progress, "install", f"Lumitron {rel.version}"))
+        except PanelUsbError as e:
+            raise SetupError(f"installing Lumitron failed: {e}") from e
+        finally:
+            panel.close()
+        progress("install", "done", f"Lumitron {rel.version} ({rel.channel})")
+        return port
+    except pi.InstallError as e:
+        raise SetupError(str(e)) from e
 
 
 def usb_phase(req: SetupRequest, progress: Progress,
@@ -303,6 +370,8 @@ def usb_phase(req: SetupRequest, progress: Progress,
             if hw is None:
                 raise SetupError(why)
         new, token = merge_device_json(existing, req.ssid, req.password, req.tz, hardware=hw)
+        if req.install:   # follow the channel it was installed from
+            new["channel"] = req.channel
         panel.write_device_json(new)
         progress("write", "done", "device.json saved and verified")
         return panel, info, token, test_ip
@@ -392,6 +461,12 @@ async def _run_setup(req: SetupRequest, progress: Progress, save_pairing: Callab
         why = check_tz(*req.tz)
         if why:
             raise SetupError(why)
+    if req.install:
+        if req.hardware is None:
+            raise SetupError("a new board needs its panel size and power settings")
+        if req.channel not in ("stable", "beta"):
+            raise SetupError('channel must be "stable" or "beta"')
+        req.port = await asyncio.to_thread(install_phase, req, progress, transport)
     panel, info, token, test_ip = await asyncio.to_thread(usb_phase, req, progress, transport)
     device_id = str(info.get("device_id") or "")
     try:
@@ -485,6 +560,9 @@ class SetupService:
         found = [p for p in await asyncio.to_thread(ports or panel_usb.find_ports) if p.espressif]
         if not found:
             return False, "no Lumitron panel on USB"
+        if pi.is_blank(found[0]):
+            return False, (f"the board on {found[0].device} has no Lumitron firmware yet: use Set up panel in the "
+                           "Manager to install it")
         async with self._usb:
             try:
                 res = await asyncio.to_thread(restart, found[0].device, self._transport(found[0].device))
@@ -589,8 +667,16 @@ class SetupService:
             _, why = check_hardware(hw)
             if why:
                 return None, why
+        install = data.get("install", False)
+        channel = data.get("channel", "stable")
+        if not isinstance(install, bool):
+            return None, "install must be true or false"
+        if install and hw is None:
+            return None, "a new board needs hardware (panel size and power)"
+        if channel not in ("stable", "beta"):
+            return None, 'channel must be "stable" or "beta"'
         return SetupRequest(port, ssid, password if ssid is not None else None, tz,  # type: ignore[arg-type]
-                            bool(data.get("test_wifi", True)), hw), ""
+                            bool(data.get("test_wifi", True)), hw, install, channel), ""
 
     def _start(self, coro: Awaitable[None]) -> None:
         self.state, self.steps, self.result, self.error = "running", {}, None, ""

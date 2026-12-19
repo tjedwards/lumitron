@@ -148,6 +148,14 @@ SELFCHECK_MODULES = (
     "lumitron_host.panel_usb", "lumitron_host.displays.ddc_enum", "lumitron_host.host_update",
     "lumitron_host.imagefile", "lumitron_host.recent", "lumitron_host.image_ops", "lumitron_host.image_cmd",
     "windows_toasts", "mss",
+    "lumitron_host.panel_install", "esptool", "esptool.cmds", "esptool.targets.esp32s3",   # blank-board install
+)
+# Data files the frozen app needs for a blank-board install: the panel's boot layer and esptool's ESP32-S3 stub.
+SELFCHECK_DATA = (
+    ("lumitron_host", "lumitron_assets/panel_boot/slotboot.py"),
+    ("lumitron_host", "lumitron_assets/panel_boot/boot.py"),
+    ("lumitron_host", "lumitron_assets/panel_boot/main.py"),
+    ("esptool", "targets/stub_flasher/1/esp32s3.json"),
 )
 
 
@@ -164,6 +172,15 @@ def _selfcheck(argv):
         except Exception as e:  # noqa: BLE001
             bad += 1
             lines.append("FAIL %s: %r" % (name, e))
+    from importlib import resources
+
+    for pkg, rel in SELFCHECK_DATA:
+        try:
+            ok = resources.files(pkg).joinpath(rel).is_file()
+        except Exception:  # noqa: BLE001
+            ok = False
+        bad += not ok
+        lines.append(("ok   " if ok else "FAIL missing ") + pkg + "/" + rel)
     if not bad:
         try:
             import serial.tools.list_ports

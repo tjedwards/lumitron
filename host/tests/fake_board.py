@@ -201,6 +201,9 @@ class FakeBoard:
                 self.path, self.mode, self.closed = path, mode, False
                 if "w" in mode:
                     self.buf = io.BytesIO()
+                elif "a" in mode:
+                    self.buf = io.BytesIO(board.fs.get(path, b""))
+                    self.buf.seek(0, io.SEEK_END)
                 else:
                     if path not in board.fs:
                         raise OSError(2, "ENOENT")
@@ -224,7 +227,7 @@ class FakeBoard:
                 if not self.closed:
                     self.closed = True
                     board.open_files -= 1
-                    if "w" in self.mode:
+                    if "w" in self.mode or "a" in self.mode:
                         board.fs[self.path] = self.buf.getvalue()
 
             def __enter__(self):
@@ -248,10 +251,21 @@ class FakeBoard:
                 raise OSError(2, "ENOENT")
             del board.fs[p]
 
-        os_mod.rename, os_mod.remove = rename, remove
+        def mkdir(d):
+            if d in board.dirs:
+                raise OSError(17, "EEXIST")
+            board.dirs.add(d)
+
+        def listdir(d):
+            d = d.rstrip("/") or "/"
+            if d not in board.dirs:
+                raise OSError(2, "ENOENT")
+            pre = d.rstrip("/") + "/"
+            return sorted({p[len(pre):].split("/")[0] for p in board.fs if p.startswith(pre)})
+
+        os_mod.rename, os_mod.remove, os_mod.mkdir = rename, remove, mkdir
         os_mod.statvfs = lambda p: (4096, 4096, 512, 380, 380, 0, 0, 0, 0, 255)
-        os_mod.listdir = lambda d: sorted({p[len(d.rstrip("/")) + 1:].split("/")[0] for p in board.fs
-                                           if p.startswith(d.rstrip("/") + "/")})
+        os_mod.listdir = listdir
 
         sys_mod = types.ModuleType("sys")
         sys_mod.path = board.sys_path

@@ -9,6 +9,9 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
 datas = collect_data_files("lumitron_host")      # QML, assets
+# The panel's frozen boot layer (panel_install.py writes it onto a blank board): .py files, which collect_data_files
+# leaves out unless asked.
+datas += collect_data_files("lumitron_host", subdir="lumitron_assets/panel_boot", include_py_files=True)
 datas += copy_metadata("lumitron")               # importlib.metadata.version("lumitron") -> update checks
 binaries = []
 hiddenimports = ["lumitron_host.cli", "lumitron_host.ui.pyside_host", "lumitron_host.host_update",
@@ -19,8 +22,9 @@ hiddenimports += collect_submodules("lumitron_host.oslayer.windows")
 # pyserial picks its port enumerator (serial.tools.list_ports_windows) at import time and monitorcontrol its
 # Dxva2 backend, both behind lazy imports ("Set up panel over USB", DDC/CI). `Lumitron.exe --selfcheck` in the
 # release job imports them from the frozen app.
-hiddenimports += ["lumitron_host.panel_usb", "lumitron_host.displays.ddc_enum"]
-for pkg in ("windows_toasts", "winrt", "mss", "serial", "monitorcontrol"):
+hiddenimports += ["lumitron_host.panel_usb", "lumitron_host.panel_install", "lumitron_host.displays.ddc_enum"]
+# esptool flashes blank boards (imported lazily); its flasher stubs are JSON data files inside the package.
+for pkg in ("windows_toasts", "winrt", "mss", "serial", "monitorcontrol", "esptool", "esp_pylib"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

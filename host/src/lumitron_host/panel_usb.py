@@ -32,6 +32,7 @@ RAW_BANNER = b"raw REPL; CTRL-B to exit\r\n>"
 DEVICE_JSON = "/device.json"
 CHUNK = 256                      # plain raw mode: bytes per write (no flow control there)
 B64_LINE = 600                   # raw bytes per a2b_base64 call when writing a file
+WRITE_PIECE = 6000               # raw bytes per snippet when writing a file (the board compiles each snippet in RAM)
 
 
 class PanelUsbError(Exception):
@@ -561,14 +562,17 @@ class Panel:
         return _last_line(self.repl.exec(HASH_CODE % path, f"hash {path}"))
 
     def write_file_atomic(self, path: str, data: bytes) -> None:
-        """<path>.tmp in chunks, check its sha256 on the board, os.rename over path, check again."""
+        """<path>.tmp in chunks, check its sha256 on the board, os.rename over path, check again.
+        Large files go in several snippets of WRITE_PIECE bytes (the first creates the file, the rest append)."""
         tmp = path + ".tmp"
         want = hashlib.sha256(data).hexdigest()
-        lines = ["import binascii", f"f = open({tmp!r}, 'wb')", "try:"]
-        chunks = [f"    f.write(binascii.a2b_base64({b64(data[i:i + B64_LINE])!r}))"
-                  for i in range(0, len(data), B64_LINE)]
-        lines += chunks or ["    pass"]
-        lines += ["finally:", "    f.close()"]
+
+        def snippet(piece: bytes, mode: str) -> str:
+            lines = ["import binascii", f"f = open({tmp!r}, {mode!r})", "try:"]
+            lines += [f"    f.write(binascii.a2b_base64({b64(piece[i:i + B64_LINE])!r}))"
+                      for i in range(0, len(piece), B64_LINE)] or ["    pass"]
+            lines += ["finally:", "    f.close()"]
+            return "\n".join(lines) + "\n"
 
         def _remove_tmp() -> None:
             try:
@@ -577,7 +581,9 @@ class Panel:
                 pass
 
         try:
-            self.repl.exec("\n".join(lines) + "\n", f"write {tmp}")
+            pieces = [data[i:i + WRITE_PIECE] for i in range(0, len(data), WRITE_PIECE)] or [b""]
+            for n, piece in enumerate(pieces):
+                self.repl.exec(snippet(piece, "wb" if n == 0 else "ab"), f"write {tmp}")
             if self.file_sha256(tmp) != want:
                 raise PanelUsbError(f"{tmp} did not verify on the panel (nothing replaced)")
             self.repl.exec(f"import os\nos.rename({tmp!r}, {path!r})\n", f"rename {path}")

@@ -5,6 +5,8 @@ import QtQuick.Layouts
 // "Set up panel" over USB: pick the port, see the board, choose its Wi-Fi (networks the panel itself sees) and
 // timezone, then the daemon writes device.json, restarts the panel and pairs this PC (/lumitron/setup/*,
 // panel_setup.py). The password goes out once in the apply request and is cleared from the field right after.
+// A blank board (probe: board.blank, no MicroPython yet) is offered "Erase and install Lumitron" first
+// (panel_install.py: download the release + MicroPython, flash, install), with its hardware settings required.
 Popup {
     id: dlg
     parent: Overlay.overlay
@@ -33,6 +35,8 @@ Popup {
     property bool hwExpert: false
     property string hwProfile: ""
     property bool sensing: false
+    property bool beta: false             // blank board: install the beta channel instead of stable
+    readonly property bool blank: board.blank === true
     property bool rbConfirm: false        // "Roll back panel": a second click confirms
     property bool rbBusy: false
     property string rbMessage: ""
@@ -98,7 +102,8 @@ Popup {
         ? "Wi-Fi “" + board.wifi_ssid + "”" + (knownNets.length > 1 ? " + " + (knownNets.length - 1) + " more" : "")
         : knownNets.length === 1 ? "Wi-Fi “" + knownNets[0] + "”"
         : knownNets.length > 1 ? knownNets.length + " known Wi-Fi networks" : "no Wi-Fi yet"
-    readonly property var stepNames: ({ "connect": "Connect over USB", "check": "Check the panel",
+    readonly property var stepNames: ({ "release": "Download Lumitron", "image": "Download MicroPython",
+        "flash": "Erase and flash the board", "install": "Install Lumitron on the board", "connect": "Connect over USB", "check": "Check the panel",
         "wifi": "Try the Wi-Fi on the panel", "write": "Save the settings on the panel", "save": "Save the pairing on this PC",
         "reboot": "Restart the panel", "find": "Find the panel on the network", "pair": "Pair" })
 
@@ -117,16 +122,18 @@ Popup {
         Store.request("POST", "/lumitron/setup/probe", { "port": port }, function(code, body) {
             if (code !== 200) { error = Store.errText(code, body); stage = "ports"; return; }
             board = body.board || {}; networks = body.networks || [];
-            hwInfo = body.hardware || {}; hwEdit = false; hwExpert = false; rbConfirm = false; rbMessage = "";
+            hwInfo = body.hardware || {}; hwEdit = board.blank === true; hwExpert = false; rbConfirm = false; rbMessage = "";
+            beta = false;
             hwProfile = board.profile || "21x32";
             var cur = presetFor(board.power);
             choosePreset(cur || "box-a");
             if (!cur && board.power) {   // a custom setup: show its numbers as they are
-                var pw = Store.obj(board.power);
-                senseField.text = pw.sense_pin !== undefined ? String(pw.sense_pin) : "";
-                if (pw.usb_total_ma) usbField.text = String(pw.usb_total_ma);
-                if (pw.main_total_ma) mainField.text = String(pw.main_total_ma);
-                railMain.checked = pw.rail_default === "main";
+                // (not `var pw`: it is hoisted and would hide the password field's id `pw` below)
+                var cp = Store.obj(board.power);
+                senseField.text = cp.sense_pin !== undefined ? String(cp.sense_pin) : "";
+                if (cp.usb_total_ma) usbField.text = String(cp.usb_total_ma);
+                if (cp.main_total_ma) mainField.text = String(cp.main_total_ma);
+                railMain.checked = cp.rail_default === "main";
                 hwPreset = "";
             }
             ssid = board.wifi_ssid || (networks.length ? networks[0].ssid : "");
@@ -159,7 +166,8 @@ Popup {
         }
         var req = { "port": port, "tz_offset": tzOffset, "us_dst": dstSwitch.checked };
         if (!keepWifi) { req.ssid = ssid; req.password = pw.text; }
-        if (hwEdit) req.hardware = hardwareRequest();
+        if (hwEdit || blank) req.hardware = hardwareRequest();
+        if (blank) { req.install = true; req.channel = beta ? "beta" : "stable"; }
         pw.text = "";
         stage = "running"; job = ({});
         Store.request("POST", "/lumitron/setup/apply", req, function(code, body) {
@@ -224,9 +232,22 @@ Popup {
             visible: dlg.stage === "form"
             spacing: 10
             Text {
+                visible: !dlg.blank
                 Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.text; font.pixelSize: 12
                 text: "Panel " + (dlg.board.device_id || "?") + " · firmware " + (dlg.board.version || "?")
                       + " · " + dlg.wifiText
+            }
+            // A new board: Lumitron gets installed first
+            Text {
+                visible: dlg.blank
+                Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.text; font.pixelSize: 12
+                text: "This board (USB " + (dlg.board.usb_id || "?") + ") has no Lumitron firmware yet. Setup downloads "
+                      + "Lumitron and MicroPython (about 2 MB), erases the board and installs them, then saves the "
+                      + "settings below. It takes a few minutes; keep the board plugged in."
+            }
+            ToggleSwitch {
+                visible: dlg.blank; text: "Install the beta channel (newer, less tested)"
+                checked: dlg.beta; onToggled: (next) => dlg.beta = next
             }
             Text {
                 visible: dlg.board.supports_setup === false
@@ -240,7 +261,7 @@ Popup {
             ColumnLayout {
                 visible: !dlg.keepWifi
                 spacing: 6
-                Caption { text: "Network (2.4 GHz networks the panel can see)" }
+                Caption { text: dlg.blank ? "Network (2.4 GHz)" : "Network (2.4 GHz networks the panel can see)" }
                 Flow {
                     Layout.fillWidth: true; spacing: 6
                     Repeater {
@@ -269,14 +290,26 @@ Popup {
             }
             // Hardware: what the box is built like (profile + power). Off = keep the board's own settings.
             Text {
+                visible: !dlg.blank
                 Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.dim; font.pixelSize: 11
                 text: "Hardware: " + (dlg.board.profile || "?") + " · " + dlg.powerText
                       + (dlg.sense.pin !== undefined ? " · Molex power " + (dlg.sense.high ? "detected" : "not detected")
                          + " on GP" + dlg.sense.pin + (dlg.sense.configured ? "" : " (not configured)") : "")
             }
             ToggleSwitch {
+                visible: !dlg.blank
                 text: "Change hardware settings"
                 checked: dlg.hwEdit; onToggled: (next) => dlg.hwEdit = next
+            }
+            // A new board has no size yet: ask up front (columns x LEDs per column, as on the panel's label)
+            Caption { visible: dlg.blank; text: "Panel size (columns x rows)" }
+            Flow {
+                visible: dlg.blank
+                Layout.fillWidth: true; spacing: 6
+                Repeater {
+                    model: dlg.hwInfo.profiles || []
+                    Pill { text: modelData; selected: dlg.hwProfile === modelData; onClicked: dlg.hwProfile = modelData }
+                }
             }
             ColumnLayout {
                 visible: dlg.hwEdit
@@ -336,14 +369,16 @@ Popup {
                 }
             }
             Pill {
-                text: "Save and restart panel"; selected: enabled
-                enabled: dlg.board.supports_setup === true && tzField.acceptableInput && (dlg.keepWifi || dlg.ssid !== "")
+                text: dlg.blank ? "Erase and install Lumitron" : "Save and restart panel"; selected: enabled
+                enabled: (dlg.board.supports_setup === true || dlg.blank) && tzField.acceptableInput
+                    && (dlg.keepWifi || dlg.ssid !== "")
                     && (!dlg.hwEdit || (railMain.checked ? mainField.acceptableInput : usbField.acceptableInput)
                         && (senseField.text.trim() === "" || senseField.acceptableInput))
                 onClicked: dlg.apply()
             }
             // Recovery: what the BOOT button does at power-on, without opening the box
             RowLayout {
+                visible: !dlg.blank
                 spacing: 8
                 Pill {
                     text: dlg.rbBusy ? "Rolling back…" : dlg.rbConfirm ? "Click again to roll back" : "Roll back to the previous firmware"

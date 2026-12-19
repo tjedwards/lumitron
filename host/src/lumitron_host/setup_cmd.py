@@ -5,6 +5,7 @@
     lumitron setup --keep-wifi          # only timezone + token + pairing
     lumitron setup --pair-only          # no USB: find the already set-up panel on the LAN and check the token
     lumitron setup --list-ports
+    lumitron setup --install --profile 21x32 --power box-a   # a blank board: erase it, install Lumitron, set up
 """
 
 from __future__ import annotations
@@ -43,6 +44,13 @@ def add_parser(sub: Any) -> None:
                      help="Follow US daylight saving rules")
     dst.add_argument("--no-us-dst", dest="us_dst", action="store_false", help="No daylight saving")
     p.add_argument("--pair-only", action="store_true", help="Only find the panel on the LAN and check the token")
+    p.add_argument("--install", action="store_true",
+                   help="A blank board (no Lumitron yet): erase it and install Lumitron without asking first")
+    p.add_argument("--profile", choices=ps.PROFILES, help="Panel size (default for a new board: 21x32)")
+    p.add_argument("--power", choices=[h["id"] for h in ps.HARDWARE_PRESETS],
+                   help="How the panel is powered (default for a new board: box-a, Molex + USB with sense on GP4)")
+    p.add_argument("--channel", choices=("stable", "beta"), default="stable",
+                   help="Release channel to install on a new board (default: stable)")
     p.add_argument("--timeout", type=float, default=ps.FIND_TIMEOUT_S, help=argparse.SUPPRESS)
 
 
@@ -79,6 +87,19 @@ def _choose_port(args: argparse.Namespace) -> str | None:
     if pick.isdigit() and 1 <= int(pick) <= len(ports):
         return ports[int(pick) - 1].device
     return pick or None
+
+
+def _preset_label(preset_id: str) -> str:
+    return next(h["label"] for h in ps.HARDWARE_PRESETS if h["id"] == preset_id)
+
+
+def _new_board_hardware(args: argparse.Namespace, current_profile: str | None = None) -> dict[str, Any]:
+    """--profile / --power as a checked hardware request (defaults: 21x32, box-a)."""
+    preset = next(h for h in ps.HARDWARE_PRESETS if h["id"] == (args.power or "box-a"))
+    hw, why = ps.check_hardware({"profile": args.profile or current_profile or "21x32", "power": preset["power"]})
+    if hw is None:  # the presets are valid for every profile; a guard, not a user path
+        raise SystemExit(f"Error: {why}")
+    return hw
 
 
 def _fmt_tz(tz: tuple[float, bool]) -> str:
@@ -131,19 +152,35 @@ def run(cfg: Any, args: argparse.Namespace) -> int:
     password: str | None = None
     try:
         if args.keep_wifi:
-            info = ps.probe(port, scan=False)["board"]
+            got = ps.probe(port, scan=False)
         else:
             print("Asking the panel what it sees (its lights pause for a moment)...")
             got = ps.probe(port, scan=args.ssid is None)
-            info = got["board"]
+        info = got["board"]
     except panel_usb.PanelUsbError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
-    print(f"Panel {info.get('device_id')}: firmware {info.get('version')}, MicroPython {info.get('micropython')}"
-          f"{', Wi-Fi ' + repr(info['wifi_ssid']) if info.get('wifi_ssid') else ', no Wi-Fi yet'}")
-    if not info.get("supports_setup"):
-        print("This panel's firmware predates USB setup: let it update first.", file=sys.stderr)
-        return 1
+    install = bool(info.get("blank"))
+    hardware = None
+    if install:
+        hardware = _new_board_hardware(args)
+        print(f"The board on {port} ({info.get('usb_id')}) has no Lumitron firmware yet.\n"
+              f"Setup will download Lumitron ({args.channel}) and MicroPython, ERASE the board and install them, "
+              f"as a {hardware['profile']} panel powered by: {_preset_label(args.power or 'box-a')}.")
+        if args.keep_wifi:
+            print("Error: a new board has no Wi-Fi to keep: leave out --keep-wifi", file=sys.stderr)
+            return 1
+        if not args.install and _ask("Erase the board and install Lumitron? (yes/no)", "no").lower() not in ("y", "yes"):
+            print("Nothing was changed.")
+            return 1
+    else:
+        print(f"Panel {info.get('device_id')}: firmware {info.get('version')}, MicroPython {info.get('micropython')}"
+              f"{', Wi-Fi ' + repr(info['wifi_ssid']) if info.get('wifi_ssid') else ', no Wi-Fi yet'}")
+        if not info.get("supports_setup"):
+            print("This panel's firmware predates USB setup: let it update first.", file=sys.stderr)
+            return 1
+        if args.profile or args.power:
+            hardware = _new_board_hardware(args, info.get("profile"))
     if not args.keep_wifi:
         if args.ssid is not None:
             ssid, secure = args.ssid, True
@@ -177,7 +214,8 @@ def run(cfg: Any, args: argparse.Namespace) -> int:
         except ConfigUnreadable as e:
             raise ps.SetupError(f"{e}: fix lumitron.json by hand first") from e
 
-    req = ps.SetupRequest(port, ssid, password, tz, test_wifi=not args.no_wifi_test)
+    req = ps.SetupRequest(port, ssid, password, tz, test_wifi=not args.no_wifi_test, hardware=hardware,
+                          install=install, channel=args.channel)
     print(f"Setting up the panel ({_fmt_tz(tz)}):")
     try:
         res = asyncio.run(ps.run_setup(req, _progress, save, find_timeout=args.timeout))
