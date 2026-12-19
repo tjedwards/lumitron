@@ -179,6 +179,7 @@ ScrollView {
             readonly property var hu: Store.hostUpdate
             readonly property string hostLine: {
                 if (!Store.apiUp) return "Daemon offline";
+                if (hu.off === true) return "Update checks are off";
                 if (!Store.hostUpdatesOn) return hu.disabled ? "Update checks are off: " + hu.disabled : "Update checks are off";
                 if (Store.hostChecking || hu.checking) return "Checking…";
                 if (hu.installing) return hu.kind === "uv-tool" ? "Installing update…" : "Downloading update…";
@@ -235,6 +236,13 @@ ScrollView {
                 canSchedule: updatesCard.hu.kind === "installer" && updatesCard.hu.scheduled !== Store.hostUpdateVersion
                 onInstall: Store.installHostUpdate()
                 onSchedule: Store.scheduleHostUpdate()
+            }
+            ToggleSwitch {
+                Layout.leftMargin: 18
+                text: "Check for PC app updates"
+                enabled: Store.apiUp && !updatesCard.hu.installing
+                checked: updatesCard.hu.off !== true
+                onToggled: (next) => Store.setHostUpdateChecks(next)
             }
             TextEdit {      // the command to run (Linux), or why the update could not start; selectable to copy
                 visible: Store.hostUpdateMessage !== ""

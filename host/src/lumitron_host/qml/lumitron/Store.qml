@@ -394,6 +394,14 @@ QtObject {
             poll();
         });
     }
+    function setHostUpdateChecks(on) {     // Settings toggle: [updates] check_host, applied at once
+        hostUpdateMessage = "";
+        hostUpdateFailed = false;
+        request("POST", "/lumitron/update", { "source": "host", "action": "settings", "check": on === true }, function(code, body) {
+            if (code !== 200) failed(errText(code, body));
+            poll();
+        });
+    }
     function checkHostUpdate() {
         if (hostChecking) return;
         hostChecking = true;

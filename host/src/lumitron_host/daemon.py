@@ -36,6 +36,8 @@ from .updates import HostUpdateSource, PanelUpdateSource, UpdateNotifier, panel_
 logger = logging.getLogger("lumitron_host.daemon")
 
 MAX_HTTP_BODY = 65536
+# host_update status when [updates] check_host = false: Settings shows the reason instead of a bare "off"
+_HOST_UPDATES_OFF = {"enabled": False, "off": True, "disabled": "turned off in Settings"}
 LUMITRON_UI_QML = Path(__file__).resolve().parent / "lumitron_manager.qml"
 LUMITRON_UI_UNIT = "lumitron-ui"
 LUMITRON_UI_CAPTION = "Lumitron"
@@ -178,14 +180,7 @@ class LGC6Daemon:
         self.update_notifier = UpdateNotifier(self.notifier)
         self.update_notifier.register_source(self.panel_updates)
         self.host_updates: HostUpdateSource | None = None
-        if cfg.updates.check_host:
-            # "Update now": Windows launches the installer, which waits for this process to exit; a Linux uv tool
-            # install has already replaced the app, so systemd restarts the unit
-            self.host_updates = HostUpdateSource(
-                get_channel=lambda: self.cfg.updates.channel,
-                on_restart=self._restart_after_host_update,
-            )
-            self.update_notifier.register_source(self.host_updates)
+        self._set_host_updates(cfg.updates.check_host)
         self.inhibitor: KeepAwake | None = None
 
         self._sleep_delay: DelayLock | None = None
@@ -1656,6 +1651,20 @@ class LGC6Daemon:
         await self._send_desktop_notification("Lumitron", ("Panel " + msg) if ok else "Couldn't restart the panel: " + msg)
         return ok
 
+    def _set_host_updates(self, on: bool) -> None:
+        """Start or stop the PC app's own update checks ([updates] check_host; the Settings toggle)."""
+        if on and self.host_updates is None:
+            # "Update now": Windows launches the installer, which waits for this process to exit; a Linux uv tool
+            # install has already replaced the app, so systemd restarts the unit
+            self.host_updates = HostUpdateSource(
+                get_channel=lambda: self.cfg.updates.channel,
+                on_restart=self._restart_after_host_update,
+            )
+            self.update_notifier.register_source(self.host_updates)
+        elif not on and self.host_updates is not None:
+            self.update_notifier.unregister_source("host")
+            self.host_updates = None
+
     def _restart_after_host_update(self) -> str | None:
         """HostUpdateSource.on_restart: None once the restart is under way, else why it can't restart."""
         if sys.platform == "win32":
@@ -1747,7 +1756,7 @@ class LGC6Daemon:
                 focus = getattr(self, "_ui_focus", {"seq": 0, "tab": None, "scene": None, "toast": None})
                 return 200, {
                     **b.get_state(),
-                    "host_update": hs.status() if hs is not None else {"enabled": False},
+                    "host_update": hs.status() if hs is not None else _HOST_UPDATES_OFF,
                     "ui_focus": dict(focus),
                 }
             if path == "/lumitron/recent":
@@ -1781,8 +1790,23 @@ class LGC6Daemon:
                 if method == "GET":
                     view = panel_update_view(b.panel)
                     hs = getattr(self, "host_updates", None)
-                    return 200, {**view, "host": hs.status() if hs is not None else {"enabled": False}}
+                    return 200, {**view, "host": hs.status() if hs is not None else _HOST_UPDATES_OFF}
                 action = data.get("action", "install")
+                if data.get("source") == "host" and action == "settings":
+                    on = data.get("check")
+                    if not isinstance(on, bool):
+                        return 400, {"error": 'POST {"source": "host", "action": "settings", "check": bool}'}
+                    if (self.host_updates is not None) == on and self.cfg.updates.check_host == on:
+                        hs = self.host_updates
+                        return 200, {"ok": True, "host": hs.status() if hs is not None else _HOST_UPDATES_OFF}
+                    if self.host_updates is not None and (self.host_updates.installing or self.host_updates._restarting):
+                        return 409, {"error": "A PC app update is installing"}
+                    self.cfg.updates.check_host = on
+                    self.cfg.save()
+                    self._set_host_updates(on)
+                    logger.info("PC app update checks: %s", "on" if on else "off")
+                    hs = self.host_updates
+                    return 200, {"ok": True, "host": hs.status() if hs is not None else _HOST_UPDATES_OFF}
                 if data.get("source") == "host":
                     hs = getattr(self, "host_updates", None)
                     if hs is None or hs.disabled:

@@ -503,6 +503,12 @@ class UpdateNotifier:
         """
         self._sources[source.name] = source
 
+    def unregister_source(self, name: str) -> None:
+        """Stop polling a source (the PC app's update checks turned off in Settings)."""
+        self._sources.pop(name, None)
+        self.available.pop(name, None)
+        self._pending_apply.discard(name)
+
     def get_source(self, name: str) -> UpdateSource | None:
         return self._sources.get(name)
 
