@@ -24,6 +24,7 @@ from lumitron_host.lumitron import (
     parse_pong,
 )
 from lumitron_host.lumitron_rules import resolve
+from lumitron_host.lumitron_state import describe_boot
 
 
 # --------------------------------------------------------------------------- fake panel
@@ -62,6 +63,7 @@ class FakePanel(asyncio.DatagramProtocol):
         self.stall = False              # a queued switch never presents a frame
         self.fail_scenes: set[str] = set()  # these are queued, then fail with scene_error
         self.catalog_extra: dict[str, dict] = {}  # extra catalogue fields per scene (max_brightness, ...)
+        self.diag: dict | None = None   # the `diag` reply (lumitron_diag); None: older firmware ("unknown cmd")
         self._switch_at = 0.0
         self.transport: asyncio.DatagramTransport | None = None
         self.udp_port = 0
@@ -153,6 +155,8 @@ class FakePanel(asyncio.DatagramProtocol):
             elif req["name"] == "resume":
                 self.rail = "main"
             res["rail"] = self.rail
+        elif cmd == "diag" and self.diag is not None:
+            res.update(self.diag)
         else:
             res = {"ok": False, "error": "unknown cmd"}
         res.update(id=req.get("id"), v=1)
@@ -191,6 +195,26 @@ class FakePanel(asyncio.DatagramProtocol):
 
 
 class PureHelpers(unittest.TestCase):
+    def test_describe_boot(self) -> None:
+        def boot(cause, why=None, up=None, t=None, mx=None):
+            return {"cause": cause, "why": why, "prev_up_s": up, "prev_temp_c": t, "prev_max_c": mx}
+
+        line = describe_boot({"boot": boot("power", up=3720, t=58, mx=61), "temp_c": 44, "max_c": 44, "up_s": 240})
+        self.assertEqual(line, "booted 4 min ago: lost power briefly (likely a brownout: the supply dipped); "
+                               "before that it ran 62 min, chip 58 C (hottest 61 C); chip now 44 C")
+        self.assertIn("powered on (or a brownout", describe_boot({"boot": boot("power"), "up_s": 30}))
+        self.assertIn("crashed (MemoryError)", describe_boot({"boot": boot("hard", "crash MemoryError", 5400, 50, 50)}))
+        self.assertIn("ran 3 h 10 min, chip 50 C;", describe_boot({"boot": boot("hard", "crash X", 11400, 50, 50),
+                                                                   "temp_c": 41}))
+        self.assertIn("restarted to install or roll back an update", describe_boot({"boot": boot("hard", "update")}))
+        self.assertIn("restarted itself (low memory)", describe_boot({"boot": boot("hard", "heap")}))
+        self.assertIn("restarted itself (mystery)", describe_boot({"boot": boot("hard", "mystery")}))
+        self.assertIn("watchdog reset", describe_boot({"boot": boot("wdt")}))
+        self.assertIn("reset cause not reported", describe_boot({"boot": boot(None)}))
+        self.assertIn("reset cause unknown", describe_boot({"boot": boot("unknown")}))
+        self.assertEqual(describe_boot({}), "booted: reset cause not reported")  # malformed: never raises
+        self.assertIn("booted 3 d 2 h ago", describe_boot({"boot": None, "up_s": 266400}))
+
     def test_parse_pong(self) -> None:
         p = parse_pong(b"BPONG C 21 31 987654 desktop 1\n")
         self.assertIsNotNone(p)
@@ -543,6 +567,43 @@ class WithFakePanel(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.panel.rail, "main")
             await ctl._step(t + 5.6)
             self.assertEqual(self.panel.scene, "screen")
+        finally:
+            await ctl.stop()
+
+    async def test_diag_read_once_per_boot_and_logged(self) -> None:
+        """The panel's `diag` is read once after discovery and again after a reboot, never on every poll."""
+        self.panel.diag = {"boot": {"cause": "power", "why": None, "prev_up_s": 600, "prev_temp_c": 55,
+                                    "prev_max_c": 57}, "temp_c": 42, "max_c": 42, "up_s": 20}
+        ctl = self.controller({"presence": "present", "screen_state": "off"})
+        try:
+            await self.found(ctl)
+            with self.assertLogs("lumitron_host.lumitron", "INFO") as logs:
+                t = await self.settle(ctl, time.monotonic())
+                await ctl._step(t)
+                await ctl._step(t + 5.5)
+            self.assertEqual(len(self.panel.cmds("diag")), 1)
+            self.assertTrue(any("likely a brownout" in m and "chip 55 C (hottest 57 C)" in m for m in logs.output))
+            self.assertEqual(ctl.get_state()["diag"]["temp_c"], 42)
+            self.panel.boot_id = 4321
+            self.panel.diag = dict(self.panel.diag, boot={"cause": "hard", "why": "crash OSError"})
+            await ctl._step(t + 11.0)  # new boot: resume
+            await ctl._step(t + 11.1)  # then diag again
+            self.assertEqual(len(self.panel.cmds("diag")), 2)
+            self.assertEqual(ctl.diag["boot"]["why"], "crash OSError")
+        finally:
+            await ctl.stop()
+
+    async def test_diag_older_firmware_asked_once(self) -> None:
+        """Firmware without `diag` answers "unknown cmd": asked once per boot, nothing logged at INFO."""
+        ctl = self.controller({"presence": "present", "screen_state": "off"})
+        try:
+            await self.found(ctl)
+            t = await self.settle(ctl, time.monotonic())
+            for i in range(4):
+                await ctl._step(t + 5.5 * i)
+            self.assertEqual(len(self.panel.cmds("diag")), 1)
+            self.assertIsNone(ctl.diag)
+            self.assertIsNone(ctl.get_state()["diag"])
         finally:
             await ctl.stop()
 

@@ -3093,6 +3093,88 @@ def check_device_settings():
           "device.json: control_token validation")
 
 
+def check_diag():
+    """lumitron_diag: reset cause words, why/crash/brownout facts from RTC memory, temperature tracking."""
+    import lumitron_diag as ld
+
+    class M:
+        PWRON_RESET, HARD_RESET, WDT_RESET, DEEPSLEEP_RESET, SOFT_RESET = 1, 2, 3, 4, 5
+
+        def __init__(self, c):
+            self.c = c
+
+        def reset_cause(self):
+            if self.c is None:
+                raise OSError("no")
+            return self.c
+
+    check([ld.reset_cause(M(c)) for c in (1, 2, 3, 4, 5, 0)] == ["power", "hard", "wdt", "deepsleep", "soft", "unknown"],
+          "diag: reset_cause words for every MicroPython constant, 0 -> unknown")
+    check(ld.reset_cause(M(None)) is None, "diag: a failing reset_cause() reads as None")
+
+    class E:
+        def __init__(self, t):
+            self.t = t
+
+        def mcu_temperature(self):
+            if isinstance(self.t, Exception):
+                raise self.t
+            return self.t
+
+    check(ld.read_temp(E(47)) == 47 and ld.read_temp(E(OSError())) is None and ld.read_temp(E(True)) is None
+          and ld.read_temp(object()) is None, "diag: read_temp returns int C, None on errors / no sensor")
+
+    b = ld.boot_info({}, "power")
+    check(b == {"cause": "power", "why": None, "prev_up_s": None, "prev_temp_c": None, "prev_max_c": None},
+          "diag: a real power-on (empty RTC memory) reports no previous boot")
+    b = ld.boot_info({"diag": [3600, 61, 64]}, "power")
+    check(b["prev_up_s"] == 3600 and b["prev_temp_c"] == 61 and b["prev_max_c"] == 64 and b["why"] is None,
+          "diag: a power reset that kept RTC memory (brownout) reports the previous uptime and temperatures")
+    check(ld.boot_info({"why": "heap", "crash": 2}, "hard")["why"] == "heap",
+          "diag: a stamped why wins over slotboot's crash counter")
+    check(ld.boot_info({"crash": 1}, "hard")["why"] == "crash"
+          and ld.boot_info({"crash": 1}, "power")["why"] is None,
+          "diag: slotboot's crash counter means crash only after a hard reset")
+    check(ld.boot_info({"diag": "junk", "why": 5}, "hard")["prev_up_s"] is None
+          and ld.boot_info({"diag": [1, "x", True]}, "wdt")["prev_temp_c"] is None,
+          "diag: malformed RTC values are dropped, never raise")
+    check(len(ld.boot_info({"why": "crash " + "X" * 60}, "hard")["why"]) == 32, "diag: why is capped at 32 chars")
+
+    rtc = {"why": "update", "diag": [120, 50, 55], "crash": 0, "resets": 1}
+
+    def load():
+        return dict(rtc)
+
+    def save(d):
+        rtc.update(d)
+
+    temps = [40]
+    d = ld.Diag(load, save, 1000, cause="hard", temp=lambda: temps[0])
+    check(d.boot["why"] == "update" and d.boot["prev_up_s"] == 120,
+          "diag: boot facts come from RTC memory as this boot found it")
+    check(rtc["why"] is None and rtc["diag"] == [0, 40, 40] and rtc["resets"] == 1,
+          "diag: boot spends why and writes its own record at once (other RTC keys kept)")
+    check(not d.tick(1000 + ld.SAVE_MS - 1) and rtc["diag"] == [0, 40, 40], "diag: no RTC write before SAVE_MS")
+    temps[0] = 58
+    check(d.tick(1000 + ld.SAVE_MS) and rtc["diag"] == [ld.SAVE_MS // 1000, 58, 58] and d.temp_c == 58,
+          "diag: every SAVE_MS samples the temperature and saves uptime/temp/max")
+    temps[0] = 52
+    d.tick(1000 + 2 * ld.SAVE_MS)
+    check(d.max_c == 58 and d.temp_c == 52 and rtc["diag"][2] == 58, "diag: max_c keeps the hottest sample")
+    temps[0] = None
+    d.tick(1000 + 3 * ld.SAVE_MS)
+    check(d.temp_c == 52, "diag: a failed read keeps the last temperature")
+    try:
+        raise MemoryError("x")
+    except MemoryError as e:
+        d.mark_crash(e)
+    check(rtc["why"] == "crash MemoryError" and rtc["diag"][0] == 3 * ld.SAVE_MS // 1000,
+          "diag: mark_crash stamps the exception type with the latest record")
+    nxt = ld.Diag(load, save, 0, cause="hard", temp=lambda: None)
+    check(nxt.boot["why"] == "crash MemoryError" and nxt.boot["prev_max_c"] == 58 and nxt.temp_c is None,
+          "diag: the next boot reports the crash and the previous boot's hottest temperature")
+
+
 def check_protocol_fixtures():
     """Firmware replies match the golden wire fixtures in protocol/fixtures/ (key sets, ok/error/v)."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -3301,6 +3383,7 @@ if __name__ == "__main__":
     check_device_json()
     check_networks()
     check_device_settings()
+    check_diag()
     check_protocol_fixtures()
     check_bundle_allowlist()
     check_ota()

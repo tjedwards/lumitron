@@ -701,6 +701,9 @@ class Updater:
         if self._reset:
             self._reset()
             return
+        diag = getattr(self.coord, "diag", None)
+        if diag is not None:
+            diag.mark_restart("update")  # the next boot reports why it restarted
         import machine
         machine.reset()
 

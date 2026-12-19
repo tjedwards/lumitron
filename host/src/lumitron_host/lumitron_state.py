@@ -40,6 +40,67 @@ REPORTED_KEYS = (
 _META_CACHE: tuple[Any, dict[str, dict[str, Any]]] = (None, {})
 
 
+_WHY_TEXT = {
+    "heap": "restarted itself (low memory)",
+    "update": "restarted to install or roll back an update",
+    "trial": "restarted (update trial without a working updater)",
+    "crash": "crashed while starting",
+}
+_CAUSE_TEXT = {
+    "wdt": "watchdog reset (the firmware hung)",
+    "hard": "hard reset (a fatal error, or a reset from USB tools)",
+    "soft": "soft reset (Ctrl-D at the REPL)",
+    "deepsleep": "woke from deep sleep",
+}
+
+
+def _int(v: Any) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _duration(s: int) -> str:
+    if s < 120:
+        return f"{s} s"
+    m = s // 60
+    if m < 120:
+        return f"{m} min"
+    h, m = divmod(m, 60)
+    if h < 48:
+        return f"{h} h {m:02d} min"
+    return f"{h // 24} d {h % 24} h"
+
+
+def describe_boot(diag: dict[str, Any]) -> str:
+    """One log line from the panel's `diag` reply (protocol/PROTOCOL.md 4.2, firmware lumitron_diag.py):
+    why it last started, how long and how warm its previous boot ran, its chip temperature now."""
+    boot = diag.get("boot") if isinstance(diag.get("boot"), dict) else {}
+    cause, why = boot.get("cause"), boot.get("why")
+    prev_up, prev_t, prev_max = (_int(boot.get(k)) for k in ("prev_up_s", "prev_temp_c", "prev_max_c"))
+    if isinstance(why, str) and why.startswith("crash "):
+        what = f"crashed ({why[6:]})"
+    elif isinstance(why, str) and why:
+        what = _WHY_TEXT.get(why, f"restarted itself ({why})")
+    elif cause == "power":
+        # MicroPython reports a brownout as a power-on; RTC memory survives a dip but not a real power cut
+        what = ("lost power briefly (likely a brownout: the supply dipped)" if prev_up is not None
+                else "powered on (or a brownout deep enough to clear its memory)")
+    elif cause in _CAUSE_TEXT:
+        what = _CAUSE_TEXT[cause]
+    else:
+        what = "reset cause unknown" if cause else "reset cause not reported"
+    up = _int(diag.get("up_s"))
+    parts = [(f"booted {_duration(up)} ago: " if up is not None else "booted: ") + what]
+    if prev_up is not None:
+        prev = f"before that it ran {_duration(prev_up)}"
+        if prev_t is not None:
+            prev += f", chip {prev_t} C" + (f" (hottest {prev_max} C)" if prev_max is not None and prev_max != prev_t else "")
+        parts.append(prev)
+    now_t, max_t = _int(diag.get("temp_c")), _int(diag.get("max_c"))
+    if now_t is not None:
+        parts.append(f"chip now {now_t} C" + (f" (hottest {max_t} C)" if max_t is not None and max_t != now_t else ""))
+    return "; ".join(parts)
+
+
 def migrate_legacy_files(config_path: Path = LUMITRON_CONFIG_PATH, state_path: Path = STATE_PATH) -> None:
     """One-time copy of pre-Lumitron buddy*.json files, keeping originals as *.bak."""
     for new, old_name in ((config_path, "buddy.json"), (state_path, "buddy_state.json")):
@@ -230,6 +291,7 @@ class LumitronApiMixin:
             "push": {"pending": bool(p) and self._push_due(), "error": self.push_error or None},
             "orientation_preview": self.preview_view(),
             "update": panel_update_view(p),
+            "diag": self.diag,
         }
 
     # ------------------------------------------------------------------ config & selection API

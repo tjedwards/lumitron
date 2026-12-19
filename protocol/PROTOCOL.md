@@ -91,6 +91,7 @@ Reply: one JSON object, `{"id": 7, "v": 1, "ok": true, ...}` or `{"id": 7, "v": 
 | `preview` | `invert_x?`, `invert_y?`, `show_orientation?`, `for_s?` (default 30) | `orientation`, `show_orientation` | orientation preview lease |
 | `event` | `name`: `sleep`/`shutdown`/`resume`/`presence`, `value?` | `rail` | `sleep`/`shutdown` -> USB power budget now; `resume` -> main; `presence` is recorded |
 | `reload` | - | - | re-read `lumitron.json` at the next scene boundary |
+| `diag` | - | `boot`, `temp_c`, `max_c`, `up_s` (section 4.2) | read-only: why the panel last started and its chip temperature. Added under proto 1: older firmware answers `"unknown cmd"` |
 | `led` | `color` [r,g,b] or `null`, `pattern?` solid/blink/breathe/flash, `period_ms?`, `for_s?` (default 10) | `led` | debug override of the status LED; `null` clears |
 | `picture` | `action`: `dismiss` / `replay` | `picture` (as in 4.1), `play_s` (replay) | the last share-code picture (section 5.2): `dismiss` turns the badge off and stops it if it is playing; `replay` plays it again (`"no picture"` if none) |
 | `update` | `action`: `check` / `install` / `dismiss` / `settings`; `auto?`, `channel?` (settings); `usb_ok?` (install: update without main power, user confirmed) | `update` (as in 4.1) | OTA "Check now" and settings, [`OTA.md`](OTA.md) section 11. Added under proto 1: older firmware answers `"unknown cmd"` |
@@ -133,6 +134,24 @@ Returned by `hello` and `state`. The host reads at least the keys in `host/src/l
 | `version` | str | running firmware version (`"0.4.1"`), `"dev"` outside the OTA slot layout ([`OTA.md`](OTA.md) section 11) |
 | `channel` | str | update channel, `stable` / `beta` |
 | `update` | object or null | OTA status: `state`, `available`, `reason`, `last_check`, `progress`, `auto`, `slot`, `trial`, `event`, `hold`, `key` ([`OTA.md`](OTA.md) section 11); null on firmware without an updater |
+
+### 4.2 Diagnostics (`diag`)
+
+Why the panel last started, and how warm its chip runs (`firmware/lumitron_diag.py`). Its own command because the
+state reply has no room left under the UDP limit. The PC reads it once per `boot_id` and logs one line
+(`lumitron_state.describe_boot`).
+
+| key | type | meaning |
+|---|---|---|
+| `boot.cause` | str or null | `machine.reset_cause()`: `power` / `hard` / `wdt` / `soft` / `deepsleep` / `unknown`; null in the simulator |
+| `boot.why` | str or null | set when the firmware reset on purpose: `heap`, `update`, `trial`, or `crash <ExceptionType>` (the coordinator died; slotboot reset the board) |
+| `boot.prev_up_s`, `boot.prev_temp_c`, `boot.prev_max_c` | int or null | the previous boot's uptime, last and hottest chip temperature (C), saved to RTC memory every 30 s |
+| `temp_c`, `max_c` | int or null | chip temperature now and the hottest since this boot (`esp32.mcu_temperature()`, whole C) |
+| `up_s` | int | seconds since boot |
+
+MicroPython reports a brownout as `power`, exactly like a real power-on. RTC memory tells them apart: a real power cut
+empties it, so `prev_*` are null, while a brownout usually leaves it intact. A `power` boot with `prev_up_s` set was
+most likely a brownout.
 
 ## 5. Config and catalogue (TCP 5008)
 
