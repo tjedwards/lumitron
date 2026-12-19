@@ -146,12 +146,17 @@ state reply has no room left under the UDP limit. The PC reads it once per `boot
 | `boot.cause` | str or null | `machine.reset_cause()`: `power` / `hard` / `wdt` / `soft` / `deepsleep` / `unknown`; null in the simulator |
 | `boot.why` | str or null | set when the firmware reset on purpose: `heap`, `update`, `trial`, `crash <ExceptionType>` (the coordinator died; slotboot reset the board), or plain `crash` (an early boot crash before the coordinator could say why, from slotboot's crash counter) |
 | `boot.prev_up_s`, `boot.prev_temp_c`, `boot.prev_max_c` | int or null | the previous boot's uptime, last and hottest chip temperature (C), saved to RTC memory every 30 s |
+| `boot.prev_scene` | `{name, stage, from}` or null | the scene the previous boot was on when it restarted, saved the moment it changes: `stage` = `load` (importing it), `start` (loaded, before its first frame) or `play`; `from` = the scene before it. Null after a real power cut, or when the previous boot never started a scene |
 | `temp_c`, `max_c` | int or null | chip temperature now and the hottest since this boot (`esp32.mcu_temperature()`, whole C) |
 | `up_s` | int | seconds since boot |
 
 MicroPython reports a brownout as `power`, exactly like a real power-on. RTC memory tells them apart: a real power cut
 empties it, so `prev_*` are null, while a brownout usually leaves it intact. A `power` boot with `prev_up_s` set was
 most likely a brownout.
+
+The PC keeps a per-scene tally of unexpected restarts (crashes, watchdog, likely brownouts, low-memory
+restarts, unexplained hard resets; not updates or power-ons) in its state cache, once per `boot_id`, and shows it in
+its local API as `restarts`. Without `prev_scene` it uses the scene it last saw itself (`source: "pc"`).
 
 ## 5. Config and catalogue (TCP 5008)
 

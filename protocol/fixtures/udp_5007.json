@@ -445,7 +445,8 @@
           "why": null,
           "prev_up_s": null,
           "prev_temp_c": null,
-          "prev_max_c": null
+          "prev_max_c": null,
+          "prev_scene": null
         },
         "temp_c": null,
         "max_c": null,

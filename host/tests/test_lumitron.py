@@ -25,7 +25,9 @@ from lumitron_host.lumitron import (
     parse_pong,
 )
 from lumitron_host.lumitron_rules import resolve
-from lumitron_host.lumitron_state import describe_boot
+from lumitron_host.lumitron_state import (
+    describe_boot, record_restart, restart_log, restart_tally, scene_text, unexpected_restart,
+)
 
 
 # --------------------------------------------------------------------------- fake panel
@@ -219,6 +221,56 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual(describe_boot({}), "booted: reset cause not reported")  # malformed: never raises
         self.assertIn("reset cause unknown", describe_boot({"boot": {"cause": ["hard"]}}))  # unhashable cause
         self.assertIn("booted 3 d 2 h ago", describe_boot({"boot": None, "up_s": 266400}))
+        sc = {"name": "aquarium", "stage": "load", "from": "forest"}
+        self.assertIn("crashed (MemoryError) while loading aquarium (after forest);",
+                      describe_boot({"boot": dict(boot("hard", "crash MemoryError", 60, 50, 52), prev_scene=sc)}))
+
+    def test_scene_text(self) -> None:
+        self.assertEqual(scene_text({"name": "fire", "stage": "play", "from": None}), "playing fire")
+        self.assertEqual(scene_text({"name": "mouse", "stage": "switch", "from": "forest", "source": "pc"}),
+                         "switching to mouse (after forest), as last seen by the PC")
+        self.assertEqual(scene_text({"name": "x", "stage": 3, "from": "x"}), "on x")
+        self.assertIsNone(scene_text(None))
+        self.assertIsNone(scene_text({"name": ""}))
+
+    def test_restart_tally(self) -> None:
+        def boot(cause, why=None, prev_up=None, scene=None):
+            b = {"cause": cause, "why": why, "prev_up_s": prev_up}
+            if scene:
+                b["prev_scene"] = {"name": scene, "stage": "play", "from": None}
+            return {"boot": b}
+
+        self.assertTrue(unexpected_restart(boot("hard", "crash OSError")["boot"]))
+        self.assertTrue(unexpected_restart(boot("power", prev_up=300)["boot"]))   # likely brownout
+        self.assertTrue(unexpected_restart(boot("wdt")["boot"]))
+        self.assertTrue(unexpected_restart(boot("hard", "heap")["boot"]))
+        self.assertTrue(unexpected_restart(boot("hard")["boot"]))
+        self.assertFalse(unexpected_restart(boot("power")["boot"]))               # a real power-on
+        self.assertFalse(unexpected_restart(boot("hard", "update")["boot"]))
+        self.assertFalse(unexpected_restart(boot("soft")["boot"]))
+        self.assertFalse(unexpected_restart(None))
+        cache: dict = {}
+        self.assertEqual(record_restart(cache, "d", 1, boot("hard", "crash X", scene="aquarium"), "0.5.1", at=0),
+                         {"aquarium": 1})
+        self.assertIsNone(record_restart(cache, "d", 1, boot("hard", "crash X", scene="aquarium")))  # same boot
+        self.assertIsNone(record_restart(cache, "d", 2, boot("hard", "update", scene="fire")))       # expected
+        record_restart(cache, "d", 3, boot("wdt", scene="aquarium"))
+        record_restart(cache, "d", 4, boot("power", prev_up=10))
+        self.assertEqual(restart_tally(cache), {"aquarium": 2, "unknown": 1})
+        self.assertEqual(cache["restarts"]["log"][0]["version"], "0.5.1")
+        for i in range(100):
+            record_restart(cache, "d", 100 + i, boot("wdt", scene="fire"))
+        self.assertEqual(len(cache["restarts"]["log"]), 50)
+        self.assertEqual(len(cache["restarts"]["seen"]), 20)
+        self.assertEqual(restart_tally({"restarts": "junk"}), {})
+        junk: dict = {"restarts": "junk"}  # a hand-edited cache never breaks recording or the state view
+        self.assertIsNone(record_restart(junk, "d", 1, boot("soft")))
+        self.assertEqual(junk, {"restarts": "junk"})  # untouched by an expected restart
+        self.assertEqual(record_restart(junk, "d", 2, boot("wdt", scene="fire")), {"fire": 1})
+        bad_log: dict = {"restarts": {"log": 5, "seen": "x"}}
+        self.assertEqual(restart_log(bad_log), [])
+        self.assertEqual(record_restart(bad_log, "d", 3, boot("wdt")), {"unknown": 1})
+        self.assertEqual(restart_tally({"restarts": {"log": [{"scene": ""}, "x"]}}), {"unknown": 2})
 
     def test_parse_pong(self) -> None:
         p = parse_pong(b"BPONG C 21 31 987654 desktop 1\n")
@@ -616,6 +668,43 @@ class WithFakePanel(unittest.IsolatedAsyncioTestCase):
             await ctl._step(t + DIAG_RETRY_S + 1)
             self.assertEqual(len(self.panel.cmds("diag")), 2)
             self.assertEqual(ctl.diag["max_c"], 41)
+        finally:
+            await ctl.stop()
+
+    async def test_restart_scene_from_panel_and_pc_fallback(self) -> None:
+        """A restart is tallied by the scene the panel recorded; without that record, by what the PC last saw."""
+        ctl = self.controller({"presence": "present", "screen_state": "off"})
+        try:
+            self.panel.diag = {"boot": {"cause": "power"}, "temp_c": 40, "max_c": 40, "up_s": 9}
+            await self.found(ctl)
+            t = await self.settle(ctl, time.monotonic())
+            await ctl._step(t)
+            self.assertEqual(ctl.get_state()["restarts"]["by_scene"], {})  # a normal power-on: not tallied
+            self.panel.boot_id = 2001
+            self.panel.diag = {"boot": {"cause": "hard", "why": "crash MemoryError",
+                                        "prev_scene": {"name": "desert", "stage": "load", "from": "forest"}},
+                               "temp_c": 45, "max_c": 45, "up_s": 3}
+            with self.assertLogs("lumitron_host.lumitron", "INFO") as logs:
+                await ctl._step(t + 5.5)
+                await ctl._step(t + 5.6)
+            self.assertTrue(any("while loading desert (after forest)" in m for m in logs.output))
+            self.assertTrue(any("unexpected restarts by scene (last 1): desert 1" in m for m in logs.output))
+            self.panel.scene = "matrix"
+            await ctl._step(t + 11.0)
+            self.panel.boot_id = 2002  # crashed with no record of its own (e.g. older boot): the PC's view
+            self.panel.diag = {"boot": {"cause": "wdt"}, "temp_c": 45, "max_c": 45, "up_s": 3}
+            await ctl._step(t + 16.5)
+            await ctl._step(t + 16.6)
+            self.assertEqual(ctl.diag["boot"]["prev_scene"]["source"], "pc")
+            self.assertEqual(ctl.get_state()["restarts"]["by_scene"], {"desert": 1, "matrix": 1})
+            again = self.controller({"presence": "present", "screen_state": "off"})  # app restart: same boot
+            try:
+                await self.found(again)
+                await self.settle(again, time.monotonic())
+                await again._step(time.monotonic() + 0.1)
+                self.assertEqual(again.get_state()["restarts"]["by_scene"], {"desert": 1, "matrix": 1})
+            finally:
+                await again.stop()
         finally:
             await ctl.stop()
 

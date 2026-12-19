@@ -26,7 +26,7 @@ from .lumitron_rules import (
     resolve,
 )
 from .lumitron_state import (
-    REPORTED_KEYS, STATE_PATH, LumitronApiMixin, describe_boot, load_state_cache, migrate_legacy_files,
+    REPORTED_KEYS, STATE_PATH, LumitronApiMixin, describe_boot, load_state_cache, migrate_legacy_files, record_restart,
     save_state_cache,
 )
 
@@ -76,6 +76,10 @@ class LumitronController(LumitronApiMixin):
         self.panel: dict[str, Any] = {}
         self.diag: dict[str, Any] | None = None  # the panel's `diag` reply for this boot (None: not read / older firmware)
         self._diag_boot: int | None = None       # boot_id that `diag` was read (or given up) for
+        # What the PC last saw the panel do ({boot_id, scene, pending, switch}), and that view of the boot before
+        # a reboot: the scene a restart happened in when the panel's own record is missing (older boot, power cut)
+        self._last_seen: dict[str, Any] = {}
+        self._prev_seen: dict[str, Any] | None = None
         self.suspended = self.started = self._stopping = self._force_push = False
         self.still_until = self._next_poll = self._next_probe = self._next_reload_check = self._push_after = 0.0
         self._next_sweep = time.monotonic() + PROBE_EVERY_S
@@ -416,11 +420,17 @@ class LumitronController(LumitronApiMixin):
                 self.host, st["v"], PROTOS,
             )
         boot = st.get("boot_id")
-        if self.boot_id is not None and boot != self.boot_id:
+        rebooted = self.boot_id is not None and boot != self.boot_id
+        if rebooted:
             logger.info("Lumitron rebooted (boot %s -> %s): resume + re-sending leases", self.boot_id, boot)
+            self._prev_seen = self._seen_scene(self.boot_id)
             self._reset_session()
         self.boot_id = boot if isinstance(boot, int) else None
         self.panel, self._state_at = st, now
+        # A switch still marked busy across a reboot belonged to the old boot (switch.check aborts it below)
+        self._last_seen = {"boot_id": self.boot_id, "scene": st.get("playing") or st.get("scene"),
+                           "pending": st.get("pending"),
+                           "switch": self.switch.target if self.switch.busy and not rebooted else None}
         if self.cache.get("last_host") != self.host:
             self.cache["last_host"] = self.host
             save_state_cache(self.cache, self.state_path)
@@ -448,7 +458,31 @@ class LumitronController(LumitronApiMixin):
             return
         self._diag_boot = boot
         self.diag = {k: r.get(k) for k in ("boot", "temp_c", "max_c", "up_s")}
+        b = self.diag.get("boot")
+        prev, self._prev_seen = self._prev_seen, None
+        # The panel kept no record (older firmware without the key, or RTC memory wiped by a power cut): use what
+        # the PC saw. An explicit null with RTC memory intact means no scene had started: keep it.
+        if (isinstance(b, dict) and not b.get("prev_scene") and prev is not None
+                and ("prev_scene" not in b or b.get("prev_up_s") is None)):
+            self.diag["boot"] = b = dict(b, prev_scene=prev)
         logger.info("Lumitron %s %s", self._device(), describe_boot(self.diag))
+        if isinstance(boot, int) and (tally := record_restart(self.cache, self._device(), boot, self.diag,
+                                                              self.panel.get("version"))) is not None:
+            save_state_cache(self.cache, self.state_path)
+            logger.info("Lumitron unexpected restarts by scene (last %d): %s", sum(tally.values()),
+                        ", ".join(f"{k} {v}" for k, v in tally.items()))
+
+    def _seen_scene(self, boot_id: int | None) -> dict[str, Any] | None:
+        """The PC's view of the scene boot `boot_id` was in, as a diag scene record (source "pc")."""
+        ls = self._last_seen
+        if boot_id is None or ls.get("boot_id") != boot_id:
+            return None
+        scene, target = ls.get("scene"), ls.get("switch") or ls.get("pending")
+        if isinstance(target, str) and target and target != scene:
+            return {"name": target, "stage": "switch", "from": scene if isinstance(scene, str) else None, "source": "pc"}
+        if isinstance(scene, str) and scene:
+            return {"name": scene, "stage": "play", "from": None, "source": "pc"}
+        return None
 
     async def _send(self, host: str, cmd: str, **args: Any) -> str:
         if self.suspended:
@@ -733,6 +767,8 @@ class LumitronController(LumitronApiMixin):
                     s.settled(want)
                 return
         s.begin(want, self.panel, now)
+        if self._last_seen.get("boot_id") == self.boot_id:
+            self._last_seen["switch"] = want  # kept if the panel goes silent (or reboots) in this switch
         self._next_poll = now + sw.SWITCH_POLL_S
         if self.panel.get("pending") == want:
             return

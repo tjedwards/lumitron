@@ -212,6 +212,55 @@ class ConfirmedSwitching(SwitchCase):
         self.assertEqual(self.panel.selects(), ["fire", "fire"])
         self.assertEqual(self.status()["status"], "idle")
 
+    async def _restart_diag(self, ticks: int = 60) -> dict:
+        """Tick until the controller has read the new boot's diag; returns its boot record."""
+        for _ in range(ticks):
+            await self.tick(0.5)
+            await asyncio.sleep(0.01)  # a rediscovery reply arrives on the event loop
+            b = (self.ctl.diag or {}).get("boot")
+            if isinstance(b, dict) and self.ctl._diag_boot == self.panel.boot_id:
+                return b
+        self.fail("diag of the new boot was never read")
+
+    async def test_restart_mid_switch_names_the_target(self) -> None:
+        """Rebooting in a switch (no panel record): the PC blames the scene it was switching to, and the new
+        boot's view starts clean."""
+        await self.start()
+        self.panel.stall = True
+        await self.ctl.select_scene("fire")
+        await self.tick()  # play sent; no poll has seen `pending` yet
+        self.panel.boot_id, self.panel.pending, self.panel.stall = 999, None, False
+        self.panel.scene, self.panel.scene_seq = "forest", 0
+        self.panel.diag = {"boot": {"cause": "wdt"}, "temp_c": 40, "max_c": 40, "up_s": 2}
+        await self.tick()
+        self.assertIsNone(self.ctl._last_seen.get("switch"))  # the old boot's switch is not the new boot's
+        b = await self._restart_diag()
+        self.assertEqual(b["prev_scene"], {"name": "fire", "stage": "switch", "from": "forest", "source": "pc"})
+
+    async def test_link_lost_mid_switch_names_the_target(self) -> None:
+        await self.start()
+        self.panel.stall = True
+        await self.ctl.select_scene("fire")
+        await self.tick()
+        self.panel.silent = True
+        for _ in range(12):  # times the switch out, then loses the panel
+            await self.tick(SWITCH_TIMEOUT_S / 4)
+        self.assertIsNone(self.ctl.host)
+        self.panel.boot_id, self.panel.pending, self.panel.stall, self.panel.silent = 1001, None, False, False
+        self.panel.diag = {"boot": {"cause": "power", "prev_up_s": None}, "temp_c": 40, "max_c": 40, "up_s": 2}
+        b = await self._restart_diag()
+        self.assertEqual((b["prev_scene"]["name"], b["prev_scene"]["stage"]), ("fire", "switch"))
+
+    async def test_panel_null_scene_is_kept(self) -> None:
+        """RTC memory intact and no scene recorded (a crash before the first scene): not the PC's stale view."""
+        await self.start()
+        self.panel.boot_id = 1002
+        self.panel.diag = {"boot": {"cause": "hard", "why": "crash OSError", "prev_up_s": 0, "prev_scene": None},
+                           "temp_c": 40, "max_c": 40, "up_s": 2}
+        b = await self._restart_diag()
+        self.assertIsNone(b["prev_scene"])
+        self.assertEqual(self.ctl.get_state()["restarts"]["by_scene"], {"unknown": 1})
+
     async def test_panel_quiet_while_loading_the_scene(self) -> None:
         # On the board the panel answers no UDP for ~2 s while it compiles a parallax scene
         await self.start()

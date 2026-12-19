@@ -81,7 +81,7 @@ class ProtocolFixtureTests(unittest.TestCase):
         # lumitron.py keeps these `diag` keys and describe_boot reads the boot.* ones
         for key in ("boot", "temp_c", "max_c", "up_s"):
             self.assertIn(key, udp["diag"], key)
-        for key in ("cause", "why", "prev_up_s", "prev_temp_c", "prev_max_c"):
+        for key in ("cause", "why", "prev_up_s", "prev_temp_c", "prev_max_c", "prev_scene"):
             self.assertIn(key, udp["diag"]["boot"], key)
         self.assertIsInstance(describe_boot(udp["diag"]), str)
 
