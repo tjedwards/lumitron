@@ -107,6 +107,12 @@ KEEP_MODULES = (
     "lumitron_control", "lumitron_picture", "lumitron_led", "lumitron_diag", "ov_clock", "ov_orient", "json", "math", "random", "array", "socket",
     "struct", "select", "errno", "updater", "slotboot", "ota_ed25519",
 )
+# Scene modules with viper / native functions: kept after their first import. MicroPython on the ESP32 puts native
+# code in the executable heap and never gives it back when a module is unloaded, so re-importing these on every
+# play used that heap up within an hour or two of "random" and forced a reset (LOW_EXEC_KB). Kept, their code is
+# compiled once; their module-level data is fixed tables, and each run() builds its own state.
+# tools/check_runtime.py checks every bundled module with such functions is here or in KEEP_MODULES.
+KEEP_NATIVE = ("lumitron_parallax", "demo_fire", "demo_matrix", "demo_mouse")
 WDT_FEED_MS = 1000           # feed the frozen layer's trial watchdog (slotboot, 60 s timeout) this often
 BUTTON_PIN = 0               # BOOT button (GPIO0, active low): a short press skips to the next "random" pick
 BUTTON_DEBOUNCE_MS = 30      # a level must hold this long to count
@@ -1066,7 +1072,7 @@ class Coordinator:
 
     def _unload(self, before):
         for m in list(sys.modules):
-            if m not in before and m not in KEEP_MODULES:
+            if m not in before and m not in KEEP_MODULES and m not in KEEP_NATIVE:
                 del sys.modules[m]
         gc.collect()
 

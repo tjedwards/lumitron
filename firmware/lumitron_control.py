@@ -390,8 +390,15 @@ class Control:
         the state reply has no room left under the UDP limit."""
         d = getattr(self.coord, "diag", None)
         if d is None:
-            return {"boot": None, "temp_c": None, "max_c": None, "up_s": self.uptime_s}
-        return {"boot": d.boot, "temp_c": d.temp_c, "max_c": d.max_c, "up_s": d.up_s}
+            r = {"boot": None, "temp_c": None, "max_c": None, "up_s": self.uptime_s}
+        else:
+            r = {"boot": d.boot, "temp_c": d.temp_c, "max_c": d.max_c, "up_s": d.up_s}
+        # Memory, for spotting a leak before the low-heap reset: GC heap free and the executable heap's largest
+        # free block (viper code; the coordinator resets below LOW_EXEC_KB). Bytes; null in the simulator.
+        from lumitron_coord import exec_heap_largest  # here: lumitron_coord imports this module
+        r["heap"] = gc.mem_free() if IS_MICROPYTHON else None
+        r["exec_largest"] = exec_heap_largest()
+        return r
 
     def cmd_reload(self, req):
         self.coord.request_reload()

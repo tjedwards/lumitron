@@ -791,7 +791,7 @@ def check_coordinator():
     check(c.plays == 1 and len(seen) > 5 and all(n == "fire" for n, _ in seen),
           "selection plays forever without auto-advance (plays=%d, frames=%d)" % (c.plays, len(seen)))
     check(lv_fire and lv_fire[0] < 0.3 and max(lv_fire) == 1.0, "fade-in ramps from black to full")
-    check("demo_fire" not in sys.modules, "scene module unloaded on exit")
+    check("demo_fire" in sys.modules, "scene module with native code kept on exit (KEEP_NATIVE)")
     sys.modules.clear()
     sys.modules.update(saved)
 
@@ -840,7 +840,7 @@ def check_coordinator():
         os.environ.pop("LUMITRON_COORD_S", None)
     check("crash_check" in c2.failed_until, "crashing scene contained and marked failed")
     check(order == ["fire", "crash_check", "fire"], "returned to selection after crash (%s)" % order)
-    check("demo_fire" not in sys.modules, "scene modules unloaded after crash recovery")
+    check("demo_fire" in sys.modules, "native scene module kept through crash recovery (KEEP_NATIVE)")
     sys.modules.clear()
     sys.modules.update(saved)
     scenes.SCENES.pop("crash_check", None)
@@ -3282,6 +3282,44 @@ def check_protocol_fixtures():
     check(not errs, "protocol: firmware replies match protocol/fixtures (%d mismatches)" % len(errs))
 
 
+def check_native_kept():
+    """Modules with viper / native code stay loaded: their code goes in the executable heap, which MicroPython never
+    gives back on unload, so reloading them every play forced the LOW_EXEC_KB reset."""
+    import re
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bundle
+    import lumitron_coord as lc
+
+    kept = set(lc.KEEP_MODULES) | set(lc.KEEP_NATIVE)
+    pat = re.compile(r"^\s*@micropython\.(viper|native)\b", re.M)
+    native = []
+    for f in bundle.BUNDLE_FILES:
+        if f.endswith(".py"):
+            with open(os.path.join(bundle.ROOT, f)) as fh:
+                if pat.search(fh.read()):
+                    native.append(f[:-3])
+    missing = [m for m in native if m not in kept]
+    check(native and not missing, "native: every bundled module with viper/native code is kept loaded (%s)"
+          % ("missing " + ", ".join(missing) if missing else ", ".join(native)))
+    check(all(m + ".py" in bundle.BUNDLE_FILES for m in lc.KEEP_NATIVE), "native: KEEP_NATIVE names bundled modules")
+    names = ("demo_fire", "demo_tetris", "lumitron_parallax")
+    saved = {n: sys.modules.get(n) for n in names}
+    try:
+        before = set(sys.modules) - set(names)
+        for n in names:
+            sys.modules[n] = type(sys)(n)
+        lc.Coordinator._unload(None, before)
+        check("demo_fire" in sys.modules and "lumitron_parallax" in sys.modules and "demo_tetris" not in sys.modules,
+              "native: a scene unload keeps KEEP_NATIVE modules and drops the rest")
+    finally:
+        for n, m in saved.items():
+            if m is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = m
+
+
 def check_bundle_allowlist():
     """tools/bundle.py passes with a gitignored local_secrets.py present and flags a missing import."""
     import shutil
@@ -3480,6 +3518,7 @@ if __name__ == "__main__":
     check_networks()
     check_device_settings()
     check_diag()
+    check_native_kept()
     check_protocol_fixtures()
     check_bundle_allowlist()
     check_ota()

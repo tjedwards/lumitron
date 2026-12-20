@@ -451,6 +451,8 @@
         "temp_c": null,
         "max_c": null,
         "up_s": 0,
+        "heap": 1460864,
+        "exec_largest": null,
         "ok": true,
         "id": 27,
         "v": 1

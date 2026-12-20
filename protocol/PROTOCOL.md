@@ -91,7 +91,7 @@ Reply: one JSON object, `{"id": 7, "v": 1, "ok": true, ...}` or `{"id": 7, "v": 
 | `preview` | `invert_x?`, `invert_y?`, `show_orientation?`, `for_s?` (default 30) | `orientation`, `show_orientation` | orientation preview lease |
 | `event` | `name`: `sleep`/`shutdown`/`resume`/`presence`, `value?` | `rail` | `sleep`/`shutdown` -> USB power budget now; `resume` -> main; `presence` is recorded |
 | `reload` | - | - | re-read `lumitron.json` at the next scene boundary |
-| `diag` | - | `boot`, `temp_c`, `max_c`, `up_s` (section 4.2) | read-only: why the panel last started and its chip temperature. Added under proto 1: older firmware answers `"unknown cmd"` |
+| `diag` | - | `boot`, `temp_c`, `max_c`, `up_s`, `heap`, `exec_largest` (section 4.2) | read-only: why the panel last started and its chip temperature. Added under proto 1: older firmware answers `"unknown cmd"` |
 | `led` | `color` [r,g,b] or `null`, `pattern?` solid/blink/breathe/flash, `period_ms?`, `for_s?` (default 10) | `led` | debug override of the status LED; `null` clears |
 | `picture` | `action`: `dismiss` / `replay` | `picture` (as in 4.1), `play_s` (replay) | the last share-code picture (section 5.2): `dismiss` turns the badge off and stops it if it is playing; `replay` plays it again (`"no picture"` if none) |
 | `update` | `action`: `check` / `install` / `dismiss` / `settings`; `auto?`, `channel?` (settings); `usb_ok?` (install: update without main power, user confirmed) | `update` (as in 4.1) | OTA "Check now" and settings, [`OTA.md`](OTA.md) section 11. Added under proto 1: older firmware answers `"unknown cmd"` |
@@ -149,6 +149,8 @@ state reply has no room left under the UDP limit. The PC reads it once per `boot
 | `boot.prev_scene` | `{name, stage, from}` or null | the scene the previous boot was on when it restarted, saved the moment it changes: `stage` = `load` (importing it), `start` (loaded, before its first frame) or `play`; `from` = the scene before it. Null after a real power cut, or when the previous boot never started a scene |
 | `temp_c`, `max_c` | int or null | chip temperature now and the hottest since this boot (`esp32.mcu_temperature()`, whole C) |
 | `up_s` | int | seconds since boot |
+| `heap` | int or null | GC heap free (bytes); null in the simulator |
+| `exec_largest` | int or null | the executable (viper code) heap's largest free block (bytes): the coordinator resets below `LOW_EXEC_KB` (16 KB). Null in the simulator |
 
 MicroPython reports a brownout as `power`, exactly like a real power-on. RTC memory tells them apart: a real power cut
 empties it, so `prev_*` are null, while a brownout usually leaves it intact. A `power` boot with `prev_up_s` set was
