@@ -7,6 +7,7 @@ CornerHud CornerHud.qml
 ClockSettings ClockSettings.qml
 ColorPickerPopup ColorPickerPopup.qml
 Hint Hint.qml
+HistoryChart HistoryChart.qml
 HudTip HudTip.qml
 PanelSetup PanelSetup.qml
 Pill Pill.qml

@@ -1739,6 +1739,7 @@ class LGC6Daemon:
         routes: dict[str, tuple[str, ...]] = {
             "/lumitron/scenes": ("GET",), "/lumitron/config": ("GET", "PUT"), "/lumitron/select": ("POST",),
             "/lumitron/dim": ("POST", "DELETE"), "/lumitron/ui": ("POST",), "/lumitron/state": ("GET",),
+            "/lumitron/health": ("GET",),
             "/lumitron/settings": ("PUT",), "/lumitron/orientation-preview": ("POST",),
             "/lumitron/overlay/clock": ("PUT",), "/lumitron/share": ("POST",),
             "/lumitron/update": ("GET", "POST"),
@@ -1759,6 +1760,8 @@ class LGC6Daemon:
                     "host_update": hs.status() if hs is not None else _HOST_UPDATES_OFF,
                     "ui_focus": dict(focus),
                 }
+            if path == "/lumitron/health":  # Settings > Panel health: temperature / memory history, restart counts
+                return 200, b.get_health()
             if path == "/lumitron/recent":
                 if method == "GET":
                     return 200, await asyncio.to_thread(self._get_recent_store().list_view, default_save_dir())

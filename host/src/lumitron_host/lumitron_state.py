@@ -151,6 +151,58 @@ def temp_view(diag: Any, at: Any = None) -> dict[str, Any]:
             "warm_c": TEMP_WARM_C, "hot_c": TEMP_HOT_C}
 
 
+LOW_EXEC_KB = 16   # firmware lumitron_coord.LOW_EXEC_KB: the panel resets when its exec heap's largest block is below
+HEALTH_STEP_S = 300  # the Manager's history charts: one point per 5 minutes
+RESTART_WINDOWS_H = (1, 8, 24)
+
+
+def restart_times(cache: dict[str, Any], device: str | None = None) -> list[float]:
+    """Epoch times of the logged unexpected restarts (of `device`, when given), oldest first."""
+    out = []
+    for e in restart_log(cache):
+        if device and e.get("device") not in (None, device):
+            continue
+        try:
+            out.append(time.mktime(time.strptime(str(e.get("at")), "%Y-%m-%d %H:%M:%S")))
+        except (ValueError, OverflowError):
+            continue
+    return sorted(out)
+
+
+def restart_counts(cache: dict[str, Any], device: str | None = None, now: float | None = None) -> dict[str, int]:
+    """Unexpected restarts in the last 1, 8 and 24 hours: {"1h": n, "8h": n, "24h": n}. Counted from the
+    cache's log, which keeps the last RESTARTS_KEEP: a count at that size may be short."""
+    now = time.time() if now is None else now
+    ts = restart_times(cache, device)
+    return {f"{h}h": sum(1 for t in ts if now - h * 3600 <= t <= now + 60) for h in RESTART_WINDOWS_H}
+
+
+def health_view(log: Any, cache: dict[str, Any], device: str | None = None, now: float | None = None) -> dict[str, Any]:
+    """GET /lumitron/health: the panel's last 24 h for the Manager. `history` has one point per HEALTH_STEP_S:
+    [time, hottest C, lowest heap free KB, lowest exec-heap largest block KB] (null where not reported);
+    `restart_at` the unexpected restarts in that window; `restarts` their counts per 1 / 8 / 24 h."""
+    now = time.time() if now is None else now
+    start = now - 24 * 3600
+    buckets: dict[int, list[Any]] = {}
+    for s in log if isinstance(log, (list, tuple)) else ():
+        try:
+            t, c, heap, ex = s
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(t, (int, float)) or t < start:
+            continue
+        b = buckets.setdefault(int(t // HEALTH_STEP_S), [None, None, None])
+        for i, v, pick in ((0, _int(c), max), (1, _int(heap), min), (2, _int(ex), min)):
+            if v is not None:
+                b[i] = v if b[i] is None else pick(b[i], v)
+    hist = [[k * HEALTH_STEP_S, c, None if h is None else h // 1024, None if e is None else e // 1024]
+            for k, (c, h, e) in sorted(buckets.items())]
+    return {"history": hist, "step_s": HEALTH_STEP_S, "now": now,
+            "restart_at": [t for t in restart_times(cache, device) if t >= start],
+            "restarts": restart_counts(cache, device, now),
+            "warm_c": TEMP_WARM_C, "hot_c": TEMP_HOT_C, "low_exec_kb": LOW_EXEC_KB}
+
+
 def _int(v: Any) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
@@ -360,6 +412,11 @@ class LumitronApiMixin:
         if not (self.pc.device_id and self.pc.token):
             return "none"  # a panel with a token refuses us too: still a new install, not a lost pairing
         return "refused" if self.last_error == "bad token" else "ok"
+
+    def get_health(self) -> dict[str, Any]:
+        """GET /lumitron/health (lumitron_state.health_view)."""
+        dev = self._device() if self.panel or self.pong else None
+        return health_view(getattr(self, "health_log", []), self.cache, None if dev == "?" else dev)
 
     def get_state(self) -> dict[str, Any]:
         inp = self.current_inputs() if self.started else Inputs()

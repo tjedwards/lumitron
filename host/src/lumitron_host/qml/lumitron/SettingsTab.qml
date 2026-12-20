@@ -309,6 +309,52 @@ ScrollView {
                     elide: Text.ElideRight
                 }
             }
+            Timer {      // the daemon samples once a minute; fetch while this tab is shown
+                interval: 60000; repeat: true; triggeredOnStart: true
+                running: healthCard.visible && Store.apiUp
+                onTriggered: Store.pollHealth()
+            }
+            readonly property var hh: Store.health
+            readonly property var hist: Array.isArray(hh.history) ? hh.history : []
+            readonly property var rc: hh.restarts || ({})
+            readonly property real tNow: typeof hh.now === "number" ? hh.now : Date.now() / 1000
+            function series(i) { return hist.map(p => [p[0], p[i]]); }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 14
+                Text { text: "Unexpected restarts"; color: Theme.dim; font.pixelSize: 12 }
+                Repeater {
+                    model: ["1h", "8h", "24h"]
+                    Text {
+                        readonly property var n: healthCard.rc[modelData]
+                        text: "last " + modelData.replace("h", " h") + ": " + (typeof n === "number" ? n : "–")
+                        color: typeof n === "number" && n > 0 ? Theme.warn : Theme.text
+                        font { pixelSize: 12; weight: Font.Medium }
+                    }
+                }
+                Item { Layout.fillWidth: true }
+            }
+            HistoryChart {
+                title: "Chip temperature, last 24 h (red ticks: restarts)"; unit: "°C"
+                points: healthCard.series(1); markers: healthCard.hh.restart_at || []
+                tMin: healthCard.tNow - 86400; tMax: healthCard.tNow; step: healthCard.hh.step_s || 300
+                color: Theme.accent
+                limits: [{ "value": healthCard.t.warm_c || 70, "color": Theme.warn }]
+            }
+            HistoryChart {
+                title: "Free memory (lowest per 5 min)"; unit: "KB"; floor: 0
+                points: healthCard.series(2); markers: healthCard.hh.restart_at || []
+                tMin: healthCard.tNow - 86400; tMax: healthCard.tNow; step: healthCard.hh.step_s || 300
+                color: Theme.ok
+                limits: [{ "value": 600, "color": Theme.err }]
+            }
+            HistoryChart {
+                title: "Code memory, largest free block (restarts below the red line)"; unit: "KB"; floor: 0
+                points: healthCard.series(3); markers: healthCard.hh.restart_at || []
+                tMin: healthCard.tNow - 86400; tMax: healthCard.tNow; step: healthCard.hh.step_s || 300
+                color: Theme.accentText
+                limits: [{ "value": healthCard.hh.low_exec_kb || 16, "color": Theme.err }]
+            }
             Hint {
                 text: "The ESP32's own sensor runs well above room temperature. Normal: under " + (healthCard.t.warm_c || 70)
                     + " °C. Warm: " + (healthCard.t.warm_c || 70) + "–" + ((healthCard.t.hot_c || 85) - 1)

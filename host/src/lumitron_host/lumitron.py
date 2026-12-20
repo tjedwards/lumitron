@@ -45,6 +45,7 @@ PROBE_EVERY_S, SWEEP_FIRST_S, SWEEP_MAX_S = 3.0, 30.0, 300.0
 PUSH_RETRY_S, CATALOG_RETRY_S, RETRY_S, RELOAD_CHECK_S = 30.0, 30.0, 1.0, 1.0
 DIAG_RETRY_S = 30.0
 TEMP_REFRESH_S = 60.0   # live chip temperature for the Manager (the panel samples it every 30 s)
+HEALTH_KEEP_S = 24 * 3600.0  # temperature / memory history kept for the Manager
 POST_PUSH_HOLD_S, POST_RELEASE_HOLD_S, SWITCH_FRESH_S = 2.0, 1.5, 0.5
 
 
@@ -77,6 +78,9 @@ class LumitronController(LumitronApiMixin):
         self.panel: dict[str, Any] = {}
         self.diag: dict[str, Any] | None = None  # the panel's `diag` reply for this boot (None: not read / older firmware)
         self._diag_boot: int | None = None       # boot_id that `diag` was read (or given up) for
+        # (time, temp_c, heap, exec_largest) per `diag` read, last HEALTH_KEEP_S: the Manager's history charts.
+        # Kept across panel reboots (a leak shows as a slide, then a reset); not saved: starts empty with the app.
+        self.health_log: list[tuple[float, Any, Any, Any]] = []
         # What the PC last saw the panel do ({boot_id, scene, pending, switch}), and that view of the boot before
         # a reboot: the scene a restart happened in when the panel's own record is missing (older boot, power cut)
         self._last_seen: dict[str, Any] = {}
@@ -464,8 +468,9 @@ class LumitronController(LumitronApiMixin):
             logger.debug("Lumitron diag unavailable: %s", err)
             return
         self._diag_boot = boot
-        self.diag = {k: r.get(k) for k in ("boot", "temp_c", "max_c", "up_s")}
+        self.diag = {k: r.get(k) for k in ("boot", "temp_c", "max_c", "up_s", "heap", "exec_largest")}
         self.temp_at = time.time()
+        self._sample_health()
         self._hold["temp"] = now + TEMP_REFRESH_S
         b = self.diag.get("boot")
         prev, self._prev_seen = self._prev_seen, None
@@ -493,9 +498,18 @@ class LumitronController(LumitronApiMixin):
             return
         if self.host != host or self.boot_id != boot or self.diag is None or not r.get("ok"):
             return
-        for k in ("temp_c", "max_c", "up_s"):
+        for k in ("temp_c", "max_c", "up_s", "heap", "exec_largest"):
             self.diag[k] = r.get(k)
         self.temp_at = time.time()
+        self._sample_health()
+
+    def _sample_health(self) -> None:
+        d, t = self.diag or {}, self.temp_at or time.time()
+        log = self.health_log
+        log.append((t, d.get("temp_c"), d.get("heap"), d.get("exec_largest")))
+        cut = t - HEALTH_KEEP_S
+        while log and log[0][0] < cut:
+            log.pop(0)
 
     def _seen_scene(self, boot_id: int | None) -> dict[str, Any] | None:
         """The PC's view of the scene boot `boot_id` was in, as a diag scene record (source "pc")."""

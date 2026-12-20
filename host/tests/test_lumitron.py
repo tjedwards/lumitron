@@ -26,7 +26,8 @@ from lumitron_host.lumitron import (
 )
 from lumitron_host.lumitron_rules import resolve
 from lumitron_host.lumitron_state import (
-    describe_boot, record_restart, restart_log, restart_tally, scene_text, temp_band, temp_view, unexpected_restart,
+    describe_boot, health_view, record_restart, restart_counts, restart_log, restart_tally, scene_text, temp_band,
+    temp_view, unexpected_restart,
 )
 
 
@@ -235,6 +236,28 @@ class PureHelpers(unittest.TestCase):
         self.assertEqual((v["warm_c"], v["hot_c"]), (70, 85))
         none = temp_view(None, at=5.0)  # no diag (older firmware, panel lost): no reading, no time
         self.assertEqual((none["c"], none["band"], none["at"]), (None, None, None))
+
+    def test_restart_counts_and_health_view(self) -> None:
+        now = time.mktime(time.strptime("2026-12-20 12:00:00", "%Y-%m-%d %H:%M:%S"))
+        at = lambda h: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - h * 3600))
+        cache = {"restarts": {"log": [
+            {"at": at(30), "device": "a"}, {"at": at(20), "device": "a"}, {"at": at(5), "device": "a"},
+            {"at": at(0.5), "device": "a"}, {"at": at(0.2), "device": "b"}, {"at": "junk", "device": "a"},
+        ], "seen": []}}
+        self.assertEqual(restart_counts(cache, "a", now), {"1h": 1, "8h": 2, "24h": 3})
+        self.assertEqual(restart_counts(cache, None, now), {"1h": 2, "8h": 3, "24h": 4})
+        self.assertEqual(restart_counts({}, "a", now), {"1h": 0, "8h": 0, "24h": 0})
+        b0 = (int(now // 300) - 1) * 300  # one full 5-minute step before now
+        log = [(now - 90000, 40, 900000, 50000),  # older than 24 h: dropped
+               (b0 + 10, 55, 1500000, 40960), (b0 + 70, 61, 1400000, 30720), (b0 + 130, None, None, None),
+               (now, 58, 1450000, None), "junk"]
+        v = health_view(log, cache, "a", now)
+        self.assertEqual(v["history"][0], [b0, 61, 1400000 // 1024, 30])  # hottest, lowest memory per step
+        self.assertEqual(v["history"][-1][1:], [58, 1450000 // 1024, None])
+        self.assertEqual(len(v["history"]), 2)
+        self.assertEqual(len(v["restart_at"]), 3)  # device a, last 24 h
+        self.assertEqual((v["restarts"]["24h"], v["low_exec_kb"], v["step_s"]), (3, 16, 300))
+        self.assertEqual(health_view(None, {}, None, now)["history"], [])
 
     def test_scene_text(self) -> None:
         self.assertEqual(scene_text({"name": "fire", "stage": "play", "from": None}), "playing fire")
@@ -734,7 +757,8 @@ class WithFakePanel(unittest.IsolatedAsyncioTestCase):
             tv = ctl.get_state()["temp"]
             self.assertEqual((tv["c"], tv["max_c"], tv["band"]), (52, 55, "normal"))
             self.assertIsInstance(tv["at"], float)
-            self.panel.diag = {"boot": {"cause": "power"}, "temp_c": 78, "max_c": 86, "up_s": 70}
+            self.panel.diag = {"boot": {"cause": "power"}, "temp_c": 78, "max_c": 86, "up_s": 70,
+                               "heap": 1400000, "exec_largest": 20480}
             await ctl._step(t + TEMP_REFRESH_S / 2)
             self.assertEqual(ctl.get_state()["temp"]["c"], 52)  # not yet
             with self.assertNoLogs("lumitron_host.lumitron", "INFO"):
@@ -743,6 +767,10 @@ class WithFakePanel(unittest.IsolatedAsyncioTestCase):
             tv = ctl.get_state()["temp"]
             self.assertEqual((tv["c"], tv["band"], tv["max_c"], tv["max_band"]), (78, "warm", 86, "hot"))
             self.assertEqual(ctl.diag["boot"], {"cause": "power"})  # the boot record is kept
+            self.assertEqual([s[1:] for s in ctl.health_log], [(52, None, None), (78, 1400000, 20480)])
+            hv = ctl.get_health()
+            self.assertEqual(hv["history"][-1][1:], [78, 1400000 // 1024, 20])
+            self.assertEqual(hv["restarts"], {"1h": 0, "8h": 0, "24h": 0})
         finally:
             await ctl.stop()
 

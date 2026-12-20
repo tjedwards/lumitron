@@ -43,6 +43,14 @@ QtObject {
     readonly property var update: obj(st.update)
     // the panel's chip temperature: { c, max_c, band, max_band ("normal" | "warm" | "hot"), at, warm_c, hot_c }
     readonly property var temp: obj(st.temp)
+    // GET /lumitron/health (Settings > Panel health, fetched while it is shown): 24 h of
+    // { history: [[t, C, heap KB, exec KB]], restart_at, restarts: {"1h", "8h", "24h"}, now, step_s, ... }
+    property var health: ({})
+    function pollHealth() {
+        request("GET", "/lumitron/health", null, function(code, body) {
+            if (code === 200 && body) health = body;
+        });
+    }
     readonly property string updateState: String(update.state || "")
     readonly property string updateVersion: typeof update.available === "string" ? update.available : ""
     readonly property string updateReason: String(update.reason_text || "")
