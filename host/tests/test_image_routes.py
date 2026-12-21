@@ -164,7 +164,10 @@ class SafetyGuardsTests(unittest.TestCase):
             target = d / "real.png"
             target.write_bytes(png)
             link = d / "link.png"
-            link.symlink_to(target)
+            try:
+                link.symlink_to(target)
+            except OSError as e:  # Windows without Developer Mode/admin: no symlink privilege (WinError 1314)
+                self.skipTest(f"cannot create a symlink here: {e}")
             with self.assertRaises(ValueError):
                 image_ops.save_png_atomic(str(link), png)
             ok = image_ops.save_png_atomic(str(d / "ok.png"), png)
