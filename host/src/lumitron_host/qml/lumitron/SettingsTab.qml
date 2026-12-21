@@ -100,11 +100,11 @@ ScrollView {
                 spacing: 24
                 enabled: Store.editable
                 ToggleSwitch {
-                    Layout.fillWidth: true; text: "Invert X"; checked: root.invertX
+                    Layout.fillWidth: true; text: "Flip left/right"; checked: root.invertX
                     onToggled: (next) => { Store.putSetting("orientation.invert_x", next); root.sendPreview(true, next, root.invertY); }
                 }
                 ToggleSwitch {
-                    Layout.fillWidth: true; text: "Invert Y"; checked: root.invertY
+                    Layout.fillWidth: true; text: "Flip upside down"; checked: root.invertY
                     onToggled: (next) => { Store.putSetting("orientation.invert_y", next); root.sendPreview(true, root.invertX, next); }
                 }
             }
@@ -169,6 +169,7 @@ ScrollView {
             id: updatesCard
             title: "Updates"
             Layout.fillWidth: true
+            property bool leftBeta: false
             function when(t) {
                 if (typeof t !== "number" || t <= 0) return "";
                 var d = new Date(t * 1000);
@@ -275,91 +276,141 @@ ScrollView {
                               { "value": "beta", "label": "Beta", "tip": "Test releases: new features first, may have bugs" }]
                     enabled: !Store.updateBusy && !Store.panelChecking && !Store.channelSaving
                     current: Store.updateChannel
-                    onPicked: (v) => { if (v !== Store.updateChannel) Store.setPanelChannel(v); }
+                    onPicked: (v) => {
+                        if (v === Store.updateChannel) return;
+                        if (v === "beta") { betaPopup.open(); return; }
+                        updatesCard.leftBeta = true;
+                        Store.setPanelChannel(v);
+                    }
                 }
                 Item { Layout.fillWidth: true }
+            }
+            Hint {
+                visible: Store.panelOnline && (Store.updateChannel === "beta" || updatesCard.leftBeta)
+                Layout.leftMargin: 18
+                text: updatesCard.leftBeta && Store.updateChannel === "stable"
+                    ? "Switched to Stable. If your panel is on a newer beta, it stays on its current version until a newer stable release comes out."
+                    : "On Beta, the panel gets test releases early. Switching back to Stable keeps it on its current version until a newer stable release comes out."
             }
             Hint { text: "Lumitron checks once a day and shows a notification when an update is ready." }
         }
 
-        Card {      // live chip temperature (the daemon re-reads the panel's `diag` every minute)
+        Card {      // live chip temperature and 24 h history (the daemon re-reads the panel's `diag` every minute)
             id: healthCard
-            title: "Panel health"
             Layout.fillWidth: true
+            property bool expanded: false
             readonly property var t: Store.temp
             readonly property bool has: Store.panelOnline && typeof t.c === "number"
             function bandColor(b) { return b === "hot" ? Theme.err : b === "warm" ? Theme.warn : Theme.ok; }
             function bandText(b) { return b === "hot" ? "Hot" : b === "warm" ? "Warm" : "Normal"; }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
-                Rectangle {
-                    implicitWidth: 8; implicitHeight: 8; radius: 4
-                    color: healthCard.has ? healthCard.bandColor(healthCard.t.band) : Theme.dim
-                    Layout.alignment: Qt.AlignVCenter
-                }
-                Text {
-                    Layout.fillWidth: true
-                    text: !Store.panelOnline ? "Panel offline"
-                        : !healthCard.has ? "Chip temperature not reported (needs panel firmware 0.5.1-beta.5 or newer)"
-                        : "Chip " + healthCard.t.c + " °C · " + healthCard.bandText(healthCard.t.band)
-                          + (typeof healthCard.t.max_c === "number" ? "  ·  hottest " + healthCard.t.max_c + " °C since it started" : "")
-                    color: healthCard.has && healthCard.t.band !== "normal" ? healthCard.bandColor(healthCard.t.band) : Theme.text
-                    font { pixelSize: 13; weight: Font.Medium }
-                    elide: Text.ElideRight
-                }
-            }
-            Timer {      // the daemon samples once a minute; fetch while this tab is shown
-                interval: 60000; repeat: true; triggeredOnStart: true
-                running: healthCard.visible && Store.apiUp
-                onTriggered: Store.pollHealth()
-            }
             readonly property var hh: Store.health
             readonly property var hist: Array.isArray(hh.history) ? hh.history : []
             readonly property var rc: hh.restarts || ({})
             readonly property real tNow: typeof hh.now === "number" ? hh.now : Date.now() / 1000
             function series(i) { return hist.map(p => [p[0], p[i]]); }
-            RowLayout {
+
+            Item {
                 Layout.fillWidth: true
-                spacing: 14
-                Text { text: "Unexpected restarts"; color: Theme.dim; font.pixelSize: 12 }
-                Repeater {
-                    model: ["1h", "8h", "24h"]
+                implicitWidth: advHeader.implicitWidth
+                implicitHeight: advHeader.implicitHeight
+                RowLayout {
+                    id: advHeader
+                    anchors { left: parent.left; right: parent.right }
+                    spacing: 8
+                    SectionLabel { text: "Advanced"; Layout.fillWidth: true }
                     Text {
-                        readonly property var n: healthCard.rc[modelData]
-                        text: "last " + modelData.replace("h", " h") + ": " + (typeof n === "number" ? n : "–")
-                        color: typeof n === "number" && n > 0 ? Theme.warn : Theme.text
-                        font { pixelSize: 12; weight: Font.Medium }
+                        visible: !healthCard.expanded && healthCard.has && healthCard.t.band !== "normal"
+                        text: "Chip " + healthCard.t.c + " °C · " + healthCard.bandText(healthCard.t.band)
+                        color: healthCard.bandColor(healthCard.t.band)
+                        font { pixelSize: 11; weight: Font.Medium }
+                    }
+                    Text {
+                        text: healthCard.expanded ? "Hide panel health  ▾" : "Panel health  ▸"
+                        color: advMa.containsMouse ? Theme.text : Theme.dim
+                        font.pixelSize: 11
                     }
                 }
-                Item { Layout.fillWidth: true }
+                MouseArea {
+                    id: advMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: healthCard.expanded = !healthCard.expanded
+                }
             }
-            HistoryChart {
-                title: "Chip temperature, last 24 h (red ticks: restarts)"; unit: "°C"
-                points: healthCard.series(1); markers: healthCard.hh.restart_at || []
-                tMin: healthCard.tNow - 86400; tMax: healthCard.tNow; step: healthCard.hh.step_s || 300
-                color: Theme.accent
-                limits: [{ "value": healthCard.t.warm_c || 70, "color": Theme.warn }]
-            }
-            HistoryChart {
-                title: "Free memory (lowest per 5 min)"; unit: "KB"; floor: 0
-                points: healthCard.series(2); markers: healthCard.hh.restart_at || []
-                tMin: healthCard.tNow - 86400; tMax: healthCard.tNow; step: healthCard.hh.step_s || 300
-                color: Theme.ok
-                limits: [{ "value": 600, "color": Theme.err }]
-            }
-            HistoryChart {
-                title: "Code memory, largest free block (restarts below the red line)"; unit: "KB"; floor: 0
-                points: healthCard.series(3); markers: healthCard.hh.restart_at || []
-                tMin: healthCard.tNow - 86400; tMax: healthCard.tNow; step: healthCard.hh.step_s || 300
-                color: Theme.accentText
-                limits: [{ "value": healthCard.hh.low_exec_kb || 16, "color": Theme.err }]
-            }
-            Hint {
-                text: "The ESP32's own sensor runs well above room temperature. Normal: under " + (healthCard.t.warm_c || 70)
-                    + " °C. Warm: " + (healthCard.t.warm_c || 70) + "–" + ((healthCard.t.hot_c || 85) - 1)
-                    + " °C, check the airflow around the board. Hot: " + (healthCard.t.hot_c || 85)
-                    + " °C or more, the module's limit: expect restarts."
+
+            ColumnLayout {
+                visible: healthCard.expanded
+                Layout.fillWidth: true
+                spacing: 12
+
+                SectionLabel { text: "Panel health" }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    Rectangle {
+                        implicitWidth: 8; implicitHeight: 8; radius: 4
+                        color: healthCard.has ? healthCard.bandColor(healthCard.t.band) : Theme.dim
+                        Layout.alignment: Qt.AlignVCenter
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: !Store.panelOnline ? "Panel offline"
+                            : !healthCard.has ? "Chip temperature not reported (needs newer panel firmware)"
+                            : "Chip " + healthCard.t.c + " °C · " + healthCard.bandText(healthCard.t.band)
+                              + (typeof healthCard.t.max_c === "number" ? "  ·  hottest " + healthCard.t.max_c + " °C since it started" : "")
+                        color: healthCard.has && healthCard.t.band !== "normal" ? healthCard.bandColor(healthCard.t.band) : Theme.text
+                        font { pixelSize: 13; weight: Font.Medium }
+                        elide: Text.ElideRight
+                    }
+                }
+                Timer {      // the daemon samples once a minute; fetch while this section is shown
+                    interval: 60000; repeat: true; triggeredOnStart: true
+                    running: healthCard.expanded && healthCard.visible && Store.apiUp
+                    onTriggered: Store.pollHealth()
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 14
+                    Text { text: "Unexpected restarts"; color: Theme.dim; font.pixelSize: 12 }
+                    Repeater {
+                        model: ["1h", "8h", "24h"]
+                        Text {
+                            readonly property var n: healthCard.rc[modelData]
+                            text: "last " + modelData.replace("h", " h") + ": " + (typeof n === "number" ? n : "–")
+                            color: typeof n === "number" && n > 0 ? Theme.warn : Theme.text
+                            font { pixelSize: 12; weight: Font.Medium }
+                        }
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+                HistoryChart {
+                    title: "Chip temperature, last 24 h (red ticks: restarts)"; unit: "°C"
+                    points: healthCard.series(1); markers: healthCard.hh.restart_at || []
+                    tMin: healthCard.tNow - 86400; tMax: healthCard.tNow; step: healthCard.hh.step_s || 300
+                    color: Theme.accent
+                    limits: [{ "value": healthCard.t.warm_c || 70, "color": Theme.warn }]
+                }
+                HistoryChart {
+                    title: "Free memory (lowest per 5 min)"; unit: "KB"; floor: 0
+                    points: healthCard.series(2); markers: healthCard.hh.restart_at || []
+                    tMin: healthCard.tNow - 86400; tMax: healthCard.tNow; step: healthCard.hh.step_s || 300
+                    color: Theme.ok
+                    limits: [{ "value": 600, "color": Theme.err }]
+                }
+                HistoryChart {
+                    title: "Code memory, largest free block (restarts below the red line)"; unit: "KB"; floor: 0
+                    points: healthCard.series(3); markers: healthCard.hh.restart_at || []
+                    tMin: healthCard.tNow - 86400; tMax: healthCard.tNow; step: healthCard.hh.step_s || 300
+                    color: Theme.accentText
+                    limits: [{ "value": healthCard.hh.low_exec_kb || 16, "color": Theme.err }]
+                }
+                Hint {
+                    text: "The ESP32's own sensor runs well above room temperature. Normal: under " + (healthCard.t.warm_c || 70)
+                        + " °C. Warm: " + (healthCard.t.warm_c || 70) + "–" + ((healthCard.t.hot_c || 85) - 1)
+                        + " °C, check the airflow around the board. Hot: " + (healthCard.t.hot_c || 85)
+                        + " °C or more, the module's limit: expect restarts."
+                }
             }
         }
 
@@ -376,4 +427,32 @@ ScrollView {
     ColorPickerPopup { id: picker }
     PanelSetup { id: setup }
     UsbUpdatePopup { id: usbUpdatePopup }
+    Popup {
+        id: betaPopup
+        parent: Overlay.overlay
+        modal: true; focus: true; padding: 16
+        width: 400
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 3) : 0
+        background: Rectangle { radius: 12; color: Theme.card; border.color: Theme.line }
+        contentItem: ColumnLayout {
+            spacing: 10
+            SectionLabel { text: "Switch panel to Beta?" }
+            Text {
+                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                color: Theme.text; font.pixelSize: 12; lineHeight: 1.3
+                text: "Beta releases bring new features early, but they can have bugs. "
+                      + "Once your panel installs a newer beta, it can't go back to an older stable version over the air — it will stay on the beta until a newer stable release comes out."
+            }
+            Flow {
+                Layout.fillWidth: true; spacing: 6
+                Pill {
+                    text: "Switch to beta"; size: 11; implicitHeight: 24; selected: true
+                    enabled: Store.panelOnline && !Store.updateBusy && !Store.panelChecking && !Store.channelSaving
+                    onClicked: { betaPopup.close(); updatesCard.leftBeta = false; Store.setPanelChannel("beta"); }
+                }
+                Pill { text: "Cancel"; size: 11; implicitHeight: 24; flat: true; onClicked: betaPopup.close() }
+            }
+        }
+    }
 }
