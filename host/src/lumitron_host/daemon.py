@@ -2071,7 +2071,7 @@ class LGC6Daemon:
             await asyncio.to_thread(self._get_recent_store().mark_revealed, item_id)
 
     async def open_image(self, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """POST /lumitron/images/open {path | url | recent_id, notify?}."""
+        """POST /lumitron/images/open {path | url | recent_id | clipboard, notify?}."""
         notify = bool(data.get("notify", False))
 
         async def fail(code: int, msg: str) -> tuple[int, dict[str, Any]]:
@@ -2084,8 +2084,6 @@ class LGC6Daemon:
         host, pong = ctl.host, ctl.pong
         if host is None or pong is None:
             return await fail(503, "no panel found yet")
-        if not ctl.pc.screen_scene:
-            return await fail(409, "screen scene is not configured on this panel")
 
         sources = [k for k in ("path", "url", "recent_id", "clipboard") if data.get(k) not in (None, False)]
         if len(sources) != 1:
@@ -2095,20 +2093,22 @@ class LGC6Daemon:
         from_recent = False
         recent_item: dict[str, Any] | None = None
         surprise = False
-        if src_kind == "recent_id":
-            rid = data.get("recent_id")
-            if not is_valid_id(rid):
-                return await fail(400, "invalid recent_id")
-            found = await asyncio.to_thread(self._get_recent_store().get_rgb, rid)
-            if found is None:
-                return await fail(404, "recent image not found")
-            recent_item, rgb = found
-            w, h = int(recent_item["w"]), int(recent_item["h"])
-            surprise = bool(recent_item.get("surprise", False))
-            from_recent = True
-        elif src_kind == "clipboard":
+        if src_kind == "clipboard":
             try:
                 ckind, cval = await asyncio.to_thread(image_ops.read_clipboard_image)
+            except (img.ImageFileError, ValueError) as e:
+                return await fail(400, str(e))
+            if ckind == "share":
+                assert isinstance(cval, str)
+                from .share_cmd import http_share
+
+                status, body = await http_share(ctl, {"code": cval})
+                if status != 200:
+                    await self._report_open_error(notify, str(body.get("error") or "could not show picture"))
+                return status, body
+            if not ctl.pc.screen_scene:
+                return await fail(409, "screen scene is not configured on this panel")
+            try:
                 if ckind == "png":
                     assert isinstance(cval, bytes)
                     dec = await asyncio.to_thread(img.decode_png_bytes, cval, target_size=(pong.cols, pong.rows))
@@ -2123,6 +2123,19 @@ class LGC6Daemon:
             except (img.ImageFileError, ValueError) as e:
                 return await fail(400, str(e))
             w, h, rgb, surprise = dec.w, dec.h, dec.rgb, dec.surprise
+        elif not ctl.pc.screen_scene:
+            return await fail(409, "screen scene is not configured on this panel")
+        elif src_kind == "recent_id":
+            rid = data.get("recent_id")
+            if not is_valid_id(rid):
+                return await fail(400, "invalid recent_id")
+            found = await asyncio.to_thread(self._get_recent_store().get_rgb, rid)
+            if found is None:
+                return await fail(404, "recent image not found")
+            recent_item, rgb = found
+            w, h = int(recent_item["w"]), int(recent_item["h"])
+            surprise = bool(recent_item.get("surprise", False))
+            from_recent = True
         elif src_kind == "path":
             try:
                 p = image_ops.resolve_local_path(data["path"])

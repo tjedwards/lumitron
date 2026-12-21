@@ -7,6 +7,8 @@ import importlib.util
 import json
 import os
 import socket
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -18,6 +20,7 @@ from lumitron_host import daemon as dm
 from lumitron_host import desktop_app
 from lumitron_host import image_ops
 from lumitron_host import imagefile as img
+from lumitron_host import sharecode as sc
 from lumitron_host.config import AppConfig
 from lumitron_host.lumitron import LumitronController
 from lumitron_host.lumitron_client import Pong
@@ -371,6 +374,170 @@ class DaemonImageRoutesTests(unittest.IsolatedAsyncioTestCase):
             dib = image_ops._rgb_to_dib(21, 32, _rgb(88))
             dib_png = image_ops._dib_to_png(dib)
             self.assertEqual(img.decode_png_bytes(dib_png).rgb, _rgb(88))
+
+    async def test_open_image_from_clipboard_share_code_forms(self) -> None:
+        pic = sc.Picture(21, 32, [(0, 0, 0), (255, 0, 0)], [bytes([0, 1] * (21 * 16))])
+        bare = sc.encode(pic)
+        for label, clip_text in (
+            ("bare", bare),
+            ("preview", sc.link(bare)),
+            ("app", sc.app_link(bare)),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                d = _make_daemon(Path(tmp))
+                d.lumitron.pc.screen_scene = None  # share codes do not need screen_scene
+                d.screen_mirror.show = mock.AsyncMock(return_value={"ok": True, "boot": 1})
+                tcp_calls = []
+
+                async def fake_tcp(host, cmd, body=None, timeout=5.0, limit=1 << 18, extra=None):
+                    tcp_calls.append((host, cmd, body, extra))
+                    return {"ok": True, "play_s": 4.0, "v": 1}
+
+                d.lumitron.client.tcp_command = fake_tcp
+                with mock.patch("lumitron_host.image_ops.read_clipboard_image", return_value=("share", clip_text)):
+                    code, body = await d.open_image({"clipboard": True, "notify": True})
+                self.assertEqual(code, 200)
+                self.assertEqual((body["ok"], body["w"], body["h"], body["frames"], body["play_s"]),
+                                 (True, 21, 32, 1, 4.0))
+                self.assertEqual(len(tcp_calls), 1)
+                self.assertEqual((tcp_calls[0][0], tcp_calls[0][1], tcp_calls[0][3]),
+                                 ("192.0.2.50", "show_picture", {"fmt": 1}))
+                self.assertEqual(tcp_calls[0][2], sc.wire_body(sc.fit(sc.decode(clip_text), 21, 32)))
+                d.screen_mirror.show.assert_not_called()
+                self.assertEqual(d.recent_store.list_items(), [])
+                self.assertEqual(d._open_ui_calls, [])
+                self.assertEqual(d.notifications, [])
+
+    async def test_open_image_from_clipboard_share_code_error_notifies(self) -> None:
+        pic = sc.Picture(21, 32, [(0, 0, 0), (255, 0, 0)], [bytes([0, 1] * (21 * 16))])
+        bare = sc.encode(pic)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _make_daemon(Path(tmp))
+            d.lumitron.pong = Pong(proto=1, device_id="panel-1", cols=11, rows=15, boot_id=1)
+            d.lumitron.client.tcp_command = mock.AsyncMock(return_value={"ok": True})
+            with mock.patch("lumitron_host.image_ops.read_clipboard_image", return_value=("share", bare)):
+                code, body = await d.open_image({"clipboard": True, "notify": True})
+            self.assertEqual(code, 400)
+            self.assertIn("21x32", body["error"])
+            d.lumitron.client.tcp_command.assert_not_called()
+            self.assertTrue(d.notifications)
+            self.assertIn("21x32", d._ui_focus["toast"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _make_daemon(Path(tmp))
+            d.lumitron.keeper.mark_sent("scene", "blank", time.monotonic())
+            with mock.patch("lumitron_host.image_ops.read_clipboard_image", return_value=("share", sc.link(bare))):
+                code, body = await d.open_image({"clipboard": True, "notify": True})
+            self.assertEqual(code, 409)
+            self.assertTrue(d.notifications)
+            self.assertEqual(d._ui_focus["toast"], body["error"])
+
+
+class ClipboardReaderShareCodeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        pic = sc.Picture(21, 32, [(0, 0, 0), (0, 255, 0)], [bytes([0, 1] * (21 * 16))])
+        self.bare = sc.encode(pic)
+
+    def test_parse_clipboard_text_share_forms_and_existing_inputs(self) -> None:
+        wrapped = "  " + self.bare[:8] + "\n\t" + self.bare[8:] + "  "
+        for text in (
+            self.bare,
+            wrapped,
+            sc.link(self.bare),
+            f"http://localhost/p/# {self.bare}",
+            f"https://example.test/lumitron/p/index.html?v=1#{self.bare}",
+            sc.app_link(self.bare),
+            sc.app_link(self.bare) + "/",
+            "https://tjedwards.github.io/lumitron/p#broken",
+            "lumitron://p/broken",
+        ):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(image_ops._parse_uri_or_url_text(text), ("share", text))
+
+        self.assertEqual(
+            image_ops._parse_uri_or_url_text("# comment\nfile:///tmp/pic.png\n"),
+            ("path", "file:///tmp/pic.png"),
+        )
+        self.assertEqual(
+            image_ops._parse_uri_or_url_text("https://example.com/pic.png"),
+            ("url", "https://example.com/pic.png"),
+        )
+        for plain in ("", "hello world", "http://example.com/pic.png", "not a code!"):
+            self.assertIsNone(image_ops._parse_uri_or_url_text(plain))
+
+    def test_read_clipboard_image_all_os_paths_share_code_and_png(self) -> None:
+        link = sc.link(self.bare)
+
+        # Windows: CF_UNICODETEXT share code and PNG priority
+        utf16_payload = (link + "\x00").encode("utf-16-le")
+        for has_png, want in ((False, ("share", link)), (True, ("png", b"\x89PNG-data"))):
+            user32 = SimpleNamespace(
+                OpenClipboard=mock.Mock(return_value=1),
+                CloseClipboard=mock.Mock(return_value=1),
+                RegisterClipboardFormatW=mock.Mock(side_effect=lambda name: 49999 if name == "PNG" else 0),
+                IsClipboardFormatAvailable=mock.Mock(
+                    side_effect=lambda fmt, hp=has_png: (1 if hp else 0) if fmt == 49999 else (1 if fmt == 13 else 0)
+                ),
+                GetClipboardData=mock.Mock(side_effect=lambda fmt: fmt),
+            )
+            kernel32 = SimpleNamespace(
+                GlobalSize=mock.Mock(side_effect=lambda h: len(b"\x89PNG-data" if h == 49999 else utf16_payload)),
+                GlobalLock=mock.Mock(side_effect=lambda h: h),
+                GlobalUnlock=mock.Mock(return_value=1),
+            )
+            shell32 = SimpleNamespace(DragQueryFileW=mock.Mock(return_value=0))
+
+            def fake_windll(name, **_kw):
+                return {"user32": user32, "kernel32": kernel32, "shell32": shell32}[name]
+
+            def fake_string_at(ptr, size):
+                return (b"\x89PNG-data" if ptr == 49999 else utf16_payload)[:size]
+
+            with mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch("ctypes.WinDLL", side_effect=fake_windll, create=True), \
+                    mock.patch("ctypes.string_at", side_effect=fake_string_at):
+                self.assertEqual(image_ops.read_clipboard_image(), want)
+
+        # Wayland wl-paste fallback
+        def fake_wl_run(cmd, **_kw):
+            if "--type" in cmd and "image/png" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"")
+            if "--type" in cmd and "text/uri-list" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"")
+            return subprocess.CompletedProcess(cmd, 0, sc.app_link(self.bare).encode("utf-8"), b"")
+
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}, clear=True), \
+                mock.patch.object(image_ops, "_read_clipboard_wayland_native", return_value=None), \
+                mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name == "wl-paste" else None), \
+                mock.patch("subprocess.run", side_effect=fake_wl_run):
+            self.assertEqual(image_ops.read_clipboard_image(), ("share", sc.app_link(self.bare)))
+
+        # X11 xclip
+        def fake_xclip_run(cmd, **_kw):
+            if "UTF8_STRING" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, self.bare.encode("utf-8"), b"")
+            return subprocess.CompletedProcess(cmd, 1, b"", b"")
+
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True), \
+                mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name == "xclip" else None), \
+                mock.patch("subprocess.run", side_effect=fake_xclip_run):
+            self.assertEqual(image_ops.read_clipboard_image(), ("share", self.bare))
+
+        # X11 xsel fallback
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True), \
+                mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name == "xsel" else None), \
+                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["xsel"], 0, link.encode("utf-8"), b"")):
+            self.assertEqual(image_ops.read_clipboard_image(), ("share", link))
+
+        # macOS pbpaste
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name == "pbpaste" else None), \
+                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["pbpaste"], 0, link.encode("utf-8"), b"")):
+            self.assertEqual(image_ops.read_clipboard_image(), ("share", link))
 
 
 class WindowsLauncherFileArgTests(unittest.TestCase):
