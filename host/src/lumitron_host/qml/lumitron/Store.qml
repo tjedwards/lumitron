@@ -130,7 +130,7 @@ QtObject {
     readonly property var inspected: inspectedKey === "overlay:clock" ? clockItem
         : (scenes.find((s) => s.name === inspectedKey) || scenes[0] || null)
     readonly property string status: push.error ? "Push failed: " + push.error
-        : !apiUp ? "Daemon offline"
+        : !apiUp ? "Lumitron offline"
         : !st.enabled ? "Panel control disabled"
         : st.suspended ? "Suspended"
         : needsPairing ? (pairing === "refused" ? "Not paired with this panel" : "Not paired yet")
@@ -187,7 +187,7 @@ QtObject {
     }
 
     function errText(code, body) {
-        if (code === 0) return "Daemon not running";
+        if (code === 0) return "Lumitron isn't running in the background. Try tray menu -> Restart Lumitron (PC app).";
         if (body && body.errors && body.errors.length)
             return body.errors.map((e) => (e.where ? e.where + ": " : "") + e.error).join("; ");
         return body && body.error ? body.error : "HTTP " + code;

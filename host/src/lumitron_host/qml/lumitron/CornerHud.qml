@@ -28,6 +28,13 @@ Window {
     property bool hasVolume: false
     property int parkedSeconds: 0
     property string displaySummary: ""
+    property string displayBackend: ""
+    property var displayCaps: []
+    readonly property bool hasTvBackend: displayBackend !== "" && displayBackend !== "none"
+
+    function hasDisplayCap(cap) {
+        return Array.isArray(displayCaps) && displayCaps.indexOf(cap) >= 0;
+    }
 
     // PipeWire audio output quick-switch state
     property string defaultSink: ""
@@ -375,7 +382,7 @@ Window {
             } else {
                 var msg = "";
                 try { msg = JSON.parse(text).error || ""; } catch (e) {}
-                win.lumitronError = msg || (status === 0 ? "daemon not reachable" : ("error " + status));
+                win.lumitronError = msg || (status === 0 ? "Lumitron isn't responding" : ("error " + status));
                 lumitronErrorExpiry.restart();
             }
         });
@@ -395,7 +402,7 @@ Window {
             } else {
                 var msg = "";
                 try { msg = JSON.parse(text).error || ""; } catch (e) {}
-                win.lumitronError = msg || (status === 0 ? "daemon not reachable" : ("error " + status));
+                win.lumitronError = msg || (status === 0 ? "Lumitron isn't responding" : ("error " + status));
                 lumitronErrorExpiry.restart();
             }
             // The panel switches within a control tick; refresh once it has reported back.
@@ -496,6 +503,8 @@ Window {
                         win.tvMuted = !!s.tv_muted;
                     }
                     win.parkedSeconds = s.parked_seconds || 0;
+                    win.displayBackend = s.display_backend || "";
+                    win.displayCaps = Array.isArray(s.display_caps) ? s.display_caps : [];
 
                     var d = s.display || {};
                     var parts = [];
@@ -670,6 +679,7 @@ Window {
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: 14
+        enabled: win.hasTvBackend && win.hasDisplayCap("standby")
         acceptedButtons: Qt.LeftButton
         onClicked: win.httpGet("/corner-standby", null)
     }
@@ -679,6 +689,7 @@ Window {
         anchors.right: parent.right
         y: win.cornerTop ? 0 : parent.height - height
         height: 14
+        enabled: win.hasTvBackend && win.hasDisplayCap("standby")
         acceptedButtons: Qt.LeftButton
         onClicked: win.httpGet("/corner-standby", null)
     }
@@ -1076,6 +1087,7 @@ Window {
 
                 // --- LG C6 & Display Status Card ---
                 Rectangle {
+                    visible: win.hasTvBackend
                     Layout.fillWidth: true
                     implicitHeight: statusCol.implicitHeight + 14
                     radius: 9
@@ -1280,6 +1292,7 @@ Window {
 
                 // --- TV Volume & Mute ---
                 RowLayout {
+                    visible: win.hasTvBackend && win.hasDisplayCap("volume")
                     Layout.fillWidth: true
                     spacing: 8
                     opacity: win.tvConnected ? 1.0 : 0.45
@@ -1366,6 +1379,7 @@ Window {
 
                 // --- Idle OLED Screen-Off Selector ---
                 RowLayout {
+                    visible: win.hasTvBackend && win.hasDisplayCap("panel_blank")
                     Layout.fillWidth: true
                     spacing: 6
 
@@ -1536,7 +1550,7 @@ Window {
 
                         Text {
                             visible: audioSinksModel.count === 0
-                            text: "No PipeWire audio outputs detected"
+                            text: "No audio outputs detected"
                             color: "#6B7280"
                             font.pixelSize: 10
                             Layout.fillWidth: true
@@ -1706,6 +1720,7 @@ Window {
 
                 // --- Footer: TV Standby Button ---
                 RowLayout {
+                    visible: win.hasTvBackend && win.hasDisplayCap("standby")
                     Layout.fillWidth: true
                     spacing: 8
 
