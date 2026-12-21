@@ -63,13 +63,39 @@ class Validate(unittest.TestCase):
         errs = validate_config({
             "brightness": {"standard": 2}, "orientation": {"invert_x": 1},
             "scenes": {"a": {"hdr": "x"}, "b": 3, "": {}, "c": None},
-            "status_led": {"level": -1, "states": {"wifi": {"color": [1, 2], "n": 0}, "bogus": {},
-                                                   "ok": {"n": 2}, "cmd": 4}},
+            "status_led": {"level": -1, "states": {"wifi": {"color": [1, 2], "n": -1}, "bogus": {},
+                                                   "ok": {"n": 2}, "updating": {"n": 0}, "cmd": 4}},
         })
         self.assertEqual(wheres(errs), sorted([
             "brightness.standard", "orientation.invert_x", "scenes.a.hdr", "scenes.b", "scenes.",
             "status_led.level", "status_led.states.wifi.color", "status_led.states.wifi.n",
-            "status_led.states.bogus", "status_led.states.ok.n", "status_led.states.cmd"]))
+            "status_led.states.bogus", "status_led.states.ok.n", "status_led.states.updating.n",
+            "status_led.states.cmd"]))
+
+    def test_status_led_firmware_states_and_zero_pulse(self):
+        ok_cfg = {
+            "status_led": {
+                "level": 0.2,
+                "states": {
+                    "updating": {"color": [0, 32, 255]},
+                    "rolled_back": {"color": [255, 0, 128], "n": 0},
+                    "abi": {"color": [128, 0, 255], "n": 9},
+                    "wifi": {"color": [255, 96, 0], "n": 0},
+                    "config": {"color": [200, 200, 200]},
+                    "repl": {"color": [100, 100, 100]},
+                },
+            }
+        }
+        self.assertEqual(validate_config(ok_cfg), [])
+        view = settings_view(ok_cfg)["status_led"]["states"]
+        self.assertEqual(view["updating"], {"color": [0, 32, 255]})
+        self.assertEqual(view["rolled_back"], {"color": [255, 0, 128], "n": 0})
+        self.assertEqual(view["abi"], {"color": [128, 0, 255], "n": 9})
+        self.assertEqual(view["wifi"], {"color": [255, 96, 0], "n": 0})
+        self.assertEqual(view["config"], {"color": [200, 200, 200]})
+        self.assertEqual(view["repl"], {"color": [100, 100, 100]})
+        self.assertEqual(wheres(validate_config({"status_led": {"states": {"wifi": {"n": 10}}}})),
+                         ["status_led.states.wifi.n"])
 
     def test_states_not_an_object(self):
         self.assertEqual(wheres(validate_config({"status_led": {"states": 5}})), ["status_led.states"])
@@ -81,10 +107,10 @@ class Validate(unittest.TestCase):
         self.assertIn("after compiling", errs[0]["error"])
 
     def test_clock(self):
-        good = {"layout": "row", "offset": [1, -2], "colors": {"hours": [1, 2, 3]}, "box_pct": 50,
+        good = {"layout": "row", "offset": [64, -64], "colors": {"hours": [1, 2, 3]}, "box_pct": 50,
                 "period_s": 5, "brightness": 0.98}
         self.assertEqual(validate_clock(good), [])
-        bad = {"layout": "x", "offset": [1, 99], "colors": {"hours": [1]}, "box_pct": 101, "period_s": 0,
+        bad = {"layout": "x", "offset": [1, 65], "colors": {"hours": [1]}, "box_pct": 101, "period_s": 0,
                "show_s": True, "brightness": 0.99, "extra": 1}
         self.assertEqual(wheres(validate_clock(bad)), sorted(
             ["clock.layout", "clock.offset", "clock.colors.hours", "clock.box_pct", "clock.period_s",

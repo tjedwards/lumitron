@@ -340,6 +340,8 @@ def _run_lumitron_via_daemon(cfg: AppConfig, args: argparse.Namespace, cmd: str)
     if code != 200:
         print(f"Daemon refused ({code}): {data.get('error') or data}", file=sys.stderr)
         return 1
+    if cmd == "dim" and getattr(args, "fade", None) is not None:
+        print("Warning: --fade is ignored via the daemon (uses pc.dim_fade_ms).", file=sys.stderr)
     if cmd == "ui":
         done = {"spawned": "Opened the Lumitron Manager.", "activated": "Raised the Lumitron Manager."}.get(
             str(data.get("action")), "The Lumitron Manager is already open.")
@@ -461,7 +463,8 @@ async def _run_lumitron(cfg: AppConfig, args: argparse.Namespace) -> int:
                 else:
                     pct = float(args.level.rstrip("%"))
                     level = max(0.0, min(1.0, pct / 100.0))
-                kw = {"level": level, "fade_ms": args.fade}
+                fade_ms = 800 if getattr(args, "fade", None) is None else args.fade
+                kw = {"level": level, "fade_ms": fade_ms}
                 if args.for_s is not None:
                     kw["for_s"] = args.for_s
                 r = await client.request(host, "dim", **kw)
@@ -471,7 +474,10 @@ async def _run_lumitron(cfg: AppConfig, args: argparse.Namespace) -> int:
                     kw["for_s"] = args.for_s
                 r = await client.request(host, "overlay", **kw)
             elif cmd == "event":
-                r = await client.request(host, "event", name=args.name)
+                kw = {"name": args.name}
+                if getattr(args, "value", None) is not None:
+                    kw["value"] = args.value
+                r = await client.request(host, "event", **kw)
             else:
                 print(f"Unknown lumitron command {cmd!r}", file=sys.stderr)
                 return 2
@@ -810,13 +816,14 @@ def build_parser() -> argparse.ArgumentParser:
     b_dim = bsub.add_parser("dim", help="Manual dim in percent, or 'auto' to release it")
     b_dim.add_argument("level", help="0..100 (%%) or auto")
     b_dim.add_argument("--for", dest="for_s", type=_duration, help="How long: 90, 15m, 1h (default: until auto)")
-    b_dim.add_argument("--fade", type=int, default=800, help="Fade in ms (default 800)")
+    b_dim.add_argument("--fade", type=int, default=None, help="Fade in ms (default 800)")
     b_ov = bsub.add_parser("overlay", help="Show or hide an overlay (e.g. clock)")
     b_ov.add_argument("name")
     b_ov.add_argument("state", choices=["show", "hide"])
-    b_ov.add_argument("--for", dest="for_s", type=float, help="Lease length in seconds")
-    b_ev = bsub.add_parser("event", help="Send a power event by hand (sleep/shutdown = USB budget, resume = main)")
-    b_ev.add_argument("name", choices=["sleep", "shutdown", "resume"])
+    b_ov.add_argument("--for", dest="for_s", type=_duration, help="Lease length (90, 15m, 1h)")
+    b_ev = bsub.add_parser("event", help="Send an event by hand (sleep/shutdown = USB budget, resume = main, presence)")
+    b_ev.add_argument("name", choices=["sleep", "shutdown", "resume", "presence"])
+    b_ev.add_argument("value", nargs="?", help="Optional value (for presence)")
     b_cfg = bsub.add_parser("config", help="Push ~/.config/lumitron/lumitron.json to the panel")
     b_cfg.add_argument("action", choices=["push"])
 

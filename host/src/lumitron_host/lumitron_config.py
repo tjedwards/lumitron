@@ -32,9 +32,10 @@ LUMITRON_CONFIG_PATH = CONFIG_DIR / "lumitron.json"
 MAX_CONFIG_BYTES = 16384  # the panel refuses bigger pushes
 REMOVED_PANEL_KEYS = ("playlist", "shuffle", "schedule", "brightness_curve", "usb_scene", "dim", "dim_cap")
 
-# Status LED states: error / ok_pc / ok are solid, the pulse states flash N times, cmd is a one-shot.
-LED_PULSE_STATES = ("wifi", "time", "usb", "boot")
-LED_STATES = ("error", "ok_pc", "ok", *LED_PULSE_STATES, "cmd")
+# Status LED states: solid base (updating / error / ok_pc / ok), pulses (n flashes over base; 0 disables),
+# one-shot flashes (cmd / config), and steady REPL (repl). Same states/defaults as firmware/lumitron_led.py.
+LED_PULSE_STATES = ("rolled_back", "abi", "wifi", "time", "usb", "boot")
+LED_STATES = ("updating", "error", "ok_pc", "ok", *LED_PULSE_STATES, "cmd", "config", "repl")
 LED_MAX_N = 9
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -44,14 +45,19 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "status_led": {  # same defaults as firmware/lumitron_led.py (what the panel does without a config)
         "level": 0.1,
         "states": {
+            "updating": {"color": [0, 64, 255]},
             "error": {"color": [255, 0, 0]},
             "ok_pc": {"color": [0, 255, 220]},
             "ok": {"color": [0, 255, 0]},
+            "rolled_back": {"color": [255, 0, 160], "n": 2},
+            "abi": {"color": [150, 0, 255], "n": 3},
             "wifi": {"color": [255, 96, 0], "n": 2},
             "time": {"color": [255, 220, 0], "n": 1},
             "usb": {"color": [255, 150, 0], "n": 3},
             "boot": {"color": [255, 255, 255], "n": 1},
             "cmd": {"color": [255, 255, 255]},
+            "config": {"color": [255, 255, 255]},
+            "repl": {"color": [255, 255, 255]},
         },
     },
     "lock_idle": {"action": "nothing", "level": 0.2},
@@ -300,8 +306,8 @@ def validate_settings_part(obj: dict[str, Any], strict: bool = False) -> list[di
             elif not isinstance(v, dict):
                 errs.append(_err(where, 'must be {"color": [r, g, b], "n": count}'))
             else:
-                n_ok = (lambda x: name in LED_PULSE_STATES and _int_in(x, 1, LED_MAX_N),
-                        f"pulse states only: an integer 1..{LED_MAX_N}")
+                n_ok = (lambda x: name in LED_PULSE_STATES and _int_in(x, 0, LED_MAX_N),
+                        f"pulse states only: an integer 0..{LED_MAX_N}")
                 errs += _check_strict(v, {"color": (_color, "must be [r, g, b] with 0..255 integers"), "n": n_ok},
                                       where, strict)
     return errs
@@ -320,7 +326,7 @@ CLOCK_COLORS = ("hours", "minutes", "seconds", "sep")
 # box_pct (how much of the scene shows through) is the legacy form of opacity (= 100 - box_pct)
 CLOCK_KEYS = (*CLOCK_ENUMS, "offset", "colors", "opacity", "box_pct", "period_s", "show_s", "brightness")
 CLOCK_MAX_BRIGHTNESS = 0.98
-CLOCK_OFFSET_MAX = 10
+CLOCK_OFFSET_MAX = 64  # matches firmware/ov_clock.py (-64..64); QML UI nudge stays -10..10
 
 
 def validate_clock(clock: Any, where: str = "clock", strict: bool = False) -> list[dict[str, Any]]:
@@ -491,7 +497,7 @@ def settings_view(obj: dict[str, Any]) -> dict[str, Any]:
         if name in LED_STATES and isinstance(v, dict):
             if _color(v.get("color")):
                 d["status_led"]["states"][name]["color"] = list(v["color"])
-            if name in LED_PULSE_STATES and _int_in(v.get("n"), 1, LED_MAX_N):
+            if name in LED_PULSE_STATES and _int_in(v.get("n"), 0, LED_MAX_N):
                 d["status_led"]["states"][name]["n"] = v["n"]
     d["lock_idle"] = dict(PcSettings.from_dict(sec("pc")).lock_idle)
     return d
