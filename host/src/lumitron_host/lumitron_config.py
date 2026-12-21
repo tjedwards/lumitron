@@ -31,6 +31,10 @@ from .lumitron_rules import LOCK_ACTIONS
 LUMITRON_CONFIG_PATH = CONFIG_DIR / "lumitron.json"
 MAX_CONFIG_BYTES = 16384  # the panel refuses bigger pushes
 REMOVED_PANEL_KEYS = ("playlist", "shuffle", "schedule", "brightness_curve", "usb_scene", "dim", "dim_cap")
+# Scene params consumed only by the PC companion (never pushed to the panel, for privacy / size).
+HOST_ONLY_SCENE_PARAMS: dict[str, tuple[str, ...]] = {
+    "marquee": ("feed_url", "location"),
+}
 
 # Status LED states: solid base (updating / error / ok_pc / ok), pulses (n flashes over base; 0 disables),
 # one-shot flashes (cmd / config), and steady REPL (repl). Same states/defaults as firmware/lumitron_led.py.
@@ -107,6 +111,35 @@ def _panel_json(panel: dict[str, Any]) -> bytes:
 def compile_panel_config(obj: dict[str, Any]) -> dict[str, Any]:
     """lumitron.json object -> the panel config to push (see the module docstring)."""
     out = {k: v for k, v in obj.items() if k not in ("pc", "version") and k not in REMOVED_PANEL_KEYS}
+    scenes = out.get("scenes")
+    if isinstance(scenes, dict):
+        new_scenes: dict[str, Any] | None = None
+        for scene_name, strip_keys in HOST_ONLY_SCENE_PARAMS.items():
+            entry = scenes.get(scene_name)
+            if not isinstance(entry, dict):
+                continue
+            params = entry.get("params")
+            if not isinstance(params, dict):
+                continue
+            if not any(k in params for k in strip_keys):
+                continue
+            if new_scenes is None:
+                new_scenes = dict(scenes)
+            new_entry = dict(entry)
+            new_params = {k: v for k, v in params.items() if k not in strip_keys}
+            if new_params:
+                new_entry["params"] = new_params
+            else:
+                new_entry.pop("params", None)
+            if new_entry:
+                new_scenes[scene_name] = new_entry
+            else:
+                new_scenes.pop(scene_name, None)
+        if new_scenes is not None:
+            if new_scenes:
+                out["scenes"] = new_scenes
+            else:
+                out.pop("scenes", None)
     led = out.get("status_led")
     if isinstance(led, dict) and _unit(led.get("level")):
         out["status_led_level"] = led["level"]  # firmware from before the status_led object

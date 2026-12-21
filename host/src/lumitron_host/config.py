@@ -195,6 +195,12 @@ class AudioLinkConfig:
 
 
 @dataclass
+class MarqueeConfig:
+    # Fetch live weather/alerts/news and stream over UDP 5011 while the `marquee` scene runs
+    enabled: bool = True
+
+
+@dataclass
 class AppConfig:
     tv: TVConfig = field(default_factory=TVConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
@@ -206,6 +212,7 @@ class AppConfig:
     updates: UpdatesConfig = field(default_factory=UpdatesConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     audio_link: AudioLinkConfig = field(default_factory=AudioLinkConfig)
+    marquee: MarqueeConfig = field(default_factory=MarqueeConfig)
     config_path: Path = DEFAULT_CONFIG_PATH
     client_key_path: Path = DEFAULT_CLIENT_KEY_PATH
 
@@ -373,6 +380,12 @@ class AppConfig:
                 hz=max(5, min(40, round(parsed_hz))),
             )
 
+        if isinstance(raw.get("marquee"), dict):
+            mq = raw["marquee"]
+            cfg.marquee = MarqueeConfig(
+                enabled=bool(mq.get("enabled", cfg.marquee.enabled)),
+            )
+
         return cfg
 
     def render_toml(self) -> str:
@@ -508,6 +521,10 @@ hz = {self.telemetry.hz}
 # Stream audio spectrum/onset features over UDP 5010 while the `aurora` scene runs
 enabled = {b(self.audio_link.enabled)}
 hz = {self.audio_link.hz}
+
+[marquee]
+# Fetch live weather/alerts/news and stream over UDP 5011 while the `marquee` scene runs
+enabled = {b(self.marquee.enabled)}
 """
 
     def save(self) -> None:
