@@ -7,10 +7,15 @@ An LED-matrix desk panel and the PC app that drives it.
 - **Panel:** a Waveshare ESP32-S3-Zero running MicroPython, behind a WS2812 matrix (21x31 / 21x32, or the original
   11x16). It plays animated scenes (fire, matrix rain, parallax forest and desert, a clock, a live screen mirror,
   mouse trails), fades between them, draws a clock overlay, and stays inside the power budget of its supply.
-- **PC companion:** a Linux (KDE Plasma / Wayland) daemon and CLI, `lumitron`, that finds the panel on the LAN, keeps
-  its config, switches scenes, mirrors part of the screen, streams the mouse, and dims the panel when the PC locks or
-  sleeps. It also integrates an LG C6 OLED TV over webOS (wake, input switching, panel-off on lock), which is optional.
-  Windows 11 support is planned.
+- **PC companion:** a tray app, Lumitron Manager, and CLI, `lumitron`, for Windows 11 (per-user installer that
+  updates itself) and Linux (KDE Plasma / Wayland). It finds the panel on the LAN, keeps its config, switches scenes,
+  mirrors part of the screen, streams the mouse, and dims the panel when the PC locks or sleeps. On Linux it also
+  integrates an LG C6 OLED TV over webOS (wake, input switching, panel-off on lock), which is optional.
+- **Updates:** signed over-the-air firmware updates with rollback, and PC-app updates, both from this repository's
+  GitHub releases ([RELEASING.md](RELEASING.md), [protocol/OTA.md](protocol/OTA.md)).
+
+Got a panel as a gift? The getting-started guide is at **https://tjedwards.github.io/lumitron/**
+([docs/gift-README.md](docs/gift-README.md) is the same guide as a file).
 
 ![Lumitron Manager: scene picker](docs/screenshots/manager_scenes.png)
 
@@ -53,13 +58,15 @@ uv run lumitron --help
 cd firmware && python3 tools/check_runtime.py
 LUMITRON_PROFILE=21x31 python3 demo_fire.py
 
-# Firmware, on a board: build and upload the bundle (needs mpy-cross 1.29 and mpremote)
+# Firmware, on a pre-OTA dev board: build and upload the bundle (needs mpy-cross 1.29 and mpremote).
+# Boards on the OTA slot layout (gifted panels) take releases or tools/provision.py instead.
 cd firmware && python3 tools/build_mpy.py --upload
 ```
 
-Setting up a board (Wi-Fi in `local_secrets.py`, the panel profile in `device.json`) is described in
-[firmware/README.md](firmware/README.md); the PC side (config, TV pairing, systemd service) in
-[host/README.md](host/README.md).
+Setting up a board (its profile, power settings, Wi-Fi and token in `device.json`, written by `lumitron setup` or
+`firmware/tools/provision.py`) is described in [firmware/README.md](firmware/README.md); the PC side (config, TV
+pairing, systemd service) in [host/README.md](host/README.md); the Windows build in `host/packaging/windows/`; cutting
+a release in [RELEASING.md](RELEASING.md).
 
 ## License
 
