@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -100,6 +101,47 @@ class KdeIsolation(unittest.TestCase):
         self.assertGreater(len(qml_files), 10)
         users = {p for p in qml_files if "org.kde" in p.read_text(encoding="utf-8")}
         self.assertEqual(users, self.LAYER_SHELL_WRAPPERS)
+
+
+class UserFacingQml(unittest.TestCase):
+    """Recipient-facing QML keeps TV controls gated and avoids developer terms."""
+
+    def test_corner_hud_gates_tv_controls_on_backend_and_caps(self) -> None:
+        hud = (PKG / "qml" / "lumitron" / "CornerHud.qml").read_text(encoding="utf-8")
+        self.assertIn('s.display_backend || ""', hud)
+        self.assertIn("s.display_caps", hud)
+        self.assertIn('displayBackend !== "" && displayBackend !== "none"', hud)
+        self.assertIn("visible: win.hasTvBackend", hud)
+        self.assertIn('visible: win.hasTvBackend && win.hasDisplayCap("volume")', hud)
+        self.assertIn('visible: win.hasTvBackend && win.hasDisplayCap("panel_blank")', hud)
+        self.assertIn('visible: win.hasTvBackend && win.hasDisplayCap("standby")', hud)
+        self.assertIn('enabled: win.hasTvBackend && win.hasDisplayCap("standby")', hud)
+        self.assertIn('"No audio outputs detected"', hud)
+        self.assertIn('"Lumitron isn\'t responding"', hud)
+
+    def test_user_strings_avoid_daemon_pipewire_and_config_filenames(self) -> None:
+        files = [
+            PKG / "qml" / "lumitron" / "CornerHud.qml",
+            PKG / "qml" / "lumitron" / "Store.qml",
+            PKG / "lumitron_manager.qml",
+        ]
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            literals = re.findall(r'"((?:\\.|[^"\\])*)"', text)
+            for lit in literals:
+                low = lit.lower()
+                self.assertNotIn("daemon", low, (path.name, lit))
+                self.assertNotIn("pipewire", low, (path.name, lit))
+                self.assertNotIn("lumitron.json", low, (path.name, lit))
+        store = (PKG / "qml" / "lumitron" / "Store.qml").read_text(encoding="utf-8")
+        self.assertIn('"Lumitron offline"', store)
+        self.assertIn(
+            '"Lumitron isn\'t running in the background. Try tray menu -> Restart Lumitron (PC app)."',
+            store,
+        )
+        mgr = (PKG / "lumitron_manager.qml").read_text(encoding="utf-8")
+        self.assertIn('"Starting Lumitron…"', mgr)
+        self.assertIn('"Panel settings error: "', mgr)
 
 
 @unittest.skipUnless(HAVE_PYSIDE, "PySide6 not installed (uv sync --extra ui)")

@@ -214,7 +214,7 @@ ApplicationWindow {
             Layout.fillWidth: true; implicitHeight: 30; color: "#28F87171"
             Text {
                 anchors { fill: parent; leftMargin: 16; rightMargin: 16 }
-                text: "lumitron.json error: " + (Store.st.config_error || "")
+                text: "Panel settings error: " + (Store.st.config_error || "")
                 color: Theme.errText; font.pixelSize: 11; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
             }
         }
@@ -373,7 +373,7 @@ ApplicationWindow {
                         Hint {
                             visible: Store.scenes.length === 0
                             Layout.topMargin: 12
-                            text: Store.apiUp ? "No scenes yet — waiting for the panel to report its catalogue." : "Waiting for the lumitron daemon…"
+                            text: Store.apiUp ? "No scenes yet — waiting for the panel to report its catalogue." : "Starting Lumitron…"
                         }
                         Flow {
                             visible: Store.scenes.length > 0
