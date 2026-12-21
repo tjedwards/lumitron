@@ -137,9 +137,17 @@ class RawReplTests(FastSleep):
                 pass
 
         with mock.patch.object(pu.RawRepl, "_read_until", side_effect=pu.PanelUsbError("timeout")):
-            with self.assertRaises(pu.PanelUsbError) as cm:
-                pu.Panel.open("COM7", Dead())
-        self.assertIn("no MicroPython REPL on COM7", str(cm.exception))
+            with mock.patch.object(pu.sys, "platform", "linux"):
+                with self.assertRaises(pu.PanelUsbError) as cm:
+                    pu.Panel.open("COM7", Dead())
+                self.assertIn("no MicroPython REPL on COM7", str(cm.exception))
+            with mock.patch.object(pu.sys, "platform", "win32"):
+                with self.assertRaises(pu.PanelUsbError) as cm:
+                    pu.Panel.open("COM7", Dead())
+                self.assertIn("no MicroPython REPL on COM7", str(cm.exception))
+                self.assertIn("another program", str(cm.exception))
+                self.assertNotIn("Thonny", str(cm.exception))
+                self.assertNotIn("mpremote", str(cm.exception))
 
     def test_reset_schedules_a_timer_and_closes(self):
         b = board()
@@ -206,7 +214,8 @@ class RawReplTests(FastSleep):
             raise PermissionError(errno.EACCES, "Permission denied")
 
         fake_mod_perm = SimpleNamespace(Serial=fail_perm, SerialException=FakeSerialExc)
-        with mock.patch.object(pu, "_serial", return_value=fake_mod_perm):
+        with mock.patch.object(pu, "_serial", return_value=fake_mod_perm), \
+                mock.patch.object(pu.sys, "platform", "linux"):
             with self.assertRaises(pu.PanelUsbError) as cm:
                 pu.RawRepl("/dev/ttyACM0")
         self.assertEqual(perm_calls[0], 1)
@@ -314,8 +323,24 @@ class PortTests(unittest.TestCase):
         self.assertIsNone(pu.pick_port(ports[:1] + ports[:1]))
 
     def test_open_error_hints(self):
-        self.assertIn("dialout", pu.open_error_hint("/dev/ttyACM0", PermissionError(13, "Permission denied")))
-        self.assertIn("in use", pu.open_error_hint("COM3", OSError("could not open port 'COM3': Access is denied")))
+        with mock.patch.object(pu.sys, "platform", "linux"):
+            linux_perm = pu.open_error_hint("/dev/ttyACM0", PermissionError(13, "Permission denied"))
+            self.assertIn("dialout", linux_perm)
+            self.assertIn("uucp", linux_perm)
+            linux_busy = pu.open_error_hint("/dev/ttyACM0", OSError(errno.EBUSY, "Device or resource busy"))
+            self.assertIn("in use", linux_busy)
+            self.assertIn("Thonny", linux_busy)
+        with mock.patch.object(pu.sys, "platform", "win32"):
+            for err in (OSError("could not open port 'COM3': Access is denied"),
+                        PermissionError(13, "Permission denied")):
+                hint = pu.open_error_hint("COM3", err)
+                self.assertIn("in use", hint)
+                self.assertIn("another program", hint)
+                self.assertNotIn("Thonny", hint)
+                self.assertNotIn("mpremote", hint)
+                self.assertNotIn("serial monitor", hint)
+                self.assertNotIn("usermod", hint)
+                self.assertNotIn("dialout", hint)
 
 
 class ValueTests(unittest.TestCase):
@@ -427,6 +452,16 @@ class FlowTests(FastSleep):
                          ["connect", "check", "wifi", "write", "save", "reboot", "find", "pair"])
         self.assertNotIn(PASSWORD, logs.getvalue() + json.dumps(steps) + repr(res.to_dict()))
         self.assertNotIn(dev["control_token"], logs.getvalue())
+
+    def test_network_not_found_mentions_24ghz(self):
+        b = board()
+        with self.assertRaises(ps.SetupError) as cm:
+            self.run_setup(b, ps.SetupRequest("x", "Nope", PASSWORD, None))
+        msg = str(cm.exception)
+        self.assertIn("network not found", msg)
+        self.assertIn("2.4 GHz", msg)
+        self.assertIn("check the name", msg)
+        self.assertTrue(b.reset_scheduled)
 
     def test_wrong_password_writes_nothing_and_resets(self):
         b = board()
@@ -776,6 +811,40 @@ class ServiceTests(FastSleep):
         code, st = asyncio.run(go())
         self.assertEqual(code, 202)
         self.assertEqual(st["state"], "done")
+
+    def test_apply_timeout_uses_gui_hint(self):
+        s = self.svc(board(), client=factory(appear_after=None), timeout=0.05)
+
+        async def go():
+            await s.http("POST", "/lumitron/setup/apply", b'{"port": "x"}', self.H)
+            await s._task
+            return s.status()
+
+        st = asyncio.run(go())
+        self.assertEqual(st["state"], "failed")
+        self.assertNotIn("--pair-only", st["error"])
+        self.assertIn("Windows Firewall", st["error"])
+        self.assertIn("Private networks", st["error"])
+        self.assertIn("guest network", st["error"])
+        self.assertIn("Look for the panel again", st["error"])
+
+    def test_restart_usb_error_suggests_power_cycle(self):
+        s = self.svc(board())
+        esp = [pu.PortInfo("COM5", "ESP", 0x303A, 0x4001, None)]
+
+        async def go():
+            with mock.patch.object(ps, "restart", side_effect=pu.PanelUsbError("timed out")):
+                tray = await s.restart_usb_panel(ports=lambda: esp)
+                http = await s.http("POST", "/lumitron/setup/restart", b'{"port": "COM5"}', self.H)
+            return tray, http
+
+        (ok, tray_msg), (code, http_body) = asyncio.run(go())
+        self.assertFalse(ok)
+        self.assertEqual(code, 502)
+        for msg in (tray_msg, http_body["error"]):
+            self.assertIn("shut the pc down", msg.lower())
+            self.assertIn("10 seconds", msg)
+            self.assertNotIn("restart the PC", msg)
 
 
 class CliTests(unittest.TestCase):
