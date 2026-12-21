@@ -820,7 +820,8 @@ class ServiceTests(FastSleep):
             await s._task
             return s.status()
 
-        st = asyncio.run(go())
+        with mock.patch.object(ps.sys, "platform", "win32"):
+            st = asyncio.run(go())
         self.assertEqual(st["state"], "failed")
         self.assertNotIn("--pair-only", st["error"])
         self.assertIn("Windows Firewall", st["error"])

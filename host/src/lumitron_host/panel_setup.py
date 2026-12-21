@@ -22,6 +22,7 @@ import calendar
 import logging
 import secrets
 import string
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -491,9 +492,10 @@ async def _run_setup(req: SetupRequest, progress: Progress, save_pairing: Callab
         res.message = ("The settings are saved, but the panel did not answer on the network yet. Check its status "
                        "light, then run `lumitron setup --pair-only` (no USB needed).")
     else:
-        res.message = ('The settings are saved, but the panel has not answered on the network yet. Check that '
-                       'Windows Firewall allows Lumitron on Private networks and the PC and panel are on the '
-                       'same home network (not a guest network), then click "Look for the panel again".')
+        firewall = ("Windows Firewall allows Lumitron on Private networks and " if sys.platform == "win32" else "")
+        res.message = ("The settings are saved, but the panel has not answered on the network yet. Check that "
+                       f"{firewall}the PC and panel are on the same home network (not a guest network), then click "
+                       '"Look for the panel again".')
     return res
 
 
