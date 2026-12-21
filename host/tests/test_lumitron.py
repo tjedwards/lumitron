@@ -50,6 +50,8 @@ class FakePanel(asyncio.DatagramProtocol):
         self.selection = "forest"       # the persisted selection (play without for_s sets it)
         self.refuse_blank = False       # a panel without the blank scene refuses `play blank`
         self.scenes = ["fire", "matrix", "forest", "desert", "screen", "clock", "mouse"]
+        self.scenes_hash: str | None = None  # set: state carries it (newer firmware)
+        self.legacy_scenes = True       # False: state leaves out the name list (it would not fit a datagram)
         self.dim = 1.0
         self.rail = "main"
         self.config_hash = "00000000"
@@ -134,9 +136,13 @@ class FakePanel(asyncio.DatagramProtocol):
             res = {"ok": False, "error": "bad token"}
         elif cmd in ("state", "hello"):
             self._advance()
-            res.update(scene=self.scene, scenes=self.scenes, selection=self.selection, dim=self.dim, rail=self.rail,
+            res.update(scene=self.scene, selection=self.selection, dim=self.dim, rail=self.rail,
                        config_hash=self.config_hash, boot_id=self.boot_id, device_id=self.device_id,
                        led="pc", time_valid=True, orientation={"invert_x": False, "invert_y": False})
+            if self.legacy_scenes:
+                res["scenes"] = self.scenes
+            if self.scenes_hash is not None:
+                res["scenes_hash"] = self.scenes_hash
             if self.seq_fw:
                 res.update(scene_seq=self.scene_seq, pending=self.pending, scene_error=self.scene_error)
         elif cmd == "play":

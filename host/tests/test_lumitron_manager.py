@@ -138,6 +138,26 @@ class TcpAndConfig(PanelCase):
             await task
         self.assertEqual(ctl._sleep_cancelled, set())
 
+    async def test_catalogue_follows_scenes_hash_without_the_legacy_list(self) -> None:
+        # newer firmware drops `scenes` from a state reply that would not fit a datagram: the names come from the
+        # TCP catalogue, fetched again whenever scenes_hash changes (no reboot, same config)
+        self.panel.legacy_scenes, self.panel.scenes_hash = False, "0000aaaa"
+        ctl = self.controller({"presence": "present"}, panel_cfg={"selection": {"scene": "forest"}})
+        t = await self.ready(ctl)
+        self.assertNotIn("scenes", ctl.panel)
+        self.assertEqual(ctl.scene_names(), self.panel.scenes)
+        self.assertEqual(ctl.catalog_view()["source"], "panel")
+        self.panel.scenes = self.panel.scenes + ["lava"]
+        self.panel.scenes_hash = "0000bbbb"
+        for i in range(1, 40):
+            await ctl._step(t + i)
+            if "lava" in (ctl.scene_names() or []):
+                break
+        self.assertIn("lava", ctl.scene_names())
+        fetches = sum(1 for h in self.panel.tcp_log if h.get("cmd") == "scenes")
+        await ctl._step(t + 41)
+        self.assertEqual(sum(1 for h in self.panel.tcp_log if h.get("cmd") == "scenes"), fetches)  # unchanged: no refetch
+
     async def test_caps_reset_when_the_panel_is_lost(self) -> None:
         ctl = self.controller({"presence": "away_idle"})
         await self.ready(ctl)

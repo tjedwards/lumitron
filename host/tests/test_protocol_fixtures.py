@@ -74,6 +74,9 @@ class ProtocolFixtureTests(unittest.TestCase):
         tcp = {c["name"]: c["reply"] for c in _load("tcp_5008.json")["cases"]}
         for key in ("est_ma", "budget_ma", "uptime_s", "presence"):
             self.assertIn(key, udp["state"], key)
+        # the catalogue refresh key (lumitron.py); the legacy `scenes` list may be left out (PROTOCOL.md 4.1)
+        for name in ("state", "hello"):
+            self.assertRegex(udp[name].get("scenes_hash") or "", r"^[0-9a-f]{8}$", name)
         self.assertIn("device_id", udp["hello"])
         self.assertIsInstance(tcp["put_config_ok"].get("hash"), str)
         self.assertIsInstance(tcp["scenes"].get("scenes"), list)

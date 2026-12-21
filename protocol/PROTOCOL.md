@@ -116,7 +116,8 @@ Returned by `hello` and `state`. The host reads at least the keys in `host/src/l
 | `pending` | str or null | scene being switched to |
 | `scene_error` | `{scene, error}` or null | last failed switch/crash; cleared by the next successful switch |
 | `selection` | `{scene}` | the selection in RAM |
-| `scenes` | [str] | registered scene names |
+| `scenes` | [str], optional | legacy: the selectable scene names. Left out when the reply would not fit one datagram (`lumitron_control.encode_reply`, 1400 bytes); read the names from the TCP `scenes` catalogue (section 5) instead |
+| `scenes_hash` | 8-hex | FNV-1a hash of the selectable scene names; changes whenever they do. The host fetches the TCP catalogue again when it changes (and on a new `boot_id` or `config_hash`). Added under proto 1: absent on older firmware |
 | `rail` | `main` / `usb` | power budget in force |
 | `budget_ma`, `est_ma` | int | LED current budget and estimate |
 | `dim` | float | effective master dim |
@@ -136,6 +137,14 @@ Returned by `hello` and `state`. The host reads at least the keys in `host/src/l
 | `version` | str | running firmware version (`"0.4.1"`), `"dev"` outside the OTA slot layout ([`OTA.md`](OTA.md) section 11) |
 | `channel` | str | update channel, `stable` / `beta` |
 | `update` | object or null | OTA status: `state`, `available`, `reason`, `last_check`, `progress`, `auto`, `slot`, `trial`, `event`, `hold`, `key` ([`OTA.md`](OTA.md) section 11); null on firmware without an updater |
+
+**Reply size.** The state reply must fit one UDP datagram (section 2). Its size no longer grows with the number of
+scenes: `scenes` is sent only while the whole reply fits, and the host takes the names from the TCP catalogue keyed on
+`scenes_hash`. Every host release reads `state.scenes` only as a fallback until that catalogue has loaded (old firmware
+without TCP `scenes`, or the first poll), so a reply without it is safe for all hosts and needs no `proto` bump; the
+firmware may stop sending it altogether once hosts from before `scenes_hash` are gone. Everything else has a
+scene-independent budget of 1100 bytes (`check_dim_and_state` in `firmware/tools/check_runtime.py`): a new state key
+must fit in it, or go into its own command (as `diag` did).
 
 ### 4.2 Diagnostics (`diag`)
 

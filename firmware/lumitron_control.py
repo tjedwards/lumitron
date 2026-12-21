@@ -67,6 +67,9 @@ UDP 5007 -- discovery, state, commands, events (JSON datagrams < 1.4 KB)
                    "flash"; null when the device has no status LED)
     "manual_dim"   float | null
     "config_hash"  8-hex FNV hash of the loaded config file (incl. legacy buddy_config.json)
+    "scenes_hash"  8-hex FNV hash of the scene names; the names themselves come from TCP
+                   `scenes` (the legacy "scenes" list is left out once the reply would
+                   not fit one datagram)
   Accepted action commands (other than hello/state/led) trigger a one-shot single white
   status LED flash. `led` with color null clears both an override and a running flash.
 
@@ -115,6 +118,7 @@ TCP_TIMEOUT_S = 5            # every TCP read / write; a stalled client is dropp
 MAX_DATAGRAMS_PER_TICK = 8   # bounded UDP drain so a flood cannot starve rendering
 MAX_LEASE_S = 5 * 86400      # ticks_diff is safe up to ~6.2 days
 POLL_MS = 25
+UDP_REPLY_MAX = 1400         # bytes: a bigger datagram fragments (PROTOCOL.md section 2)
 
 import devices
 
@@ -140,6 +144,16 @@ def file_hash(path):
         return None
 
 
+def encode_reply(obj):
+    """One UDP 5007 reply as bytes. A state reply that would not fit one datagram drops the legacy `scenes`
+    name list (PROTOCOL.md 4.1): hosts read the names from the TCP catalogue, refreshed on `scenes_hash`."""
+    data = json.dumps(obj).encode()
+    if len(data) > UDP_REPLY_MAX and "scenes" in obj:
+        obj.pop("scenes")
+        data = json.dumps(obj).encode()
+    return data
+
+
 class Control:
     def __init__(self, coord, udp_port=UDP_PORT, tcp_port=TCP_PORT):
         self.coord = coord
@@ -157,6 +171,8 @@ class Control:
         self._pushing = False
         self.uptime_s = 0
         self._up_t = ticks_ms()
+        self._hashed_names = None
+        self._names_hash = None
         cfg = coord.cfg
         self.pong = ("BPONG C %d %d %d %s %d\n" % (cfg["cols"], cfg["rows"], self.boot_id,
                                                   cfg.get("device_id") or "desktop", PROTO)).encode()
@@ -219,7 +235,7 @@ class Control:
 
     def _send(self, obj, addr):
         try:
-            self.sock.sendto(json.dumps(obj).encode(), addr)
+            self.sock.sendto(encode_reply(obj), addr)
         except Exception:
             pass
 
@@ -269,13 +285,15 @@ class Control:
             scene = scenes.RANDOM_SCENE
             if pending is not None and not (c.pending is not None and c.pending.get("leased")):
                 pending = None
+        names = c.scene_names()
         st = {
             "scene": scene,
             "scene_seq": c.scene_seq,
             "pending": pending,
             "scene_error": c.scene_error,
             "selection": {"scene": c.selection},
-            "scenes": c.scene_names(),
+            "scenes": names,  # legacy: dropped when the reply would not fit (encode_reply)
+            "scenes_hash": self.scenes_hash(names),
             "rail": out.power.rail,
             "budget_ma": int(out.power.led_budget_ma()),
             "est_ma": int(out.est_ma),
@@ -303,6 +321,13 @@ class Control:
             import gc
             st["heap"] = gc.mem_free()
         return st
+
+    def scenes_hash(self, names):
+        """8-hex FNV-1a of the selectable scene names; cached: the registry rarely changes."""
+        if names != self._hashed_names:
+            self._hashed_names = names
+            self._names_hash = "%08x" % frame_hash("\n".join(names).encode())
+        return self._names_hash
 
     def set_away(self, away):
         if isinstance(away, bool):

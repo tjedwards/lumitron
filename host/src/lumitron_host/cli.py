@@ -440,7 +440,14 @@ async def _run_lumitron(cfg: AppConfig, args: argparse.Namespace) -> int:
                     print(f"Lumitron {r.get('device_id')} at {host}: scene={r.get('scene')} dim={r.get('dim')} "
                           f"rail={r.get('rail')} ({r.get('est_ma')}/{r.get('budget_ma')} mA) "
                           f"time_valid={r.get('time_valid')} uptime={r.get('uptime_s')}s")
-                    print(f"Selection: {(r['selection'].get('scene') if isinstance(r.get('selection'), dict) else r.get('selection')) or '-'}   Scenes: {', '.join(r.get('scenes') or [])}")
+                    names = r.get("scenes")
+                    if not isinstance(names, list):  # left out of a state reply too big for one datagram
+                        try:
+                            cat = await client.scenes(host)
+                            names = [s.get("name") for s in cat.get("scenes") or [] if isinstance(s, dict)]
+                        except (LumitronError, OSError, asyncio.TimeoutError, ValueError):
+                            names = []
+                    print(f"Selection: {(r['selection'].get('scene') if isinstance(r.get('selection'), dict) else r.get('selection')) or '-'}   Scenes: {', '.join(str(n) for n in names)}")
                     print(f"Overlays: {ov or '-'}   Config hash: {r.get('config_hash')}   Presence: {r.get('presence')}")
                     if view is not None:
                         print(f"Daemon: leases={view.get('leases')} intent={view.get('intent')}"

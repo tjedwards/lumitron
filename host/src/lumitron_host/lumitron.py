@@ -696,7 +696,8 @@ class LumitronController(LumitronApiMixin):
         logger.info("Pushed %s to Lumitron %s (hash %s)", self.config_path.name, dev, r.get("hash"))
 
     async def _maybe_refresh_catalog(self, host: str, now: float) -> None:
-        key = (self.boot_id, self.panel.get("config_hash"))
+        # scenes_hash: the panel's scene names changed (PROTOCOL.md 4.1); older firmware leaves it out
+        key = (self.boot_id, self.panel.get("config_hash"), self.panel.get("scenes_hash"))
         if key == self._catalog_key or self._held("catalog", now) or self._tcp_lock.locked():
             return
         try:

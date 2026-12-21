@@ -2421,9 +2421,25 @@ def check_dim_and_state():
     c.manual_dim = None
     check(ctl.state()["manual_dim"] is None, "state: manual_dim null when cleared")
     import json
-    st["scenes"] = list(st["scenes"]) + ["x" * 12] * max(0, 29 - len(st["scenes"]))  # room for ~29 scenes
-    n = len(json.dumps(dict(st, id=2 ** 31, v=1, ok=True, heap=8000000)))
-    check(n < 1400, "state reply stays under the UDP limit with 29 scenes (%d bytes)" % n)
+    enc, limit = lumitron_control.encode_reply, lumitron_control.UDP_REPLY_MAX
+    worst = dict(st, id=2 ** 31, v=1, ok=True, heap=8000000, playing="x" * 16)  # as big as its values get
+    real = enc(dict(worst))
+    kept = json.loads(real).get("scenes") == st["scenes"]
+    check(len(real) <= limit, "state reply fits one datagram with today's %d scenes (%d bytes, legacy list %s)"
+          % (len(st["scenes"]), len(real), "kept" if kept else "dropped"))
+    check(isinstance(st.get("scenes_hash"), str) and len(st["scenes_hash"]) == 8
+          and st["scenes_hash"] == ctl.state()["scenes_hash"], "state: scenes_hash is a stable 8-hex hash")
+    check(ctl.scenes_hash(st["scenes"] + ["new"]) != st["scenes_hash"], "state: scenes_hash changes with the names")
+    many = enc(dict(worst, scenes=list(st["scenes"]) + ["x" * 12] * 200))
+    many_st = json.loads(many)
+    check(len(many) <= limit and "scenes" not in many_st and many_st.get("scenes_hash") == st["scenes_hash"],
+          "state reply drops the legacy scene list instead of fragmenting (%d bytes)" % len(many))
+    # Budget for everything else, independent of the scene count (worst case ~910 bytes in 2026-12): keeps
+    # ~300 bytes below the datagram limit for values this doesn't model; a new state key must fit in it.
+    worst["scene_error"] = {"scene": "x" * 16, "error": "e" * 96}
+    worst["pending"] = "x" * 16
+    base = len(json.dumps({k: v for k, v in worst.items() if k != "scenes"}))
+    check(base < 1100, "state reply without the scene list stays under its 1100-byte budget (%d bytes)" % base)
     ctl.close()
 
 
