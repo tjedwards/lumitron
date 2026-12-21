@@ -375,7 +375,8 @@ Privacy: the panel never talks to the internet and never receives the user's raw
 push compiler strips both keys from `scenes.marquee.params` before pushing `lumitron.json`). On the PC, only the
 configured location string / resolved coordinates leave the machine (to Open-Meteo geocoding/forecast, zippopotam.us
 for 5-digit US ZIP fallback, and `api.weather.gov` for US alerts); news is fetched only from the chosen feed (official
-RSS, Hacker News Firebase API, or the user's `http`/`https` `feed_url`). Feeds are fetched only while `marquee` is the
+RSS, Hacker News Firebase API, up to four user `http`/`https` URLs in `feed_url`, or, for `local`, a Google News
+search for the resolved place name, so that name goes to `news.google.com`). Feeds are fetched only while `marquee` is the
 active scene (or within 10 min after it was) and the session is unlocked / awake. Users can opt out on the PC via
 `[marquee] enabled = false` in `config.toml`.
 

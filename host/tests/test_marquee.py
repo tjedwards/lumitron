@@ -193,7 +193,7 @@ class AsciiFoldingAndTrimTests(unittest.TestCase):
     def test_fold_ascii_mappings_and_braces(self) -> None:
         raw = "“Hello”—it’s 72°… café • {sun} {unknown} {bad"
         folded = fold_ascii(raw)
-        self.assertEqual(folded, '"Hello"-it\'s 72{deg}... cafe {dot} {sun} unknown bad')
+        self.assertEqual(folded, '"Hello" - it\'s 72{deg}... cafe {dot} {sun} unknown bad')
         for ch in folded:
             self.assertGreaterEqual(ord(ch), 0x20)
             self.assertLessEqual(ord(ch), 0x7E)
@@ -735,3 +735,54 @@ class QmlMarqueeInspectorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NewsSourcesTests(unittest.TestCase):
+    RSS = (b'<?xml version="1.0"?><rss version="2.0"><channel><title>%s</title>'
+           b'<item><title>%s one</title></item><item><title>%s two</title></item></channel></rss>')
+
+    def _feed(self, title, tag):
+        return self.RSS % (title.encode(), tag.encode(), tag.encode())
+
+    def test_split_feed_urls(self):
+        from lumitron_host.marquee_feeds import split_feed_urls
+        self.assertEqual(split_feed_urls(" https://a/x |https://b/y  https://a/x https://c https://d https://e"),
+                         ["https://a/x", "https://b/y", "https://c", "https://d"])
+        self.assertEqual(split_feed_urls(""), [])
+
+    def test_multi_custom_interleaves_labels_and_survives_one_failure(self):
+        feeds = {"https://one.example/rss": self._feed("The Verge - All Posts", "A"),
+                 "https://two.example/rss": self._feed("", "B")}
+
+        def fetch(url, *_a):
+            if url in feeds:
+                return feeds[url]
+            raise OSError("down")
+        out = fetch_news("custom", "https://one.example/rss | https://two.example/rss https://bad.example/x", fetch)
+        self.assertEqual(out, ["The Verge: A one", "Two: B one", "The Verge: A two", "Two: B two"])
+        with self.assertRaises(ValueError):
+            fetch_news("custom", "https://bad.example/x", fetch)
+
+    def test_single_custom_has_no_prefix(self):
+        out = fetch_news("custom", "https://one.example/rss", lambda *_a: self._feed("X", "A"))
+        self.assertEqual(out, ["A one", "A two"])
+
+    def test_local_uses_place_name(self):
+        seen = []
+
+        def fetch(url, *_a):
+            seen.append(url)
+            return self._feed("Google News", "L")
+        out = fetch_news("local", "", fetch, place="Springfield, IL, US")
+        self.assertIn("q=%22Springfield%22", seen[0])
+        self.assertEqual(out[0], "Springfield: L one")
+        with self.assertRaises(ValueError):
+            fetch_news("local", "", fetch, place="")
+
+    def test_presets_known(self):
+        from lumitron_host.marquee_feeds import NEWS_FEEDS
+        for key in ("bbc", "npr", "guardian", "aljazeera", "nyt", "cnbc", "ars", "verge", "wired", "science", "espn"):
+            self.assertIn(key, NEWS_FEEDS)
+
+    def test_em_dash_spaced(self):
+        self.assertEqual(fold_ascii("hate\u2014it's"), "hate - it's")

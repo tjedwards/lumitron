@@ -47,6 +47,9 @@ NEWS_TTL_S = 21600
 MAX_FEED_BYTES = 512 * 1024  # 512 KB streaming cap
 HTTP_TIMEOUT_S = 10.0
 NEWS_MAX_ITEMS = 8
+NEWS_MAX_TOTAL = 12        # cap across several custom feeds
+MAX_CUSTOM_FEEDS = 4       # Feed URL may list up to this many URLs (space or | separated)
+FEED_LABEL_MAX = 14
 NEWS_MAX_CHARS = 150
 ITEM_TEXT_MAX_BYTES = 160
 MAX_WIRE_ITEMS = 32
@@ -65,8 +68,18 @@ NEWS_FEEDS: dict[str, tuple[str, str]] = {
     "bbc": ("BBC", "https://feeds.bbci.co.uk/news/world/rss.xml"),
     "npr": ("NPR", "https://feeds.npr.org/1001/rss.xml"),
     "guardian": ("Guardian", "https://www.theguardian.com/world/rss"),
+    "aljazeera": ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
+    "nyt": ("NYT", "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml"),
+    "cnbc": ("CNBC", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
     "ars": ("Ars", "https://feeds.arstechnica.com/arstechnica/index"),
+    "verge": ("Verge", "https://www.theverge.com/rss/index.xml"),
+    "wired": ("Wired", "https://www.wired.com/feed/rss"),
+    "science": ("Science", "https://www.sciencedaily.com/rss/top/science.xml"),
+    "espn": ("ESPN", "https://www.espn.com/espn/rss/news"),
 }
+# "local": Google News search for the resolved weather location's place name (needs a location).
+LOCAL_NEWS_URL = "https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
+_FEED_SPLIT_RE = re.compile(r"[\s|]+")
 HN_TOPSTORIES_URL = "https://hacker-news.firebaseio.com/v0/topstories.json"
 HN_ITEM_URL = "https://hacker-news.firebaseio.com/v0/item/{id}.json"
 
@@ -118,8 +131,8 @@ _CHAR_MAP = str.maketrans({
     "\u2011": "-",
     "\u2012": "-",
     "\u2013": "-",
-    "\u2014": "-",
-    "\u2015": "-",
+    "\u2014": " - ",
+    "\u2015": " - ",
     "\u2212": "-",
     "\u2026": "...",
     "\u00b0": "{deg}",
@@ -651,22 +664,105 @@ def fetch_hn_headlines(
     return _finalize_headlines(raw_titles, prefix="HN:", max_items=max_items, max_chars=max_chars)
 
 
+def split_feed_urls(feed_url: str) -> list[str]:
+    """The Feed URL field -> up to MAX_CUSTOM_FEEDS distinct URLs (space or ``|`` separated)."""
+    out: list[str] = []
+    for u in _FEED_SPLIT_RE.split(str(feed_url or "").strip()):
+        if u and u not in out:
+            out.append(u)
+    return out[:MAX_CUSTOM_FEEDS]
+
+
+def feed_label(raw_xml: bytes, url: str) -> str:
+    """Short source label for a custom feed: its channel/feed title, else the site name from the URL."""
+    title = ""
+    try:
+        root = ET.fromstring(raw_xml)
+        node = root.find("channel") if _local_tag(root.tag) in ("rss", "rdf") else root
+        if node is None:  # RSS 1.0 (rdf) keeps channel in a namespace
+            node = next((e for e in root if _local_tag(e.tag) == "channel"), root)
+        for child in node:
+            if _local_tag(child.tag) == "title" and child.text:
+                title = _clean_headline(child.text)
+                break
+    except ET.ParseError:
+        pass
+    if title:
+        # "Site - All Posts" / "All Top News -- ScienceDaily" -> the part naming the site (matched against the
+        # URL's host), else the first part
+        host_key = (urllib.parse.urlsplit(url).hostname or "").replace(".", "").lower()
+        for sep in (" -- ", " - ", " | ", ": "):
+            if sep in title:
+                parts = [p.strip() for p in title.split(sep) if p.strip()]
+                match = [p for p in parts if p.replace(" ", "").lower() in host_key]
+                title = (match or parts or [title])[0]
+                break
+    if not title:
+        host = urllib.parse.urlsplit(url).hostname or ""
+        labels = [p for p in host.split(".") if p not in ("www", "feeds", "feed", "rss", "m")]
+        title = labels[-2] if len(labels) >= 2 else (labels[0] if labels else "")
+        title = title[:1].upper() + title[1:]
+    if len(title) > FEED_LABEL_MAX:
+        title = title[:FEED_LABEL_MAX].rstrip()
+    return title
+
+
+def _interleave(lists: list[list[str]], cap: int) -> list[str]:
+    out: list[str] = []
+    for i in range(max((len(x) for x in lists), default=0)):
+        for x in lists:
+            if i < len(x):
+                out.append(x[i])
+                if len(out) >= cap:
+                    return out
+    return out
+
+
 def fetch_news(
     source: str,
     feed_url: str = "",
     http_fetch: FetchFunc = default_http_fetch,
+    *,
+    place: str = "",
 ) -> list[str]:
+    """Headlines for a news source. ``custom`` takes up to 4 URLs (headlines alternate between feeds; one
+    failing feed doesn't hide the others); ``local`` searches Google News for ``place``."""
     src = str(source or "off").strip().lower()
     if src == "off":
         return []
     if src == "hn":
         return fetch_hn_headlines(http_fetch)
     if src == "custom":
-        url = str(feed_url or "").strip()
-        if not is_valid_http_url(url):
+        urls = split_feed_urls(feed_url)
+        if not urls:
+            raise ValueError("enter a feed URL")
+        bad = [u for u in urls if not is_valid_http_url(u)]
+        if bad:
             raise ValueError("custom feed URL must start with http:// or https://")
+        per_feed: list[list[str]] = []
+        errors: list[str] = []
+        for url in urls:
+            try:
+                raw = http_fetch(url, {}, HTTP_TIMEOUT_S, MAX_FEED_BYTES)
+                label = feed_label(raw, url) if len(urls) > 1 else ""
+                per_feed.append(parse_rss_or_atom(raw, prefix=label))
+            except Exception as e:
+                errors.append(f"{urllib.parse.urlsplit(url).hostname or url}: {e}")
+        if not per_feed:
+            raise ValueError("; ".join(errors))
+        if errors:
+            logger.info("Marquee news: %d of %d custom feeds failed: %s", len(errors), len(urls), "; ".join(errors))
+        return _interleave(per_feed, NEWS_MAX_TOTAL if len(urls) > 1 else NEWS_MAX_ITEMS)
+    if src == "local":
+        parts = [p.strip() for p in str(place or "").split(",") if p.strip()]
+        if not parts:
+            raise ValueError("local news needs a location")
+        q = parts[0]
+        # "Springfield, IL, US" -> '"Springfield" IL': the region keeps same-named towns elsewhere out
+        search = f'"{q}" {parts[1]}' if len(parts) > 1 else f'"{q}"'
+        url = LOCAL_NEWS_URL.format(q=urllib.parse.quote_plus(search))
         raw = http_fetch(url, {}, HTTP_TIMEOUT_S, MAX_FEED_BYTES)
-        return parse_rss_or_atom(raw, prefix="")
+        return parse_rss_or_atom(raw, prefix=f"{fold_ascii(q)}:")
     if src in NEWS_FEEDS:
         label, url = NEWS_FEEDS[src]
         raw = http_fetch(url, {}, HTTP_TIMEOUT_S, MAX_FEED_BYTES)
@@ -727,7 +823,7 @@ def build_alert_items(alerts: list[AlertData], *, ttl_s: int = ALERT_TTL_S) -> l
 def build_news_items(headlines: list[str], *, ttl_s: int = NEWS_TTL_S) -> list[MarqueeItem]:
     return [
         MarqueeItem(kind="n", prio=0, ttl_s=ttl_s, text=_clean_item_text(h))
-        for h in headlines[:NEWS_MAX_ITEMS]
+        for h in headlines[:NEWS_MAX_TOTAL]
         if h
     ]
 
@@ -818,13 +914,21 @@ class MarqueeFeedManager:
             self._alerts_attempt_at = None
             self._alerts_error = ""
 
-        new_sig = (news_src, feed_url if news_src == "custom" else "")
+        new_sig = self._news_key(news_src, feed_url, location_q)
         if new_sig != self._news_sig:
             self._news_sig = new_sig
             self._news = []
             self._news_at = None
             self._news_attempt_at = None
             self._news_error = ""
+
+    @staticmethod
+    def _news_key(news_src: str, feed_url: str, location_q: str) -> tuple[str, str]:
+        if news_src == "custom":
+            return (news_src, feed_url)
+        if news_src == "local":
+            return (news_src, location_q.lower())
+        return (news_src, "")
 
     def refresh(self, params: dict[str, Any], *, active: bool, now: float | None = None) -> bool:
         """Fetch any due feeds (call in a worker thread). Returns True if items may have changed."""
@@ -927,10 +1031,32 @@ class MarqueeFeedManager:
                         self._alerts_error = ""
                 self._log_state("alerts", "ok", f"{len(adata)} active alert(s)")
 
+        if need_news and news_src == "local" and loc is None:
+            # Local news searches by the weather location's place name: wait for it to resolve
+            # (a location is needed even with weather off).
+            need_news = False
+            if location_q and self._location is None and self._due(self._loc_attempt_at, None, WEATHER_REFRESH_S, t):
+                try:
+                    loc = resolve_location(location_q, self._http_fetch)
+                    with self._lock:
+                        self._loc_cache[location_q.lower()] = loc
+                        if self._weather_query == location_q:
+                            self._location = loc
+                            self._loc_attempt_at = t
+                    need_news = True
+                except Exception as e:
+                    with self._lock:
+                        self._loc_attempt_at = t
+                        self._loc_error = str(e)
+            elif not location_q:
+                with self._lock:
+                    self._news_error = "local news needs a location"
+
         if need_news:
-            sig = (news_src, feed_url if news_src == "custom" else "")
+            sig = self._news_key(news_src, feed_url, location_q)
             try:
-                headlines = fetch_news(news_src, feed_url, self._http_fetch)
+                headlines = fetch_news(news_src, feed_url, self._http_fetch,
+                                       place=loc.name if loc is not None else "")
             except Exception as e:
                 err = str(e)
                 with self._lock:
