@@ -508,9 +508,18 @@ class Coordinator:
                     if pr is not None:
                         if not isinstance(pr, dict):
                             return "scenes.%s.params must be an object or null" % sname
+                        # option type "text": a string no longer than its max_len
+                        text_lim = {}
+                        for o in (scenes.SCENES.get(sname) or {}).get("options") or ():
+                            if o.get("type") == "text":
+                                text_lim[o.get("key")] = o.get("max_len", 200)
                         for pk, pv in pr.items():
                             if not isinstance(pk, str) or not pk:
                                 return "scenes.%s.params keys must be strings" % sname
+                            if pk in text_lim and pv is not None and (
+                                    not isinstance(pv, str) or len(pv) > text_lim[pk]):
+                                return "scenes.%s.params.%s must be a string of at most %d characters" % (
+                                    sname, pk, text_lim[pk])
                             if pv is None or isinstance(pv, (bool, int, float, str)):
                                 continue
                             if (isinstance(pv, list) and len(pv) == 3

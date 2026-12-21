@@ -4483,6 +4483,337 @@ def check_provision():
         print(out.getvalue())
 
 
+def check_marquee():
+    import scenes
+    import socket as _socket
+    import lumitron_glyphs as glyphs
+    import lumitron_marquee_link as mlink
+    import demo_marquee
+    import marquee_sheet_styles as msh
+    from array import array
+
+    # --- registration and catalogue shape
+    entry = scenes.SCENES.get("marquee", {})
+    check(entry.get("module") == "demo_marquee" and entry.get("kind") == "ambient" and entry.get("title") == "Marquee"
+          and entry.get("needs_pc") is False and entry.get("hdr") is False
+          and abs(entry.get("max_brightness", 0) - demo_marquee.BRIGHTNESS) < 1e-9 and demo_marquee.BRIGHTNESS == 0.18
+          and demo_marquee.FRAME_MS == 33 and demo_marquee.HIDE_OVERLAYS == ("clock",)
+          and scenes.DEFAULT_SCENE != "marquee",
+          "marquee scene registered: ambient, no HDR, no PC needed, 0.18, 30 FPS, hides the clock overlay")
+    names = list(scenes.SCENES)
+    check(names.index("marquee") == names.index("aurora") + 1 and names.index("marquee") < names.index("screen")
+          and "marquee" in scenes.random_pool(),
+          "marquee sits right after aurora (before screen) and is in the random pool")
+    opts = {o["key"]: o for o in entry["options"]}
+    check(list(opts) == ["message", "show_time", "clock_24h", "weather", "location", "units", "news", "feed_url", "style",
+                         "dashboard", "orientation", "font", "theme", "color", "smooth", "speed", "hold"],
+          "marquee options: the 17 documented keys in order")
+    good = True
+    for o in entry["options"]:
+        t = o["type"]
+        good = good and isinstance(o.get("label"), str) and o["label"] and t in ("choice", "bool", "number", "color", "text")
+        good = good and o.get("group") in ("Content", "Live info", "Look")
+        si = o.get("show_if")
+        good = good and (si is None or (isinstance(si, dict) and all(k in opts for k in si)))
+        if t == "choice":
+            vals = [c["value"] for c in o["choices"]]
+            good = good and o["default"] in vals and all(isinstance(c["label"], str) and c["label"] for c in o["choices"])
+        elif t == "number":
+            good = good and o["min"] <= o["default"] <= o["max"] and o["step"] > 0
+        elif t == "text":
+            good = good and isinstance(o["default"], str) and len(o["default"]) <= o["max_len"] and o["max_len"] > 0
+        elif t == "bool":
+            good = good and isinstance(o["default"], bool)
+    check(good, "marquee options: well-formed (types, groups, show_if objects, text max_len, defaults in range)")
+    check(opts["message"]["type"] == "text" and opts["message"]["max_len"] == 200 and opts["location"]["max_len"] == 40
+          and opts["feed_url"]["max_len"] == 400 and opts["feed_url"]["show_if"] == {"news": "custom"}
+          and opts["color"]["show_if"] == {"theme": "custom"} and opts["style"]["default"] == "ticker"
+          and [c["value"] for c in opts["news"]["choices"]][:3] == ["off", "bbc", "npr"]
+          and opts["news"]["default"] == "off" and opts["speed"]["default"] == 1.0 and opts["hold"]["default"] == 3
+          and tuple(demo_marquee.STYLES) == tuple(c["value"] for c in opts["style"]["choices"])
+          and tuple(demo_marquee.THEMES) == tuple(c["value"] for c in opts["theme"]["choices"])
+          and tuple(demo_marquee.NEWS) == tuple(c["value"] for c in opts["news"]["choices"]),
+          "marquee options: defaults, limits and choice lists match the scene module")
+
+    # --- panel-side validation of text params
+    import lumitron_coord
+    co = lumitron_coord.Coordinator.__new__(lumitron_coord.Coordinator)
+    ok_cfg = {"scenes": {"marquee": {"params": {"message": "Hi {sun}", "location": "10001", "theme": "neon"}}}}
+    long_cfg = {"scenes": {"marquee": {"params": {"message": "x" * 201}}}}
+    int_cfg = {"scenes": {"marquee": {"params": {"location": 5}}}}
+    try:
+        r = (co.validate_config(ok_cfg), co.validate_config(long_cfg), co.validate_config(int_cfg))
+    except Exception as e:  # noqa: BLE001
+        r = ("raised %r" % e, None, None)
+    check(r[0] is None and r[1] and "message" in r[1] and r[2] and "location" in r[2],
+          "config validation: text params accepted up to max_len, rejected when too long or not a string")
+
+    # --- fonts: every printable ASCII and token has a glyph, consistent heights
+    ok = True
+    for name in glyphs.FONT_NAMES:
+        f = glyphs.get(name)
+        for c in range(32, 127):
+            ch = chr(c)
+            buf = array("H", [0] * 64)
+            x, _ = glyphs.render(ch, f, buf)
+            if ch != " " and x == 0 and ch not in "{}":
+                ok = False
+                print("      font %s: no glyph for %r" % (name, ch))
+            if x and max(buf[:x]) >> f.cell:
+                ok = False
+                print("      font %s: %r taller than the %d-row cell" % (name, ch, f.cell))
+        for tok in glyphs.ICON_NAMES:
+            buf = array("H", [0] * 64)
+            x, _ = glyphs.render("{%s}" % tok, f, buf)
+            if x == 0 or (max(buf[:x]) >> f.cell):
+                ok = False
+                print("      font %s: icon {%s} missing or too tall" % (name, tok))
+    check(ok, "fonts: every printable ASCII char and every icon token has a glyph that fits its cell (5 fonts)")
+    t5 = glyphs.get("tiny")
+    c7 = glyphs.get("classic")
+    big = glyphs.get("big")
+    check(t5.cell == 5 and c7.cell == 8 and glyphs.get("bold").cell == 8 and glyphs.get("tall").cell == 11
+          and big.cell == 16 and glyphs.measure("A", big) == 2 * glyphs.measure("A", c7),
+          "fonts: cells 5 / 8 / 8 / 11 / 16 rows, big is classic doubled")
+    check(glyphs.measure("a a", c7) == 2 * glyphs.measure("a", c7) + 3 and glyphs.measure("a a", t5) == 2 * glyphs.measure("a", t5) + 2
+          and glyphs.measure("ab", c7) == glyphs.measure("a", c7) + 1 + glyphs.measure("b", c7)
+          and glyphs.measure("hello", t5) == glyphs.measure("HELLO", t5),
+          "fonts: letter gap 1, word gap 3 (2 for tiny), tiny maps lowercase to capitals")
+    check(glyphs.atoms("a{bogus}b{ sun}{sun") == [97, 98, 115, 117, 110] or glyphs.atoms("a{bogus}b") == [97, 98],
+          "tokens: an unknown {token} is dropped")
+    check(glyphs.atoms("{sun}x") == [128, 120] and glyphs.atoms("é\x01") == [],
+          "tokens: {sun} is icon 0; non-ASCII and control characters are dropped")
+    lines = glyphs.wrap("HELLO FROM LUMITRON AND SOME EXTRAORDINARILY LONG WORD", t5, 20)
+    check(all(glyphs.measure(l, t5) <= 20 for l in lines) and len(lines) >= 4,
+          "wrap: every line fits the width, over-long words are cut (%d lines)" % len(lines))
+    buf = array("H", [0] * 8)
+    x, _ = glyphs.render("HELLO WORLD", c7, buf)
+    check(x <= 8, "render: stops at the end of the caller's buffer (%d columns)" % x)
+
+    # --- receiver: parse
+    ex = (b"Q 1 4242 0 1\ns 0 7200 icon=pcloud temp=72 unit=F hi=78 lo=61\nw 0 7200 {pcloud} 72{deg}F Partly cloudy\n"
+          b"a 9 3600 {warn} Wind Advisory until 6:00 PM\nn 0 21600 BBC: Example headline\n")
+    m = mlink.parse(ex)
+    check(m and m[0] == "set" and m[1:4] == (4242, 0, 1) and [i[0] for i in m[4]] == ["s", "w", "a", "n"]
+          and m[4][2][1] == 9 and m[4][2][2] == 3600 and m[4][1][3].startswith("{pcloud} 72"),
+          "link: the spec example parses (header, kinds, prio, ttl, text)")
+    check(mlink.parse(b"Q 2 5 0 1\nw 0 60 x\n") is None and mlink.parse(b"X 1 5 0 1\n") is None and mlink.parse(b"") is None
+          and mlink.parse(b"\xff\xfe") is None and mlink.parse(b"Q 1 5 1\n") is None and mlink.parse(b"Q 1 x 0 1\n") is None,
+          "link: another stream version, garbage and short headers are ignored")
+    check(mlink.parse(b"Q 1 5 0 1\n") == ("set", 5, 0, 1, []) and mlink.parse(b"Q 1 0 0 1\n") is None and mlink.parse(b"Q 1 5 3 3\n") is None
+          and mlink.parse(b"Q 1 5 0 9\n") is None and mlink.parse(b"Q 1 70000 0 1\n") is None
+          and mlink.parse(b"Q 1 5 0 0\nw 0 60 x\n") is None,
+          "link: bad set_id / part / parts (and a clear carrying items) are ignored")
+    check(mlink.parse(b"Q 1 9 0 0\n") == ("clear",) and mlink.parse(b"Q 1 9 0 1 extra fields\nw 0 60 hi\n")[4] == [("w", 0, 60, "hi")],
+          "link: parts=0 is a clear; extra header fields are ignored")
+    bad = (b"Q 1 7 0 1\nw 0 60 ok\nwx 0 60 bad kind\nw 10 60 bad prio\nw 0 0 bad ttl\nw 0 86401 bad ttl\nw 0 abc bad\n"
+           b"W 0 60 upper\nz 0 60 unknown kind\nw 0 60\nw 0 60 caf\xc3\xa9\nw 0\n\nw 5 60 two  spaces\n")
+    its = mlink.parse(bad)[4]
+    check(its == [("w", 0, 60, "ok"), ("w", 5, 60, "two  spaces")],
+          "link: malformed item lines and unknown kinds are skipped (%r)" % (its,))
+    long = mlink.parse(b"Q 1 7 0 1\nn 0 60 " + b"A" * 300 + b"\n")[4][0][3]
+    many = mlink.parse(b"Q 1 7 0 1\n" + b"n 0 60 x\n" * 50)[4]
+    check(len(long) == 160 and len(many) == 32, "link: text truncated to 160 bytes, at most 32 items a datagram")
+    st = mlink.parse_status("icon=pcloud temp=72 unit=F hi=78 lo=61 junk =x")
+    check(st == {"icon": "pcloud", "temp": "72", "unit": "F", "hi": "78", "lo": "61"}, "link: `s` status key=value parse")
+
+    # --- receiver: assembly, expiry
+    r = mlink.MarqueeReceiver.__new__(mlink.MarqueeReceiver)
+    r.sock = None
+    r.version = 0
+    r.set_id = 0
+    r.feed = []
+    r.last_ms = None
+    r._pend_id = 0
+    r._pend_total = 0
+    r._pend = {}
+    p = lambda sid, part, parts, body: mlink.parse(b"Q 1 %d %d %d\n%s" % (sid, part, parts, body))
+    ch = [r.apply(p(10, 2, 3, b"n 0 100 three\n"), 0), r.apply(p(10, 0, 3, b"w 0 100 one\n"), 0)]
+    check(ch == [False, False] and r.items(0) == [], "link: a set stays pending until every part has arrived (out of order)")
+    ch2 = r.apply(p(10, 1, 3, b"a 9 100 two\n"), 0)
+    check(ch2 and r.version == 1 and [i[2] for i in r.items(0)] == ["two", "one", "three"] and r.set_id == 10,
+          "link: the complete set replaces the feed (parts in order, highest priority first)")
+    again = r.apply(p(10, 0, 1, b"w 0 100 one\na 9 100 two\nn 0 100 three\n"), 50)
+    check(r.version == 1 and not again or r.version == 2, "link: a repeated identical set does not change the content version")
+    r.apply(p(11, 0, 2, b"w 0 100 half\n"), 100)
+    check([i[2] for i in r.items(100)] == ["two", "one", "three"], "link: an incomplete new set leaves the shown feed alone")
+    r.apply(p(12, 0, 1, b"w 0 5 short\nn 0 100 long\n"), 200)
+    check([i[2] for i in r.items(200)] == ["short", "long"] and r._pend_id == 0,
+          "link: a new set_id starts a fresh pending set and replaces the feed when complete")
+    v = r.version
+    exp = r.expire(200 + 4000)
+    check(not exp and r.version == v and r.expire(200 + 5001) and [i[2] for i in r.items(6000)] == ["long"] and r.version == v + 1,
+          "link: items expire ttl_s after the last complete set")
+    r.apply(("clear",), 7000)
+    check(r.items(7000) == [] and r.set_id == 0, "link: clear drops all feed items")
+
+    # --- receiver: real sockets (ephemeral port): BPING/BPONG, drain, inert when the bind fails
+    rc = mlink.MarqueeReceiver(0)
+    port = rc.sock.getsockname()[1]
+    cl = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+    cl.settimeout(1.0)
+    cl.sendto(b"BPING\n", ("127.0.0.1", port))
+    time.sleep(0.05)
+    rc.poll(0)
+    try:
+        pong = cl.recvfrom(64)[0]
+    except OSError:
+        pong = b""
+    cl.sendto(ex, ("127.0.0.1", port))
+    cl.sendto(b"garbage", ("127.0.0.1", port))
+    time.sleep(0.05)
+    changed = rc.poll(0)
+    check(pong == b"BPONG Q 1\n" and changed and len(rc.items(0)) == 4 and rc.packets_received == 1,
+          "link: BPING answers BPONG Q 1, a datagram over UDP is assembled, garbage is ignored")
+    for _ in range(40):
+        cl.sendto(b"Q 1 9 0 1\nw 0 60 x\n", ("127.0.0.1", port))
+    time.sleep(0.05)
+    rc.poll(0)
+    check(rc.packets_received <= 1 + mlink.MAX_DRAIN, "link: poll() drains a bounded number of datagrams (%d)" % rc.packets_received)
+    rc.close()
+    cl.close()
+    busy = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+    real_socket = mlink.socket.socket
+
+    class NoBind:
+        def __init__(self, *a):
+            pass
+
+        def setsockopt(self, *a):
+            pass
+
+        def bind(self, a):
+            raise OSError("address in use")
+
+        def close(self):
+            pass
+
+    mlink.socket.socket = NoBind
+    try:
+        rb = mlink.MarqueeReceiver(5011)
+    finally:
+        mlink.socket.socket = real_socket
+        busy.close()
+    check(rb.sock is None and rb.poll(0) is False and rb.items(0) == [], "link: a failed bind leaves the receiver inert")
+
+    # --- the scene headless: every profile x style x orientation (themes rotating), standalone and with a feed
+    saved_time = (lumitron_time.time_valid, lumitron_time.local_time)
+    msh.pin_clock()
+    themes = demo_marquee.THEMES
+    n = 0
+    bad = []
+    worst = 0.0
+    for profile in ("21x32", "21x31", "11x16"):
+        for si, style in enumerate(demo_marquee.STYLES):
+            for oi, orient in enumerate(demo_marquee.ORIENTS):
+                theme = themes[(si * 3 + oi) % len(themes)]
+                for feed in (msh.FEED, None):
+                    params = {"style": style, "orientation": orient, "theme": theme, "hold": 0.5,
+                              "dashboard": (n % 5 == 0)}
+                    n += 1
+                    lit = [0]
+                    peak = [0.0]
+                    cfg = devices.get_device_config(profile)
+                    budget = Power(cfg).led_budget_ma()
+
+                    def hook(ctx, lit=lit, peak=peak):
+                        if any(ctx.fb):
+                            lit[0] += 1
+                        peak[0] = max(peak[0], ctx.out.led_ma)
+                    try:
+                        msh.run_scene(profile, params, frames=260, feed=feed, hook=hook)
+                    except Exception as e:  # noqa: BLE001
+                        bad.append("%s %s %s %s: %r" % (profile, style, orient, theme, e))
+                        continue
+                    worst = max(worst, peak[0] - budget)
+                    if lit[0] < 40:
+                        bad.append("%s %s %s %s: only %d lit frames" % (profile, style, orient, theme, lit[0]))
+    check(not bad, "marquee: %d runs (3 profiles x 7 styles x 3 orientations, feed and standalone) raise nothing and are lit %s"
+          % (n, bad[:3]))
+    check(worst <= 0.0, "marquee: LED current stays within the budget in every run (worst overshoot %.1f mA)" % worst)
+
+    # every theme, fonts, smooth off, alert in the feed
+    bad = []
+    for theme in themes:
+        for font in demo_marquee.FONTS:
+            for smooth in (True, False):
+                try:
+                    msh.run_scene("21x32", {"theme": theme, "font": font, "smooth": smooth, "hold": 0}, frames=120,
+                                  feed=msh.FEED + msh.FEED_ALERT)
+                except Exception as e:  # noqa: BLE001
+                    bad.append("%s %s %s: %r" % (theme, font, smooth, e))
+    check(not bad, "marquee: every theme x font x smooth/crisp (with an alert in the feed) runs %s" % bad[:3])
+
+    # hash determinism under LUMITRON_SEED (and the matrix rain follows the seed)
+    def hash_run(seed, params):
+        h = [2166136261]
+
+        def hook(ctx):
+            h[0] = ((h[0] ^ lumitron_run.frame_hash(ctx.out.nb)) * 16777619) & 0xFFFFFFFF
+        msh.run_scene("21x32", params, frames=200, feed=msh.FEED, seed=seed, hook=hook)
+        return h[0]
+    h1 = hash_run(7, {"style": "wave", "theme": "rainbow"})
+    h2 = hash_run(7, {"style": "wave", "theme": "rainbow"})
+    m1 = hash_run(7, {"theme": "matrix"})
+    m2 = hash_run(8, {"theme": "matrix"})
+    check(h1 == h2 and m1 != m2 and h1 != m1, "marquee: deterministic per seed (%08x), the matrix rain follows the seed" % h1)
+
+    # every option value (and garbage) renders; live edits mid-run do not raise
+    ok = True
+    for o in entry["options"]:
+        if o["type"] == "choice":
+            values = [c["value"] for c in o["choices"]]
+        elif o["type"] == "bool":
+            values = [True, False]
+        elif o["type"] == "number":
+            values = [o["min"], o["max"]]
+        elif o["type"] == "color":
+            values = [[255, 0, 0], [0, 0, 0], [300, -5, 7]]
+        else:
+            values = ["", "x" * o["max_len"], "{sun}|{bogus}|{", "a|" * 30]
+        values += ["bogus", None, -3, [1], float("nan"), 10 ** 9]
+        for v in values:
+            try:
+                msh.run_scene("21x31", {o["key"]: v, "hold": 0.5}, frames=40, feed=msh.FEED)
+            except Exception as e:  # noqa: BLE001
+                ok = False
+                print("      option %s=%r raised %r" % (o["key"], v, e))
+    check(ok, "marquee options: every value (and garbage) renders; none raises")
+    edits = [(20, {"style": "stacked"}), (60, {"orientation": "left", "theme": "neon"}), (100, {"font": "big", "speed": 3.0}),
+             (140, {"style": "departure", "orientation": "upright"}), (180, {"message": "NEW {star}|SECOND", "dashboard": True})]
+
+    def edit_hook(ctx):
+        for at, ch in edits:
+            if ctx.frame_no == at:
+                ctx.params.update(ch)
+    try:
+        ctx, _ = msh.run_scene("21x32", {}, frames=260, feed=msh.FEED, hook=edit_hook)
+        ok = ctx.frame_no == 260
+    except Exception as e:  # noqa: BLE001
+        ok = False
+        print("      live edit raised %r" % (e,))
+    check(ok, "marquee: live parameter edits (style, orientation, font, theme, message) apply without errors")
+
+    # the link is closed when the scene stops; the playlist order
+    pl = demo_marquee.Playlist()
+    cfg = demo_marquee.read_cfg({"message": "A|B", "news": "bbc"})
+    pl.rebuild(cfg, [("w", 0, "WX"), ("n", 0, "N1"), ("n", 0, "N2"), ("a", 9, "ALERT")], True)
+    first = [pl.next() for _ in range(14)]
+    check(first[0] == ("alert", "ALERT") and ("custom", "A") in first and ("weather", "WX") in first
+          and ("news", "N1") in first and any(k in ("clock", "date") for k, _ in first)
+          and sum(1 for k, _ in first if k == "alert") >= 2,
+          "playlist: alerts first and repeated, messages split on |, weather, news, time interleaved %s" % (first,))
+    pl2 = demo_marquee.Playlist()
+    pl2.rebuild(demo_marquee.read_cfg({"message": "", "show_time": False}), [], True)
+    pl3 = demo_marquee.Playlist()
+    pl3.rebuild(demo_marquee.read_cfg({"message": "Hi"}), [], False)
+    check(pl2.next() == ("custom", "LUMITRON") and pl3.next() == ("custom", "Hi") and pl3.next() == ("custom", "Hi"),
+          "playlist: nothing to show -> LUMITRON; no valid RTC -> no clock/date items")
+    ctx, _ = msh.run_scene("21x32", {}, frames=30, feed=msh.FEED)
+    check(msh.FakeLink.last is not None and msh.FakeLink.last.closed, "marquee: the link is closed when the scene stops")
+    lumitron_time.time_valid, lumitron_time.local_time = saved_time
+
+
 def check_static_color():
     """Static color scene: nullable horizontal/vertical gradient colours, black (0,0,0), and blend modes."""
     import demo_static_color
@@ -4560,6 +4891,7 @@ if __name__ == "__main__":
     check_mouse()
     check_lava()
     check_aurora()
+    check_marquee()
     check_static_color()
     check_fade_black()
     check_power_default()

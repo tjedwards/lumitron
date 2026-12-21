@@ -1980,6 +1980,352 @@
             ]
           },
           {
+            "name": "marquee",
+            "title": "Marquee",
+            "kind": "ambient",
+            "max_brightness": 0.18,
+            "hdr": false,
+            "needs_pc": false,
+            "options": [
+              {
+                "key": "message",
+                "label": "Message",
+                "type": "text",
+                "max_len": 200,
+                "default": "Hello from Lumitron {heart}",
+                "placeholder": "Use | between messages, {sun} {heart} for icons",
+                "group": "Content"
+              },
+              {
+                "key": "show_time",
+                "label": "Time & date",
+                "type": "bool",
+                "default": true,
+                "group": "Content"
+              },
+              {
+                "key": "clock_24h",
+                "label": "24-hour time",
+                "type": "bool",
+                "default": false,
+                "show_if": {
+                  "show_time": true
+                },
+                "group": "Content"
+              },
+              {
+                "key": "weather",
+                "label": "Weather",
+                "type": "bool",
+                "default": true,
+                "group": "Live info"
+              },
+              {
+                "key": "location",
+                "label": "Location",
+                "type": "text",
+                "max_len": 40,
+                "default": "",
+                "placeholder": "ZIP, postcode or city",
+                "show_if": {
+                  "weather": true
+                },
+                "group": "Live info"
+              },
+              {
+                "key": "units",
+                "label": "Units",
+                "type": "choice",
+                "choices": [
+                  {
+                    "value": "auto",
+                    "label": "Automatic"
+                  },
+                  {
+                    "value": "f",
+                    "label": "Fahrenheit"
+                  },
+                  {
+                    "value": "c",
+                    "label": "Celsius"
+                  }
+                ],
+                "default": "auto",
+                "show_if": {
+                  "weather": true
+                },
+                "group": "Live info"
+              },
+              {
+                "key": "news",
+                "label": "News",
+                "type": "choice",
+                "choices": [
+                  {
+                    "value": "off",
+                    "label": "Off"
+                  },
+                  {
+                    "value": "bbc",
+                    "label": "BBC World"
+                  },
+                  {
+                    "value": "npr",
+                    "label": "NPR"
+                  },
+                  {
+                    "value": "guardian",
+                    "label": "Guardian"
+                  },
+                  {
+                    "value": "aljazeera",
+                    "label": "Al Jazeera"
+                  },
+                  {
+                    "value": "nyt",
+                    "label": "NY Times"
+                  },
+                  {
+                    "value": "cnbc",
+                    "label": "CNBC"
+                  },
+                  {
+                    "value": "ars",
+                    "label": "Ars Technica"
+                  },
+                  {
+                    "value": "verge",
+                    "label": "The Verge"
+                  },
+                  {
+                    "value": "wired",
+                    "label": "Wired"
+                  },
+                  {
+                    "value": "science",
+                    "label": "ScienceDaily"
+                  },
+                  {
+                    "value": "espn",
+                    "label": "ESPN"
+                  },
+                  {
+                    "value": "hn",
+                    "label": "Hacker News"
+                  },
+                  {
+                    "value": "local",
+                    "label": "Local news"
+                  },
+                  {
+                    "value": "custom",
+                    "label": "Custom"
+                  }
+                ],
+                "default": "off",
+                "group": "Live info"
+              },
+              {
+                "key": "feed_url",
+                "label": "Feed URLs",
+                "type": "text",
+                "max_len": 400,
+                "default": "",
+                "placeholder": "One or more RSS/Atom URLs (space or | separated)",
+                "show_if": {
+                  "news": "custom"
+                },
+                "group": "Live info"
+              },
+              {
+                "key": "style",
+                "label": "Motion",
+                "type": "choice",
+                "choices": [
+                  {
+                    "value": "ticker",
+                    "label": "Ticker"
+                  },
+                  {
+                    "value": "cards",
+                    "label": "Cards"
+                  },
+                  {
+                    "value": "departure",
+                    "label": "Departure board"
+                  },
+                  {
+                    "value": "stacked",
+                    "label": "Vertical sign"
+                  },
+                  {
+                    "value": "drum",
+                    "label": "Rotating drum"
+                  },
+                  {
+                    "value": "wave",
+                    "label": "Wave"
+                  },
+                  {
+                    "value": "diagonal",
+                    "label": "Diagonal"
+                  }
+                ],
+                "default": "ticker",
+                "group": "Look"
+              },
+              {
+                "key": "dashboard",
+                "label": "Dashboard",
+                "type": "bool",
+                "default": false,
+                "group": "Look"
+              },
+              {
+                "key": "orientation",
+                "label": "Reading direction",
+                "type": "choice",
+                "choices": [
+                  {
+                    "value": "upright",
+                    "label": "Upright"
+                  },
+                  {
+                    "value": "left",
+                    "label": "Tilted left"
+                  },
+                  {
+                    "value": "right",
+                    "label": "Tilted right"
+                  }
+                ],
+                "default": "upright",
+                "group": "Look"
+              },
+              {
+                "key": "font",
+                "label": "Font",
+                "type": "choice",
+                "choices": [
+                  {
+                    "value": "auto",
+                    "label": "Automatic"
+                  },
+                  {
+                    "value": "tiny",
+                    "label": "Tiny 3x5"
+                  },
+                  {
+                    "value": "classic",
+                    "label": "Classic 5x7"
+                  },
+                  {
+                    "value": "bold",
+                    "label": "Bold 6x7"
+                  },
+                  {
+                    "value": "tall",
+                    "label": "Tall 5x11"
+                  },
+                  {
+                    "value": "big",
+                    "label": "Big 10x14"
+                  }
+                ],
+                "default": "auto",
+                "group": "Look"
+              },
+              {
+                "key": "theme",
+                "label": "Theme",
+                "type": "choice",
+                "choices": [
+                  {
+                    "value": "amber",
+                    "label": "Amber LED"
+                  },
+                  {
+                    "value": "broadway",
+                    "label": "Broadway"
+                  },
+                  {
+                    "value": "neon",
+                    "label": "Neon"
+                  },
+                  {
+                    "value": "matrix",
+                    "label": "Matrix"
+                  },
+                  {
+                    "value": "ice",
+                    "label": "Ice"
+                  },
+                  {
+                    "value": "sunset",
+                    "label": "Sunset"
+                  },
+                  {
+                    "value": "rainbow",
+                    "label": "Rainbow"
+                  },
+                  {
+                    "value": "vaporwave",
+                    "label": "Vaporwave"
+                  },
+                  {
+                    "value": "custom",
+                    "label": "Custom color"
+                  }
+                ],
+                "default": "amber",
+                "group": "Look"
+              },
+              {
+                "key": "color",
+                "label": "Text color",
+                "type": "color",
+                "default": [
+                  255,
+                  180,
+                  60
+                ],
+                "show_if": {
+                  "theme": "custom"
+                },
+                "group": "Look"
+              },
+              {
+                "key": "smooth",
+                "label": "Smooth motion",
+                "type": "bool",
+                "default": true,
+                "group": "Look"
+              },
+              {
+                "key": "speed",
+                "label": "Speed",
+                "type": "number",
+                "min": 0.25,
+                "max": 3.0,
+                "step": 0.25,
+                "unit": "x",
+                "default": 1.0,
+                "group": "Look"
+              },
+              {
+                "key": "hold",
+                "label": "Pause on fit",
+                "type": "number",
+                "min": 0,
+                "max": 10,
+                "step": 0.5,
+                "unit": "s",
+                "default": 3,
+                "group": "Look"
+              }
+            ]
+          },
+          {
             "name": "screen",
             "title": "Screen mirror",
             "kind": "live",

@@ -50,6 +50,8 @@ RUNTIME_MODULES = [
     "lumitron_mouse.py",
     "lumitron_telemetry.py",
     "lumitron_audiolink.py",
+    "lumitron_marquee_link.py",   # Marquee scene: UDP 5011 weather / alerts / news stream
+    "lumitron_glyphs.py",          # Marquee scene: pixel fonts and icons
     "lumitron_parallax.py",
     "updater.py",           # OTA updater (protocol/OTA.md section 6): inside the slot, rolls back with the app
     "ota_ed25519.py",       # its signature check
@@ -81,6 +83,7 @@ SCENE_MODULES = [
     "demo_wordmark.py",
     "demo_lava.py",
     "demo_aurora.py",
+    "demo_marquee.py",
     "demo_static_color.py",
     "demo_screenshot.py",
     "demo_clock.py",
