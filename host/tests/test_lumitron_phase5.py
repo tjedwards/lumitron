@@ -12,7 +12,7 @@ from test_lumitron_phase4 import OverlaySelectAndUiTab
 from lumitron_host.lumitron_config import apply_clock_patch, validate_clock, validate_config
 
 FULL = {
-    "layout": "large", "anchor": "center", "offset": [-10, 10],
+    "layout": "large", "anchor": "center", "offset": [-64, 64],
     "colors": {"hours": [255, 0, 0], "minutes": [0, 255, 0], "seconds": [0, 0, 255], "sep": [1, 2, 3]},
     "sep": "throb", "seconds": "bar", "blocking": "shadow", "box_pct": 0, "format": "24h",
     "behavior": "periodic", "period_s": 60, "show_s": 5.5, "brightness": 0.98,
@@ -26,7 +26,7 @@ class ClockValidation(unittest.TestCase):
 
     def test_bad_values(self) -> None:
         bad = {
-            "layout": "huge", "anchor": "left", "offset": [11, 0], "colors": {"hours": [256, 0, 0], "x": [1, 2, 3]},
+            "layout": "huge", "anchor": "left", "offset": [65, 0], "colors": {"hours": [256, 0, 0], "x": [1, 2, 3]},
             "sep": 1, "seconds": "ring", "blocking": True, "box_pct": 101, "format": "13h", "behavior": "never",
             "period_s": 0, "show_s": -1, "brightness": 0.99, "bogus": 1,
         }

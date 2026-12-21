@@ -557,7 +557,9 @@ class SettingsValidation(unittest.TestCase):
         self.assertEqual(self.bad({"status_led": {"states": {"disco": {}}}}), ["status_led.states.disco"])
         self.assertEqual(self.bad({"status_led": {"states": None}}), ["status_led.states"])
         self.assertEqual(self.bad({"status_led": {"states": {"ok": {"n": 2}}}}), ["status_led.states.ok.n"])
-        self.assertEqual(self.bad({"status_led": {"states": {"wifi": {"n": 0}}}}), ["status_led.states.wifi.n"])
+        self.assertEqual(self.bad({"status_led": {"states": {"wifi": {"n": -1}}}}), ["status_led.states.wifi.n"])
+        self.assertEqual(self.bad({"status_led": {"states": {"wifi": {"n": 10}}}}), ["status_led.states.wifi.n"])
+        self.assertEqual(apply_settings_patch({}, {"status_led": {"states": {"wifi": {"n": 0}}}})[1], [])
         self.assertEqual(self.bad({"status_led": {"states": {"wifi": {"color": [1, 2]}}}}),
                          ["status_led.states.wifi.color"])
         self.assertEqual(self.bad({"status_led": {"states": {"wifi": {"color": [1, 2, 256]}}}}),
