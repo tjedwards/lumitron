@@ -8,8 +8,9 @@ PC it still shows messages, time and date; it never shows an error on the LEDs.
 Rendering: an item becomes column masks in ONE reused array("H") (lumitron_glyphs); a virtual canvas (cols x rows,
 or rows x cols when the reading direction is tilted) is drawn from them and copied to ctx.fb through a precomputed
 index map. Every lit glyph pixel is splatted with sub-pixel weights (smooth) or at integer positions (crisp, one
-pixel per 1/2/3.. frames) into a coverage list; coverage is mapped to brightness in gamma ~1.6 (the
-BLEND_GAMMA_LIGHT idea: no blooming, no closing counters). The position is a function of ctx.now_ms().
+pixel per 1/2/3.. frames) into a coverage list; coverage is mapped to brightness in linear light
+(gamma 2.2 = lumitron_out.LED_GAMMA), so the total light of a moving line stays constant (~1% frame to frame,
+vs ~14% at gamma 1.6, which read as shimmer); SNAP16 keeps most frames on whole pixels. The position is a function of ctx.now_ms().
 
 Styles   ticker, cards, departure (split-flap board), stacked (vertical sign), drum (cylinder), wave, diagonal
 Themes   amber, broadway, neon, matrix, ice, sunset, rainbow, vaporwave, custom; backgrounds stay dim and keep a
@@ -52,10 +53,107 @@ DEFAULT_MESSAGE = "Hello from Lumitron {heart}"
 DEFAULT_COLOR = (255, 180, 60)
 
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+CFG_POLL_MS = 250   # how often a running item re-reads ctx.params
+NB_NONE = 0xFFFF    # end marker in the 8-slot neighbour table
+
+
+def _halo_py(par, bufs):
+    """Keep-out / glow pass: paint every unlit 8-neighbour of the touched pixels with (h0, h1, h2).
+    par = array("i", [n_touched, h0, h1, h2]); bufs = (touched, cov, nb, imap, fb)."""
+    n, h0, h1, h2 = par[0], par[1], par[2], par[3]
+    tou, cov, nb, imap, fb = bufs
+    for k in range(n):
+        j = tou[k] << 3
+        e = j + 8
+        while j < e:
+            nn = nb[j]
+            if nn == NB_NONE:
+                break
+            if not cov[nn]:
+                o = imap[nn]
+                fb[o] = h0
+                fb[o + 1] = h1
+                fb[o + 2] = h2
+            j += 1
+
+
+def _build_halo():
+    """The halo pass as a viper kernel (it was ~2/3 of the frame in bytecode on the board), self-tested against
+    _halo_py; Python fallback when viper is missing or disagrees (firmware/README: viper rules)."""
+    if not lumitron_run.IS_MICROPYTHON:
+        return _halo_py, "python"
+    try:
+        import micropython
+
+        @micropython.viper
+        def _halo_viper(par_o, bufs):
+            par = ptr32(par_o)  # noqa: F821
+            n = int(par[0])
+            h0 = int(par[1])
+            h1 = int(par[2])
+            h2 = int(par[3])
+            tou = ptr16(bufs[0])  # noqa: F821
+            cov = ptr16(bufs[1])  # noqa: F821
+            nb = ptr16(bufs[2])  # noqa: F821
+            imap = ptr16(bufs[3])  # noqa: F821
+            fb = ptr8(bufs[4])  # noqa: F821
+            k = 0
+            while k < n:
+                j = int(tou[k]) << 3
+                e = j + 8
+                while j < e:
+                    nn = int(nb[j])
+                    if nn == 0xFFFF:
+                        break
+                    if int(cov[nn]) == 0:
+                        o = int(imap[nn])
+                        fb[o] = h0
+                        fb[o + 1] = h1
+                        fb[o + 2] = h2
+                    j += 1
+                k += 1
+
+        vw, vh = 5, 4
+        nb = _nb_table(vw, vh)
+        imap = array("H", [i * 3 for i in range(vw * vh)])
+        cov = array("H", [0] * (vw * vh))
+        for i in (6, 7, 13):
+            cov[i] = 200
+        tou = array("H", [6, 7, 13])
+        par = array("i", [3, 11, 22, 33])
+        fv = bytearray(vw * vh * 3)
+        fp = bytearray(vw * vh * 3)
+        _halo_viper(par, (tou, cov, nb, imap, fv))
+        _halo_py(par, (tou, cov, nb, imap, fp))
+        if fv != fp or not any(fv):
+            raise ValueError("halo self-test mismatch")
+        return _halo_viper, "viper"
+    except Exception as e:
+        print("[demo_marquee] viper halo unavailable (%s); using Python" % e)
+        return _halo_py, "python"
+
+
+def _nb_table(vw, vh):
+    """8 slots per canvas pixel: its neighbour indices, NB_NONE-terminated."""
+    nb = array("H", [NB_NONE] * (vw * vh * 8))
+    for i in range(vw * vh):
+        y, x = divmod(i, vw)
+        j = i * 8
+        for yy in (y - 1, y, y + 1):
+            for xx in (x - 1, x, x + 1):
+                if (yy != y or xx != x) and 0 <= yy < vh and 0 <= xx < vw:
+                    nb[j] = yy * vw + xx
+                    j += 1
+    return nb
+
+
+HALO, HALO_KERNEL = _build_halo()
+
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
-# sub-pixel coverage (0..256) -> brightness scale (0..255), mixed in gamma 1.6
-BLEND_GAMMA = 1.6
+# sub-pixel coverage (0..256) -> brightness scale (0..255), mixed in linear light: must match the LED gamma of
+# lumitron_out, or the summed light of a glyph straddling two pixels dips and the text shimmers while it moves
+BLEND_GAMMA = 2.2
 GT = bytearray(257)
 for _v in range(257):
     GT[_v] = int(255.0 * ((_v / 256.0) ** (1.0 / BLEND_GAMMA)) + 0.5) if _v < 256 else 255
@@ -277,10 +375,13 @@ class Marquee:
         self.W = 0
         self.dbuf = array("H", [0] * 96)
         self.dattr = bytearray(96)
-        self.cov = [0] * n
+        self.cov = array("H", [0] * n)   # a buffer: the viper halo pass reads it
+        self.hpar = array("i", [0, 0, 0, 0])
         self.tag = bytearray(n)
         self.atr = bytearray(n)
         self.touched = []
+        self._nb = None
+        self._nb_key = None
         self.cfg = None
         self.lsig = None
         self.playlist = Playlist()
@@ -564,6 +665,7 @@ class Marquee:
         """Splat one column mask (bit r = row yi + r) at sub-pixel offsets (fx, fy in 1/16 px), shade 0..16."""
         cov = self.cov
         tou = self.touched
+        tag, atr = self.tag, self.atr
         vw = self.VW
         x0, x1, y0, y1 = self.cx0, self.cx1, self.cy0, self.cy1
         fx = SNAP16[fx]
@@ -582,8 +684,8 @@ class Marquee:
                                 tou.append(i)
                             c += wa * sh
                             cov[i] = 256 if c > 256 else c
-                            self.tag[i] = tg
-                            self.atr[i] = at
+                            tag[i] = tg
+                            atr[i] = at
                         if fx and x0 <= xi + 1 < x1:
                             i += 1
                             c = cov[i]
@@ -591,8 +693,8 @@ class Marquee:
                                 tou.append(i)
                             c += fx * sh
                             cov[i] = 256 if c > 256 else c
-                            self.tag[i] = tg
-                            self.atr[i] = at
+                            tag[i] = tg
+                            atr[i] = at
                 else:
                     for yy in (y, y + 1):
                         wy = 16 - fy if yy == y else fy
@@ -606,10 +708,16 @@ class Marquee:
                                         tou.append(i)
                                     c += (wx * wy * sh) >> 4
                                     cov[i] = 256 if c > 256 else c
-                                    self.tag[i] = tg
-                                    self.atr[i] = at
+                                    tag[i] = tg
+                                    atr[i] = at
             m >>= 1
             r += 1
+
+    def _nbrs(self, vw, vh):
+        """The neighbour table, built once per canvas size."""
+        if self._nb is None or self._nb_key != (vw, vh):
+            self._nb, self._nb_key = _nb_table(vw, vh), (vw, vh)
+        return self._nb
 
     def finish(self):
         """Colour and write every touched pixel (and the keep-out / halo around them)."""
@@ -623,34 +731,14 @@ class Marquee:
         vw, vh = self.VW, self.VH
         alert = self.cur_alert
         if self.keepout or alert or self.halo:
-            halo = None
+            halo = ZERO3
             if self.halo and not alert:
                 f, f2 = self.fc, self.fc2
                 halo = bytes(((f[0] + f2[0]) * 20 // 255, (f[1] + f2[1]) * 20 // 255, (f[2] + f2[2]) * 20 // 255))
-            for i in tou:
-                y, x = divmod(i, vw)
-                lf, rt, up, dn = x > 0, x < vw - 1, y > 0, y < vh - 1
-                ns = []
-                if lf:
-                    ns.append(i - 1)
-                if rt:
-                    ns.append(i + 1)
-                if up:
-                    ns.append(i - vw)
-                    if lf:
-                        ns.append(i - vw - 1)
-                    if rt:
-                        ns.append(i - vw + 1)
-                if dn:
-                    ns.append(i + vw)
-                    if lf:
-                        ns.append(i + vw - 1)
-                    if rt:
-                        ns.append(i + vw + 1)
-                for nn in ns:
-                    if not cov[nn]:
-                        o = imap[nn]
-                        fb[o:o + 3] = halo if halo else ZERO3
+            hp = self.hpar
+            hp[0] = len(tou)
+            hp[1], hp[2], hp[3] = halo[0], halo[1], halo[2]
+            HALO(hp, (array("H", tou), cov, self._nbrs(vw, vh), imap, fb))
         mode = 0 if alert else self.cmode
         fc = ALERT_RGB if alert else self.fc
         fc2 = ALERT_RGB if alert else self.fc2
@@ -1181,16 +1269,19 @@ async def run(ctx):
             sc.prep_run(first)
             t0 = ctx.now_ms()
             sc.item_t = 0
+            cfg_at = t0
             while True:
                 now = ctx.now_ms()
                 t = lumitron_run.ticks_diff(now, t0)
                 sc.item_t = t
                 poll_link(sc, now)
-                c2 = read_cfg(ctx.params)
-                if look_sig(c2) != sc.lsig:
-                    redo = first
-                    break
-                sc.cfg = c2
+                if lumitron_run.ticks_diff(now, cfg_at) >= CFG_POLL_MS:  # live option edits, without parsing them every frame
+                    cfg_at = now
+                    c2 = read_cfg(ctx.params)
+                    if look_sig(c2) != sc.lsig:
+                        redo = first
+                        break
+                    sc.cfg = c2
                 sc.begin(now)
                 done, static = sc.draw(t, now)
                 if done:

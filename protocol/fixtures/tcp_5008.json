@@ -2026,10 +2026,7 @@
                 "type": "text",
                 "max_len": 40,
                 "default": "",
-                "placeholder": "ZIP, postcode or city",
-                "show_if": {
-                  "weather": true
-                },
+                "placeholder": "ZIP, postcode or city (weather, local news)",
                 "group": "Live info"
               },
               {

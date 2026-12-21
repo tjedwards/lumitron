@@ -112,7 +112,7 @@ KEEP_MODULES = (
 # play used that heap up within an hour or two of "random" and forced a reset (LOW_EXEC_KB). Kept, their code is
 # compiled once; their module-level data is fixed tables, and each run() builds its own state.
 # tools/check_runtime.py checks every bundled module with such functions is here or in KEEP_MODULES.
-KEEP_NATIVE = ("lumitron_parallax", "demo_fire", "demo_matrix", "demo_mouse")
+KEEP_NATIVE = ("lumitron_parallax", "demo_fire", "demo_matrix", "demo_mouse", "demo_marquee")
 WDT_FEED_MS = 1000           # feed the frozen layer's trial watchdog (slotboot, 60 s timeout) this often
 BUTTON_PIN = 0               # BOOT button (GPIO0, active low): a short press skips to the next "random" pick
 BUTTON_DEBOUNCE_MS = 30      # a level must hold this long to count

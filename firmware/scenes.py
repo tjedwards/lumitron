@@ -730,7 +730,7 @@ SCENES = {
              "group": "Content"},
             {"key": "weather", "label": "Weather", "type": "bool", "default": True, "group": "Live info"},
             {"key": "location", "label": "Location", "type": "text", "max_len": 40, "default": "",
-             "placeholder": "ZIP, postcode or city", "show_if": {"weather": True}, "group": "Live info"},
+             "placeholder": "ZIP, postcode or city (weather, local news)", "group": "Live info"},
             {
                 "key": "units", "label": "Units", "type": "choice",
                 "choices": [
