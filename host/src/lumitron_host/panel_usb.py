@@ -20,6 +20,7 @@ import errno
 import hashlib
 import json
 import logging
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -115,14 +116,23 @@ def _retryable_open_error(e: BaseException) -> bool:
     return "No such file" in text or "cannot find" in text
 
 
+def _busy_port_hint(port: str) -> str:
+    if sys.platform == "win32":
+        return (f"{port} is in use: another program may be using the panel's port — "
+                "close it or unplug and replug, then retry")
+    return f"{port} is in use by another program (Thonny, mpremote, a serial monitor?): close it and retry"
+
+
 def open_error_hint(port: str, e: BaseException) -> str:
     text = str(e)
     busy = (any(getattr(c, "errno", None) == errno.EBUSY or getattr(c, "winerror", None) == 5
                 for c in _iter_exc_chain(e))
             or "busy" in text.lower() or "Access is denied" in text)
     if busy:
-        return f"{port} is in use by another program (Thonny, mpremote, a serial monitor?): close it and retry"
+        return _busy_port_hint(port)
     if isinstance(e, PermissionError) or "Permission denied" in text or "errno 13" in text.lower():
+        if sys.platform == "win32":
+            return _busy_port_hint(port)
         return (f"no permission to open {port}: add yourself to the serial group "
                 "(`sudo usermod -aG dialout $USER`, or `uucp` on Arch), log out and back in")
     return f"cannot open {port}: {text}"
@@ -218,6 +228,9 @@ class RawRepl:
             self.in_raw = True
             logger.debug("raw REPL on %s", self.port)
             return
+        if sys.platform == "win32":
+            raise PanelUsbError(f"no MicroPython REPL on {self.port} (is it a Lumitron panel? another program "
+                                "may be using the port — close it or unplug and replug)")
         raise PanelUsbError(f"no MicroPython REPL on {self.port} (is it a Lumitron panel? another program "
                             "using the port, e.g. Thonny or mpremote?)")
 

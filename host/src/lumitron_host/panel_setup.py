@@ -358,7 +358,9 @@ def usb_phase(req: SetupRequest, progress: Progress,
             progress("wifi", "running", req.ssid)
             r = panel.test_wifi(req.ssid, req.password or "")
             if not r.get("ok"):
-                raise SetupError(f"the panel could not join {req.ssid!r}: {r.get('problem')}")
+                problem = r.get("problem")
+                hint = " (check the name; only 2.4 GHz Wi-Fi networks work)" if problem == "network not found" else ""
+                raise SetupError(f"the panel could not join {req.ssid!r}: {problem}{hint}")
             test_ip = r.get("ip") or None
             progress("wifi", "done", f"joined {req.ssid}")
         else:
@@ -431,7 +433,7 @@ async def find_and_pair(device_id: str, token: str, first: str | None, progress:
 async def run_setup(req: SetupRequest, progress: Progress,
                     save_pairing: Callable[[str, str], Awaitable[None]],
                     transport: Any = None, find_timeout: float = FIND_TIMEOUT_S,
-                    client_factory: Any = None) -> SetupResult:
+                    client_factory: Any = None, cli_hint: bool = True) -> SetupResult:
     """The whole flow. ``save_pairing(device_id, token)`` persists the pairing (file or daemon)."""
     running: list[str] = []
     outer = progress
@@ -444,7 +446,7 @@ async def run_setup(req: SetupRequest, progress: Progress,
         outer(step, state, detail)
 
     try:
-        return await _run_setup(req, progress, save_pairing, transport, find_timeout, client_factory)
+        return await _run_setup(req, progress, save_pairing, transport, find_timeout, client_factory, cli_hint)
     except BaseException as e:
         if running:  # the step that failed shows as failed, not stuck "running"
             outer(running[0], "failed", str(e) if isinstance(e, (SetupError, PanelUsbError)) else "error")
@@ -452,7 +454,8 @@ async def run_setup(req: SetupRequest, progress: Progress,
 
 
 async def _run_setup(req: SetupRequest, progress: Progress, save_pairing: Callable[[str, str], Awaitable[None]],
-                     transport: Any, find_timeout: float, client_factory: Any) -> SetupResult:
+                     transport: Any, find_timeout: float, client_factory: Any,
+                     cli_hint: bool = True) -> SetupResult:
     if req.ssid is not None:
         why = check_wifi(req.ssid, req.password or "")
         if why:
@@ -482,9 +485,15 @@ async def _run_setup(req: SetupRequest, progress: Progress, save_pairing: Callab
         progress("reboot", "done", "the panel is restarting")
     host = await find_and_pair(device_id, token, test_ip, progress, find_timeout, client_factory)
     res = SetupResult(device_id, info.get("version"), host, host is not None)
-    res.message = (f"Panel {device_id} is set up and paired ({host})." if host else
-                   "The settings are saved, but the panel did not answer on the network yet. Check its status "
-                   "light, then run `lumitron setup --pair-only` (no USB needed).")
+    if host:
+        res.message = f"Panel {device_id} is set up and paired ({host})."
+    elif cli_hint:
+        res.message = ("The settings are saved, but the panel did not answer on the network yet. Check its status "
+                       "light, then run `lumitron setup --pair-only` (no USB needed).")
+    else:
+        res.message = ('The settings are saved, but the panel has not answered on the network yet. Check that '
+                       'Windows Firewall allows Lumitron on Private networks and the PC and panel are on the '
+                       'same home network (not a guest network), then click "Look for the panel again".')
     return res
 
 
@@ -518,6 +527,10 @@ def local_request_problem(method: str, headers: dict[str, str]) -> str | None:
     if method == "POST" and not headers.get("content-type", "").lower().startswith("application/json"):
         return "Content-Type must be application/json"
     return None
+
+
+_POWER_CYCLE_HINT = ("Shut the PC down and switch it off at the wall (or the power supply switch) for 10 seconds, "
+                     "then start it again")
 
 
 class SetupService:
@@ -567,7 +580,7 @@ class SetupService:
             try:
                 res = await asyncio.to_thread(restart, found[0].device, self._transport(found[0].device))
             except PanelUsbError as e:
-                return False, f"{e}. Unplug the panel's USB cable (or restart the PC) and plug it back in"
+                return False, f"{e}. {_POWER_CYCLE_HINT}"
         b = res["board"]
         return True, f"restarted {b.get('device_id') or 'the panel'} (it last started after a {b.get('reset_cause')} reset)"
 
@@ -614,7 +627,7 @@ class SetupService:
                     res = await asyncio.to_thread(restart, port, self._transport(port))
                 except PanelUsbError as e:
                     logger.warning("Restart panel over USB: %s", e)
-                    return 502, {"error": f"{e}. Unplug the panel's USB cable (or restart the PC) and plug it back in."}
+                    return 502, {"error": f"{e}. {_POWER_CYCLE_HINT}."}
             logger.info("Restart panel over USB: %s (last reset: %s)", res["board"].get("device_id"),
                         res["board"].get("reset_cause"))
             return 200, res
@@ -686,7 +699,7 @@ class SetupService:
         try:
             async with self._usb:
                 res = await run_setup(req, self._progress, self.save_pairing, self._transport(req.port),
-                                      self.find_timeout, self.client_factory)
+                                      self.find_timeout, self.client_factory, cli_hint=False)
             self.result = res.to_dict()
             self.state = "done" if res.paired else "failed"
             self.error = "" if res.paired else res.message

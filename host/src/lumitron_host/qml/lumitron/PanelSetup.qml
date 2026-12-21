@@ -250,7 +250,7 @@ Popup {
                 checked: dlg.beta; onToggled: (next) => dlg.beta = next
             }
             Text {
-                visible: dlg.board.supports_setup === false
+                visible: !dlg.blank && dlg.board.supports_setup === false
                 Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.errText; font.pixelSize: 12
                 text: "This panel's firmware predates USB setup. Let it update first."
             }
