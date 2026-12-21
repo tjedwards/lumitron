@@ -779,6 +779,11 @@ class NewsSourcesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fetch_news("local", "", fetch, place="")
 
+    def test_prefix_skipped_when_headline_starts_with_it(self):
+        from lumitron_host.marquee_feeds import _finalize_headlines
+        self.assertEqual(_finalize_headlines(["New York governor signs bill", "Mets win"], prefix="New York:"),
+                         ["New York governor signs bill", "New York: Mets win"])
+
     def test_presets_known(self):
         from lumitron_host.marquee_feeds import NEWS_FEEDS
         for key in ("bbc", "npr", "guardian", "aljazeera", "nyt", "cnbc", "ars", "verge", "wired", "science", "espn"):

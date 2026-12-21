@@ -628,7 +628,9 @@ def _finalize_headlines(
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
-        full = f"{pfx} {title}" if pfx else title
+        # "New York: New York governor ..." -> the headline already names the source/place: no prefix
+        named = pfx and title.lower().startswith(pfx[:-1].lower() + " ")
+        full = f"{pfx} {title}" if pfx and not named else title
         out.append(trim_text(full, max_chars))
         if len(out) >= max_items:
             break
