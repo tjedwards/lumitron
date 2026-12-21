@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import imagefile as img
+from . import sharecode as sc
 from .imagefile import MAX_PNG_BYTES, ImageFileError
 
 HTTPS_TIMEOUT_S = 10.0
@@ -545,11 +546,42 @@ def _dib_to_png(dib: bytes) -> bytes:
     return img.write_png(w, h, bytes(out))
 
 
+def _is_share_code_or_link(text: str) -> bool:
+    """True if ``text`` is a valid format-1 share code or a /p# or lumitron://p/ link."""
+    try:
+        sc.decode(text)
+        return True
+    except sc.ShareCodeError:
+        pass
+    if not isinstance(text, str) or len(text) > sc.MAX_INPUT_CHARS:
+        return False
+    s = text
+    for ch in sc.WHITESPACE:
+        s = s.replace(ch, "")
+    low = s[:16].lower()
+    if low.startswith("http://") or low.startswith("https://"):
+        rest = s[s.index("://") + 3:]
+        hash_at = rest.find("#")
+        if hash_at >= 0:
+            before = rest[:hash_at]
+            q = before.find("?")
+            hostpath = before if q < 0 else before[:q]
+            slash = hostpath.find("/")
+            host = hostpath if slash < 0 else hostpath[:slash]
+            path = "" if slash < 0 else hostpath[slash:]
+            return bool(host and sc._is_preview_path(path))
+    return low.startswith(sc.APP_PREFIX)
+
+
 def _parse_uri_or_url_text(text: str) -> tuple[str, str] | None:
+    if _is_share_code_or_link(text):
+        return "share", text
     for line in text.splitlines():
         s = line.strip()
         if not s or s.startswith("#"):
             continue
+        if _is_share_code_or_link(s):
+            return "share", s
         low = s.lower()
         if low.startswith("file:"):
             return "path", s
@@ -732,7 +764,7 @@ def _read_clipboard_wayland_native() -> tuple[str, bytes | str] | None:
             data = _recv_mime("image/png", MAX_PNG_BYTES)
             if data:
                 return "png", data
-        for uri_mime in ("text/uri-list", "text/plain;charset=utf-8", "text/plain"):
+        for uri_mime in ("text/uri-list", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING"):
             if uri_mime in mimes:
                 raw = _recv_mime(uri_mime, 65536)
                 parsed = _parse_uri_or_url_text(raw.decode("utf-8", errors="ignore"))
@@ -747,8 +779,18 @@ def _read_clipboard_wayland_native() -> tuple[str, bytes | str] | None:
         sock.close()
 
 
+def _read_clipboard_text_cmds(cmds: list[list[str]]) -> tuple[str, str] | None:
+    for cmd in cmds:
+        r = subprocess.run(cmd, capture_output=True, timeout=3.0)
+        if r.returncode == 0 and r.stdout and len(r.stdout) <= 65536:
+            parsed = _parse_uri_or_url_text(r.stdout.decode("utf-8", errors="ignore"))
+            if parsed is not None:
+                return parsed
+    return None
+
+
 def read_clipboard_image() -> tuple[str, bytes | str]:
-    """Read an image PNG, file path, or https:// URL from the system clipboard."""
+    """Read an image PNG, file path, https:// URL, or Lumitron share code from the system clipboard."""
     if sys.platform == "win32":
         return _read_clipboard_windows()
     if os.environ.get("WAYLAND_DISPLAY"):
@@ -759,10 +801,32 @@ def read_clipboard_image() -> tuple[str, bytes | str]:
             r = subprocess.run(["wl-paste", "--type", "image/png"], capture_output=True, timeout=3.0)
             if r.returncode == 0 and r.stdout:
                 return "png", r.stdout
-    if os.environ.get("DISPLAY") and shutil.which("xclip"):
-        r = subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], capture_output=True, timeout=3.0)
-        if r.returncode == 0 and r.stdout:
-            return "png", r.stdout
+            res = _read_clipboard_text_cmds([
+                ["wl-paste", "--type", "text/uri-list"],
+                ["wl-paste", "--no-newline"],
+            ])
+            if res is not None:
+                return res
+    if os.environ.get("DISPLAY"):
+        if shutil.which("xclip"):
+            r = subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], capture_output=True, timeout=3.0)
+            if r.returncode == 0 and r.stdout:
+                return "png", r.stdout
+            res = _read_clipboard_text_cmds([
+                ["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o"],
+                ["xclip", "-selection", "clipboard", "-t", "UTF8_STRING", "-o"],
+                ["xclip", "-selection", "clipboard", "-o"],
+            ])
+            if res is not None:
+                return res
+        elif shutil.which("xsel"):
+            res = _read_clipboard_text_cmds([["xsel", "--clipboard", "--output"]])
+            if res is not None:
+                return res
+    if sys.platform == "darwin" and shutil.which("pbpaste"):
+        res = _read_clipboard_text_cmds([["pbpaste"]])
+        if res is not None:
+            return res
     raise ImageFileError("clipboard has no image")
 
 
