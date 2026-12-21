@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
@@ -49,6 +50,7 @@ class Capabilities(NamedTuple):
     notifications: bool = False
     window_activate: bool = False  # raise an existing window by caption
     screen_capture: bool = False   # OsLayer.screen_capture() returns an adapter (Linux: screen_worker.py instead)
+    telemetry: bool = False        # aggregate system stats (CPU, temp, net, mem) for the `lava` scene
 
 
 # --------------------------------------------------------------------------- power / session
@@ -169,6 +171,33 @@ class PointerTracker(ABC):
         to none), or ``None`` for LAN auto-discovery. The Lumitron controller scopes the mouse scene to the panel
         it paired with: a bare mouse-scene ``BPONG`` carries no device id, so discovery alone also finds other
         PCs' panels."""
+
+
+# --------------------------------------------------------------------------- telemetry
+
+
+@dataclass(frozen=True)
+class TelemetrySample:
+    """Aggregate host metrics for the Lumitron ``lava`` scene."""
+
+    cpu: float = 0.0             # busy fraction 0..1
+    temp_c: float | None = None  # CPU package temperature in C, or None if unavailable
+    rx_bytes_per_s: float = 0.0
+    tx_bytes_per_s: float = 0.0
+    mem: float | None = None     # used RAM fraction 0..1, or None if unavailable
+
+
+class SystemTelemetry(ABC):
+    """Non-blocking sampler of aggregate CPU, temperature, network and memory usage."""
+
+    supported: bool = False
+
+    @abstractmethod
+    def sample(self) -> TelemetrySample:
+        """Take one aggregate measurement (rate fields use the delta since the previous call)."""
+
+    def reset(self) -> None:
+        """Drop any cached delta baseline so the next sample starts fresh."""
 
 
 # --------------------------------------------------------------------------- desktop
@@ -404,3 +433,7 @@ class OsLayer(ABC):
     def screen_capture(self) -> ScreenCapture | None:
         """A screen-region capturer, or None where the screen mirror captures some other way (Linux) or not at all."""
         return None
+
+    @abstractmethod
+    def system_telemetry(self) -> SystemTelemetry:
+        """Aggregate host telemetry sampler (CPU, temperature, network, RAM)."""

@@ -37,6 +37,7 @@ logger = logging.getLogger("lumitron_host.lumitron")
 NOTIFY_SCENE = "picture"  # the panel's hidden share-code scene (protocol/PROTOCOL.md 5.2)
 
 MOUSE_SCENE = "mouse"
+TELEMETRY_SCENES = frozenset({"lava"})
 PROTOS = SUPPORTED_PROTOS  # see protocol/PROTOCOL.md (proto skew rule)
 OK, REFUSED, LOST = "ok", "refused", "lost"
 
@@ -94,8 +95,9 @@ class LumitronController(LumitronApiMixin):
         self._task = self._step_task = self._sweep_task = self._sleep_req = None
         self._kick = asyncio.Event()
         self.switch, self._preview = sw.Switcher(), PreviewLease()
-        self._want_lease = self._revert = self._mouse_want = None
+        self._want_lease = self._revert = self._mouse_want = self._telemetry_want = None
         self.on_mouse_want: Callable[[bool], Awaitable[None]] | None = None
+        self.on_telemetry_want: Callable[[bool], Awaitable[None]] | None = None
         self._tcp_lock, self._config_lock = asyncio.Lock(), asyncio.Lock()
         self._tcp_tasks: set[asyncio.Future[Any]] = set()
         self._sleep_cancelled: set[asyncio.Future[Any]] = set()
@@ -192,6 +194,7 @@ class LumitronController(LumitronApiMixin):
     async def on_sleep(self, kind: str = "sleep") -> bool:
         """Drop the panel to the USB rail now; bounded by ``pc.sleep_ack_timeout_s``."""
         self.begin_sleep()
+        await self._sync_telemetry()
         host = self.host
         if host is None or not self.started:
             return False
@@ -338,6 +341,20 @@ class LumitronController(LumitronApiMixin):
     def wants_mouse(self) -> bool:
         return self.pc.enabled and self.file.selection == MOUSE_SCENE
 
+    def active_scene(self) -> str | None:
+        scene = self.panel.get("playing") or self.panel.get("scene")
+        if isinstance(scene, str) and scene:
+            return scene
+        return self.file.selection
+
+    def wants_telemetry(self) -> bool:
+        return bool(
+            self.pc.enabled
+            and not self.suspended
+            and self.host is not None
+            and self.active_scene() in TELEMETRY_SCENES
+        )
+
     async def _sync_mouse(self) -> None:
         want = self.wants_mouse()
         if self.on_mouse_want is None or want == self._mouse_want:
@@ -350,9 +367,22 @@ class LumitronController(LumitronApiMixin):
         self._mouse_want = want
         logger.info("Lumitron: mouse streaming %s (selection %r)", "on" if want else "off", self.file.selection)
 
+    async def _sync_telemetry(self) -> None:
+        want = self.wants_telemetry()
+        if self.on_telemetry_want is None or want == self._telemetry_want:
+            return
+        try:
+            await self.on_telemetry_want(want)
+        except Exception as e:
+            logger.warning("Lumitron: telemetry streaming %s failed: %s", "start" if want else "stop", e)
+            return
+        self._telemetry_want = want
+        logger.info("Lumitron: telemetry streaming %s (scene %r)", "on" if want else "off", self.active_scene())
+
     async def _step(self, now: float) -> None:
         self._reload_file(now)
         await self._sync_mouse()
+        await self._sync_telemetry()
         if self.suspended or not self.pc.enabled:
             return
         if self.host is None:
@@ -363,6 +393,7 @@ class LumitronController(LumitronApiMixin):
         if self.panel and self._fails == 0 and isinstance(inp_away, bool) and inp_away != self._away_sent:
             self._next_poll = 0.0
         if now >= self._next_poll and not await self._poll(host, now):
+            await self._sync_telemetry()
             return
         if not self.panel:
             return
@@ -375,22 +406,27 @@ class LumitronController(LumitronApiMixin):
             self._need_resume = False
             self.keeper.stale()
             self._next_poll = 0.0
+            await self._sync_telemetry()
             return
         t0 = _elapsed_clock()
         if self.boot_id is not None and self._diag_boot != self.boot_id and not self._held("diag", now):
             await self._read_diag(host, now)
             if self.suspended or self.host != host:
+                await self._sync_telemetry()
                 return
         elif (self.diag is not None and self._diag_boot == self.boot_id and not self.switch.busy
               and not self._held("temp", now)):
             await self._refresh_temp(host, now)  # not mid-switch: the panel may be busy loading a scene
             if self.suspended or self.host != host:
+                await self._sync_telemetry()
                 return
         for stage in (self._maybe_push, self._maybe_refresh_catalog, self._apply_intent,
                       self._lease_preview, self._drive_switch):
             await stage(host, now + (_elapsed_clock() - t0))
             if self.suspended or self.host != host:
+                await self._sync_telemetry()
                 return
+        await self._sync_telemetry()
 
     # ------------------------------------------------------------------ panel I/O
     async def _poll(self, host: str, now: float) -> bool:

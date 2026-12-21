@@ -43,8 +43,9 @@ A change to the wire lands in one commit with PROTOCOL.md, the fixtures and both
 | 5008 | TCP, JSON lines | config push/check, scene catalogue, show_picture, update | coordinator (`lumitron_control.py`) |
 | 5005 | UDP, text | mouse stream for the `mouse` scene | scene (`lumitron_mouse.py`) |
 | 5006 | UDP, binary | screen mirror for the `screen` scene | scene (`demo_screenshot.py`) |
+| 5009 | UDP, text | system telemetry for the `lava` scene | scene (`lumitron_telemetry.py`) |
 
-Ports 5005 and 5006 are open only while their scene runs.
+Ports 5005, 5006, and 5009 are open only while their scene runs.
 
 ### Auth
 
@@ -259,7 +260,32 @@ PC -> panel   'F' <seq:u8> <flags:u8> <y0:u8> <n:u8> + n * cols * 3 bytes sRGB
 ~1.4 KB to avoid IP fragmentation; only changed rows are sent. "v1" here is local to this stream; it is versioned
 separately because the scene owns the port, and a change to it follows the same skew rule.
 
-## 8. Not covered yet
+## 8. Telemetry stream (UDP 5009, `lava` scene; "telemetry stream v1")
+
+```
+PC -> panel   T 1 <cpu_x10> <temp_c_x10> <rx_kbs> <tx_kbs> <mem_x10>\n
+```
+
+Sent every 500 ms (2 Hz by default, configurable 0.5..5 Hz) as a single ASCII datagram, send-only on the host (no
+reply or receive loop).
+
+- `1`: local telemetry stream version ("telemetry stream v1"; additive under `proto` 1 — old hosts simply never send
+  and the lamp runs standalone).
+- `cpu_x10`: int `0..1000`, aggregate CPU busy percentage x 10 (clamped).
+- `temp_c_x10`: int `0..1500` (CPU package temperature in C x 10, clamped), or `-1` if unavailable.
+- `rx_kbs` / `tx_kbs`: non-negative ints, aggregate network receive/send KB/s (`1 KB = 1024 bytes`) over the sampling
+  window.
+- `mem_x10`: int `0..1000` (RAM used percentage x 10, clamped), or `-1` if unavailable.
+- Example: `T 1 342 615 1240 85 480\n`.
+
+No token, no `proto`: it is a best-effort stream (same rationale as the mouse stream). After 6 s without packets the
+`lava` scene falls back to its standalone animation, so the host stops simply by not sending.
+
+Privacy: the host sends only aggregate system numbers, unicast to the paired panel's IP, and only while `lava` is
+active. Users can opt out on the PC via `[telemetry] enabled = false` in `config.toml`, or on the panel via the
+scene's "React to PC" option.
+
+## 9. Not covered yet
 
 OTA updates (the feed, the manifest, slots, the `update` command and state keys) are specified in
 [`OTA.md`](OTA.md). The panel's `device.json` (profile, power, Wi-Fi, token, update settings) is described in `firmware/README.md`

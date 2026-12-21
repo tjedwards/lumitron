@@ -28,6 +28,7 @@ from .recent import RecentStore, clamp_keep, default_save_dir, is_valid_id
 from . import ui
 from .oslayer.base import DelayLock, DisplayStateEvents, IdleMonitor, KeepAwake, PowerEvents, ScreenLockMonitor
 from .screen import ScreenMirror
+from .telemetry_udp import TelemetrySender
 from .displays import Capability, create_display
 from .displays.ddc_dimmer import wrap_dimmer
 from .displays.lg_webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down
@@ -167,6 +168,7 @@ class LGC6Daemon:
         self.audio_mgr = self.os.audio()
         self.bt_mgr = self.os.bluetooth()
         self.mouse_tracker = self.os.pointer_tracker(cfg.mouse)
+        self.telemetry_sender = TelemetrySender(self.os.system_telemetry(), cfg.telemetry)
         self.screen_mirror = ScreenMirror(
             cfg.screen,
             on_select_start=self._on_screen_select_start,
@@ -516,8 +518,32 @@ class LGC6Daemon:
         return await self.power.shutdown_type()
 
     def _sync_mouse_pause(self) -> None:
-        self.mouse_tracker.set_paused(self.screen_locked or self.suspending)
-        self.screen_mirror.set_paused(self.screen_locked or self.suspending)
+        paused = self.screen_locked or self.suspending
+        self.mouse_tracker.set_paused(paused)
+        self.screen_mirror.set_paused(paused)
+        if getattr(self, "telemetry_sender", None) is not None:
+            self.telemetry_sender.set_paused(paused)
+
+    async def _set_telemetry_streaming(self, want: bool) -> None:
+        """Lumitron active scene entered / left a telemetry scene (e.g. ``lava``)."""
+        sender = getattr(self, "telemetry_sender", None)
+        if sender is None:
+            return
+        if not want:
+            await sender.stop()
+            return
+        if not self.cfg.telemetry.enabled:
+            return
+        if not self.os.caps.telemetry:
+            if not getattr(self, "_telemetry_unsupported_logged", False):
+                logger.info("System telemetry is not supported on %s; skipping", self.os.name)
+                self._telemetry_unsupported_logged = True
+            return
+        host = self.lumitron.host
+        if not host:
+            return
+        sender.set_paused(self.screen_locked or self.suspending)
+        await sender.start(host)
 
     async def _set_mouse_streaming(self, want: bool) -> None:
         """Lumitron selection changed to / away from the mouse scene.
@@ -1601,6 +1627,8 @@ class LGC6Daemon:
                     "audio": audio_state,
                     "bluetooth": bt_state,
                     "mouse": self.mouse_tracker.get_state(),
+                    "telemetry": (self.telemetry_sender.get_state()
+                                  if getattr(self, "telemetry_sender", None) is not None else None),
                     "screen": {**self.screen_mirror.get_state(), "can_grab": self.can_grab_screen()},
                     "lumitron": self.lumitron.get_state(),
                     "updates": self._updates_summary(),
@@ -2412,6 +2440,7 @@ class LGC6Daemon:
 
         # Mouse streaming follows the `mouse` scene selection (the controller calls this on changes)
         self.lumitron.on_mouse_want = self._set_mouse_streaming
+        self.lumitron.on_telemetry_want = self._set_telemetry_streaming
         self.screen_mirror.scope = self._screen_scope
 
         # If a previous daemon died mid-selection, give Dim Inactive back
@@ -2455,6 +2484,8 @@ class LGC6Daemon:
         if getattr(self, "_update_task", None) is not None:
             self._update_task.cancel()
         await self.mouse_tracker.stop()
+        if getattr(self, "telemetry_sender", None) is not None:
+            await self.telemetry_sender.stop()
         for task in list(getattr(self, "_reveal_tasks", ())):
             task.cancel()
         image_ops.stop_clipboard_helper()

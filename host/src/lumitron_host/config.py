@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -180,6 +181,13 @@ class UpdatesConfig:
 
 
 @dataclass
+class TelemetryConfig:
+    # Stream aggregate system stats (CPU, temp, net, mem) over UDP 5009 while the `lava` scene runs
+    enabled: bool = True
+    hz: float = 2.0
+
+
+@dataclass
 class AppConfig:
     tv: TVConfig = field(default_factory=TVConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
@@ -189,6 +197,7 @@ class AppConfig:
     mouse: MouseConfig = field(default_factory=MouseConfig)
     screen: ScreenConfig = field(default_factory=ScreenConfig)
     updates: UpdatesConfig = field(default_factory=UpdatesConfig)
+    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     config_path: Path = DEFAULT_CONFIG_PATH
     client_key_path: Path = DEFAULT_CLIENT_KEY_PATH
 
@@ -328,6 +337,20 @@ class AppConfig:
                 python=str(sc.get("python", cfg.screen.python)),
             )
 
+        if isinstance(raw.get("telemetry"), dict):
+            tel = raw["telemetry"]
+            raw_hz = tel.get("hz", cfg.telemetry.hz)
+            try:
+                parsed_hz = float(raw_hz)
+            except (TypeError, ValueError):
+                parsed_hz = cfg.telemetry.hz
+            if not math.isfinite(parsed_hz):
+                parsed_hz = cfg.telemetry.hz
+            cfg.telemetry = TelemetryConfig(
+                enabled=bool(tel.get("enabled", cfg.telemetry.enabled)),
+                hz=max(0.5, min(5.0, parsed_hz)),
+            )
+
         return cfg
 
     def render_toml(self) -> str:
@@ -453,6 +476,11 @@ python = "{self.screen.python}"
 check_host = {b(self.updates.check_host)}
 # PC app update channel: "stable" or "beta" (the panel's own channel is set in its device.json)
 channel = {json.dumps(self.updates.channel)}
+
+[telemetry]
+# Stream aggregate system stats (CPU, temperature, network, RAM) over UDP 5009 while the `lava` scene runs
+enabled = {b(self.telemetry.enabled)}
+hz = {self.telemetry.hz}
 """
 
     def save(self) -> None:

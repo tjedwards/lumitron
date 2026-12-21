@@ -1756,6 +1756,134 @@
             ]
           },
           {
+            "name": "lava",
+            "title": "Lava Lamp",
+            "kind": "ambient",
+            "max_brightness": 0.16,
+            "hdr": true,
+            "needs_pc": false,
+            "options": [
+              {
+                "key": "palette",
+                "label": "Palette",
+                "type": "choice",
+                "choices": [
+                  {
+                    "value": "classic",
+                    "label": "Classic Magma"
+                  },
+                  {
+                    "value": "thermal",
+                    "label": "Thermal Shift"
+                  },
+                  {
+                    "value": "sunset",
+                    "label": "Coral Sunset"
+                  },
+                  {
+                    "value": "ocean",
+                    "label": "Abyssal Teal"
+                  },
+                  {
+                    "value": "toxic",
+                    "label": "Reactor Slime"
+                  },
+                  {
+                    "value": "amethyst",
+                    "label": "Plasma Violet"
+                  },
+                  {
+                    "value": "cycle",
+                    "label": "Auto Cycle"
+                  }
+                ],
+                "default": "classic"
+              },
+              {
+                "key": "wax_color",
+                "label": "Wax color",
+                "type": "color",
+                "nullable": true,
+                "default": null
+              },
+              {
+                "key": "liquid_color",
+                "label": "Liquid color",
+                "type": "color",
+                "nullable": true,
+                "default": null
+              },
+              {
+                "key": "vessel",
+                "label": "Vessel",
+                "type": "choice",
+                "choices": [
+                  {
+                    "value": "bottle",
+                    "label": "Bottle"
+                  },
+                  {
+                    "value": "full",
+                    "label": "Full Panel"
+                  }
+                ],
+                "default": "bottle"
+              },
+              {
+                "key": "pc_link",
+                "label": "React to PC",
+                "type": "bool",
+                "default": true
+              },
+              {
+                "key": "heat",
+                "label": "Base heat",
+                "type": "number",
+                "min": 0.4,
+                "max": 2.0,
+                "step": 0.1,
+                "unit": "x",
+                "default": 1.0
+              },
+              {
+                "key": "viscosity",
+                "label": "Wax flow",
+                "type": "choice",
+                "choices": [
+                  {
+                    "value": "calm",
+                    "label": "Calm"
+                  },
+                  {
+                    "value": "normal",
+                    "label": "Normal"
+                  },
+                  {
+                    "value": "lively",
+                    "label": "Lively"
+                  }
+                ],
+                "default": "normal"
+              },
+              {
+                "key": "bubbles",
+                "label": "Fizz bubbles",
+                "type": "bool",
+                "default": true
+              },
+              {
+                "key": "speed",
+                "label": "Speed",
+                "type": "number",
+                "min": 0.1,
+                "max": 2.5,
+                "step": 0.05,
+                "unit": "x",
+                "default": 1.0
+              }
+            ]
+          },
+          {
             "name": "screen",
             "title": "Screen mirror",
             "kind": "live",

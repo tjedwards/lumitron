@@ -31,6 +31,7 @@ from ..base import (
     PointerTracker,
     PowerEvents,
     ScreenLockMonitor,
+    SystemTelemetry,
 )
 from ..null import HomePaths, NullDisplayState
 from .discovery import ProcArpLan
@@ -56,6 +57,7 @@ class LinuxLayer(OsLayer):
         hot_corner=True,
         notifications=True,
         window_activate=True,
+        telemetry=True,
     )
 
     def __init__(self) -> None:
@@ -191,3 +193,8 @@ class LinuxLayer(OsLayer):
         from .kde import activate_window_by_caption
 
         return await activate_window_by_caption(caption)
+
+    def system_telemetry(self) -> SystemTelemetry:
+        from .telemetry import LinuxSystemTelemetry
+
+        return LinuxSystemTelemetry()

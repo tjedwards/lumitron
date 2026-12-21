@@ -40,6 +40,8 @@ import lumitron_run  # noqa: E402
 import lumitron_time  # noqa: E402
 import demo_fire  # noqa: E402
 import demo_mouse  # noqa: E402
+import demo_lava  # noqa: E402
+import lumitron_telemetry  # noqa: E402
 from lumitron_power import Power  # noqa: E402
 
 FAILS = []
@@ -541,6 +543,490 @@ def check_mouse_udp():
     finally:
         s.close()
     check(freed, "mouse UDP port %d freed after cancel" % port)
+
+
+class FakeTelemetry:
+    """Stands in for lumitron_telemetry.TelemetryReceiver: `script(now_ms)` returns a sample (or None) per poll."""
+
+    script = None
+    closed = 0
+
+    def __init__(self, port=0):
+        self.port = port
+        self.packets_received = 0
+        self.last_ms = None
+
+    def poll(self, now_ms=None):
+        fn = FakeTelemetry.script
+        s = fn(now_ms) if fn else None
+        if s is not None:
+            self.packets_received += 1
+            self.last_ms = now_ms
+        return s
+
+    def is_live(self, now_ms=None):
+        return self.last_ms is not None and now_ms - self.last_ms < lumitron_telemetry.LIVE_TIMEOUT_MS
+
+    def close(self):
+        FakeTelemetry.closed += 1
+
+
+def telemetry_script(cpu=0.5, temp=60.0, rx=0, tx=0, until_ms=None, every_ms=500, start_ms=0):
+    """A PC streaming at 2 Hz (until `until_ms`): (cpu 0..1, temp C or None, rx KB/s, tx KB/s, mem)."""
+    last = [None]
+
+    def fn(now_ms):
+        if now_ms < start_ms or (until_ms is not None and now_ms >= until_ms):
+            return None
+        if last[0] is None or now_ms - last[0] >= every_ms:
+            last[0] = now_ms
+            c = cpu(now_ms) if callable(cpu) else cpu
+            return (c, temp, rx, tx, 0.4)
+        return None
+    return fn
+
+
+def run_lava(profile, rail="main", frames=300, seed=7, params=None, script=None, hdr_rel=1.0, hook=None,
+             usb_ma=None, every_frame=None):
+    saved_env = {k: os.environ.get(k) for k in MOUSE_ENV}
+    os.environ["LUMITRON_RAIL"] = rail
+    os.environ["LUMITRON_SEED"] = str(seed)
+    lumitron_run._NP = None
+    cfg = devices.get_device_config(profile)
+    power = Power(cfg)
+    if usb_ma:
+        power.usb_total_ma = float(usb_ma)
+    ctx = lumitron_run.make_ctx("check", demo_lava.BRIGHTNESS, demo_lava.FRAME_MS, params=params, cfg=cfg, power=power)
+    ctx.max_frames = frames
+    ctx.out.hdr_rel = hdr_rel
+    stats = {"over": 0.0, "max": 0.0, "sum": 0.0, "lit": 0, "hdr_frames": 0, "hdr_peak": 0, "trips": 0,
+             "heat": [], "live": [], "peaks": [], "hash": 2166136261}
+    budget = power.led_budget_ma()
+    orig = ctx.out.present
+    orig_write = ctx.out.np.write
+
+    def write():
+        peak = max(ctx.out.nb)
+        if peak > ctx.out.lut[255]:
+            stats["hdr_frames"] += 1
+        stats["hdr_peak"] = max(stats["hdr_peak"], peak)
+        stats["peaks"].append(peak)
+        return orig_write()
+
+    ctx.out.np.write = write
+
+    def present(raw=False):
+        r = orig(raw)
+        ma = ctx.out.led_ma
+        stats["over"] = max(stats["over"], ma - budget)
+        stats["max"] = max(stats["max"], ma)
+        stats["sum"] += ma
+        stats["hash"] = ((stats["hash"] ^ lumitron_run.frame_hash(ctx.out.nb)) * 16777619) & 0xFFFFFFFF
+        txt = ctx.status_text
+        if txt.startswith("lava heat"):
+            f = txt.split()
+            stats["heat"].append(float(f[2]))
+            stats["live"].append(f[3] == "live")
+        if hook:
+            hook(ctx)
+        return r
+
+    ctx.out.present = present
+    real = demo_lava.lumitron_telemetry.TelemetryReceiver
+    demo_lava.lumitron_telemetry.TelemetryReceiver = FakeTelemetry
+    FakeTelemetry.script = script
+    closed = FakeTelemetry.closed
+    try:
+        asyncio.run(demo_lava.run(ctx))
+    except lumitron_run.StopRun:
+        pass
+    finally:
+        demo_lava.lumitron_telemetry.TelemetryReceiver = real
+        FakeTelemetry.script = None
+        restore_env(saved_env)
+    stats["closed"] = FakeTelemetry.closed - closed
+    stats["avg"] = stats["sum"] / max(1, ctx.frame_no)
+    stats["trips"] = ctx.out.acl_trips
+    return stats, budget, ctx
+
+
+def check_lava():
+    import scenes
+
+    entry = scenes.SCENES.get("lava", {})
+    check(entry.get("module") == "demo_lava" and entry.get("kind") == "ambient" and entry.get("hdr") is True
+          and entry.get("needs_pc") is False and abs(entry.get("max_brightness", 0) - demo_lava.BRIGHTNESS) < 1e-9
+          and demo_lava.BRIGHTNESS == 0.16 and scenes.DEFAULT_SCENE != "lava",
+          "lava scene registered: ambient, HDR, needs no PC, tuned 0.16, not the default")
+    names = list(scenes.SCENES)
+    check(names.index("lava") < names.index("screen") and "lava" in scenes.random_pool(),
+          "lava sits with the ambient scenes (before screen) and is in the random pool")
+
+    # --- options match the catalogue shape and are honoured (also with garbage values)
+    opts = {o["key"]: o for o in entry["options"]}
+    check(list(opts) == ["palette", "wax_color", "liquid_color", "vessel", "pc_link", "heat", "viscosity", "bubbles",
+                           "speed"],
+          "lava options: palette, wax_color, liquid_color, vessel, pc_link, heat, viscosity, bubbles, speed")
+    good = True
+    for o in entry["options"]:
+        good = good and isinstance(o.get("label"), str) and o["label"] and o["type"] in ("choice", "bool", "number", "color")
+        if o["type"] == "choice":
+            vals = [c["value"] for c in o["choices"]]
+            good = good and o["default"] in vals and all(isinstance(c["label"], str) and c["label"] for c in o["choices"])
+        elif o["type"] == "color":
+            good = good and o.get("nullable") is True and o["default"] is None
+        elif o["type"] == "number":
+            good = good and o["min"] <= o["default"] <= o["max"] and o["step"] > 0 and o.get("unit") == "x"
+        else:
+            good = good and isinstance(o["default"], bool)
+    check(good and opts["palette"]["default"] == "classic" and opts["vessel"]["default"] == "bottle"
+          and opts["pc_link"]["default"] is True and opts["heat"]["default"] == 1.0
+          and opts["viscosity"]["default"] == "normal" and opts["bubbles"]["default"] is True,
+          "lava options: well-formed, with the documented defaults")
+    check([c["value"] for c in opts["palette"]["choices"]] == ["classic", "thermal", "sunset", "ocean", "toxic",
+                                                               "amethyst", "cycle"]
+          and set(demo_lava.PALETTE_NAMES) == {c["value"] for c in opts["palette"]["choices"]},
+          "lava palettes in the scene file match the catalogue")
+    ok = True
+    for o in entry["options"]:
+        values = [c["value"] for c in o["choices"]] if o["type"] == "choice" else (
+            [True, False] if o["type"] == "bool" else (
+                [[255, 0, 0], [0, 0, 0], [300, -5, 7.5]] if o["type"] == "color" else [o["min"], o["max"]]))
+        values += ["bogus", None, -3, [1]]
+        for v in values:
+            try:
+                st, _, ctx = run_lava("21x31", frames=24, params={o["key"]: v})
+                ok = ok and st["max"] > 0
+            except Exception as e:  # noqa: BLE001
+                ok = False
+                print("      option %s=%r raised %r" % (o["key"], v, e))
+    check(ok, "lava options: every value (and garbage) renders; none raises")
+
+    # --- determinism under the seeded virtual clock, lit, exterior black
+    for profile in ("11x16", "21x31", "21x32"):
+        st1, _, ctx = run_lava(profile, frames=400)
+        st2, _, _ = run_lava(profile, frames=400)
+        st3, _, _ = run_lava(profile, frames=400, seed=8)
+        check(st1["hash"] == st2["hash"] and st1["hash"] != st3["hash"] and st1["closed"] == 1,
+              "%s lava deterministic per seed (%08x), receiver closed on exit" % (profile, st1["hash"]))
+        out = ctx.out
+        cols, rows = ctx.cols, ctx.rows
+        lit = sum(1 for i in range(cols * rows) if any(ctx.fb[i * 3:i * 3 + 3]))
+        cx = (cols - 1) // 2
+        cw = 4 if cols > 16 else 2
+        corner = [i for i in range(cols * rows)
+                  if (i // cols) >= rows - cw and (i % cols) >= cols - cw and any(ctx.fb[i * 3:i * 3 + 3])]
+        side = [i for i in range(cols * rows) if abs(i % cols - cx) > cx - 1 and any(ctx.fb[i * 3:i * 3 + 3])]
+        check(lit > cols * rows * 0.3 and not corner and not side,
+              "%s lava bottle: %d of %d pixels lit, exterior and the clock corner stay black" % (profile, lit, cols * rows))
+    stf, _, ctx = run_lava("21x31", frames=200, params={"vessel": "full"})
+    lit = sum(1 for i in range(ctx.cols * ctx.rows) if any(ctx.fb[i * 3:i * 3 + 3]))
+    check(lit == ctx.cols * ctx.rows, "lava full vessel: the whole panel is lit (%d px)" % lit)
+
+    # --- current: every palette x vessel inside the USB budget (ACL) incl. HDR
+    worst = 0.0
+    for profile in ("21x31", "21x32", "11x16"):
+        for pal in demo_lava.PALETTE_NAMES:
+            for vessel in ("bottle", "full"):
+                st, budget, _ = run_lava(profile, rail="usb", frames=1500 if pal == "cycle" and profile == "21x31" else 120,
+                                         params={"palette": pal, "vessel": vessel}, script=telemetry_script(0.9, 80.0))
+                worst = max(worst, st["over"])
+    check(worst <= 0.0, "lava: all palettes x vessels on the USB rail stay within the LED budget (worst overshoot %.1f mA)"
+          % worst)
+    st, budget, _ = run_lava("21x31", rail="main", frames=600)
+    check(st["avg"] < 800 and st["trips"] == 0,
+          "lava on the main rail: ~%d mA avg / %d max of %d mA, no limiter" % (st["avg"], st["max"], budget))
+    st, budget, _ = run_lava("21x31", rail="usb", frames=600)
+    print("      (usb rail: %d mA avg, %d max of %d mA LED budget, %d ACL trips)" % (st["avg"], st["max"], budget, st["trips"]))
+
+    # --- HDR: heater coil above the LUT peak, stronger when hot, off at hdr_rel 0
+    nob = {"bubbles": False}   # (a bubble glint is a short extra highlight)
+    lo, _, ctx = run_lava("21x31", frames=200, params=nob, script=telemetry_script(0.0, None))
+    hi, _, _ = run_lava("21x31", frames=200, params=nob, script=telemetry_script(1.0, None))
+    off, _, _ = run_lava("21x31", frames=200, hdr_rel=0.0)
+    glint, _, _ = run_lava("21x31", frames=400, hdr_rel=1.0, script=telemetry_script(0.0, None, rx=50000, start_ms=1000))
+    lutw = ctx.out.lut[255]
+    idle_pk = max(lo["peaks"][-100:])
+    full_pk = max(hi["peaks"][-100:])
+    glint_pk = max(glint["peaks"][200:])
+    check(60 <= idle_pk <= 100 and 195 <= full_pk <= 230 and lo["hdr_frames"] > 150,
+          "lava HDR heater peak: idle PWM %d -> full load PWM %d (LUT white %d)" % (idle_pk, full_pk, lutw))
+    check(idle_pk < glint_pk <= 125, "lava bubble glints stay inside the heater's HDR range (PWM %d)" % glint_pk)
+    check(off["hdr_peak"] <= lutw, "lava HDR 0 stays at the LUT peak (+%d PWM)" % (off["hdr_peak"] - lutw))
+
+    # --- PC link: live data drives the heater power; silence returns to standalone
+    solo, _, _ = run_lava("21x31", frames=900)
+    cold, _, _ = run_lava("21x31", frames=900, script=telemetry_script(0.02, 40.0))
+    hot, _, _ = run_lava("21x31", frames=900, script=telemetry_script(1.0, 85.0))
+    check(solo["heat"][-1] < 0.8 and not any(solo["live"]) and hot["live"][-1] and cold["live"][-1],
+          "lava standalone: virtual heater %.2f, never live" % solo["heat"][-1])
+    check(min(solo["heat"]) >= 0.3 and max(solo["heat"]) <= 0.8,
+          "lava standalone heater swings inside 0.35..0.75 (%.2f..%.2f)" % (min(solo["heat"]), max(solo["heat"])))
+    check(hot["heat"][-1] > 0.93 and cold["heat"][-1] < 0.42 and hot["heat"][-1] - cold["heat"][-1] > 0.5,
+          "lava live CPU drives the heater: 100%% -> %.2f, 2%% -> %.2f" % (hot["heat"][-1], cold["heat"][-1]))
+    link_off, _, _ = run_lava("21x31", frames=900, params={"pc_link": False}, script=telemetry_script(1.0, 85.0))
+    check(link_off["hash"] == solo["hash"] and not any(link_off["live"]),
+          "lava pc_link off: telemetry ignored, identical to standalone")
+    check(run_lava("21x31", frames=900, params={"heat": 2.0})[0]["heat"][-1] > solo["heat"][-1] * 1.4
+          and run_lava("21x31", frames=900, params={"heat": 0.4})[0]["heat"][-1] < solo["heat"][-1] * 0.6,
+          "lava heat option scales the heater power")
+    gone, _, _ = run_lava("21x31", frames=900, script=telemetry_script(1.0, 85.0, until_ms=5000))
+    live_idx = [i for i, v in enumerate(gone["live"]) if v]
+    first_solo = next((i for i, v in enumerate(gone["live"]) if not v and i > live_idx[0]), None)
+    check(live_idx and first_solo is not None and 320 <= first_solo <= 380,
+          "lava goes standalone ~6 s after the last packet (status sample %r)" % first_solo)
+    check(gone["heat"][live_idx[-1]] > 0.85 and gone["heat"][-1] < 0.8 and not gone["live"][-1],
+          "lava blends back to the standalone heater after silence (%.2f -> %.2f)"
+          % (gone["heat"][live_idx[-1]], gone["heat"][-1]))
+    # a flood of network traffic releases bubbles; without bubbles the option holds them back
+    burst = telemetry_script(0.3, 50.0, rx=40000, tx=20000, start_ms=3000)
+    seen = {}
+
+    def hook(ctx):
+        seen["bub"] = max(seen.get("bub", 0), sum(1 for b in ctx.lava()[2] if b[4]))
+        seen["fizz"] = ctx.lava()[4]["fizzes"]
+    run_lava("21x31", frames=420, script=burst, hook=hook)
+    seen2 = dict(seen)
+    seen.clear()
+    run_lava("21x31", frames=420, params={"bubbles": False}, script=burst, hook=hook)
+    check(seen2["bub"] >= 2 and seen2["fizz"] >= 1 and seen.get("bub", 0) == 0 and seen.get("fizz", 0) == 0,
+          "lava network burst: bubbles + a fizz train (%d bubbles, %d fizz), none with bubbles off"
+          % (seen2["bub"], seen2["fizz"]))
+    # thermal palette: CPU temperature (or the virtual model) changes the colours
+    t_cool, _, c1 = run_lava("21x31", frames=500, params={"palette": "thermal"}, script=telemetry_script(0.5, 32.0))
+    t_hot, _, c2 = run_lava("21x31", frames=500, params={"palette": "thermal"}, script=telemetry_script(0.5, 88.0))
+    check(t_cool["hash"] != t_hot["hash"] and bytes(c1.fb) != bytes(c2.fb),
+          "lava thermal palette follows the CPU temperature")
+    # ...and eases in over seconds from the standalone palette state (no snap on the first packets)
+    ths = {}
+
+    def grab(ctx):
+        if ctx.frame_no in (2, 32, 120, 330) and ctx.status_text:
+            ths[ctx.frame_no] = float(ctx.status_text.split()[5])
+    run_lava("21x31", frames=331, params={"palette": "thermal"}, script=telemetry_script(0.97, 85.0), hook=grab)
+    check(abs(ths[32] - ths[2]) < 0.06 and ths[120] - ths[2] < 0.35 and ths[330] - ths[2] > 0.3,
+          "lava thermal eases into a hot CPU over seconds, no snap (th %.2f at 1 s, %.2f at 4 s, %.2f at 10 s from %.2f)"
+          % (ths[32], ths[120], ths[330], ths[2]))
+    t_none, _, _ = run_lava("21x31", frames=500, params={"palette": "thermal"}, script=telemetry_script(0.9, None))
+    check(t_none["max"] > 0, "lava thermal palette without a PC sensor (temp -1) uses the virtual thermal model")
+
+    # --- live option changes (palette, vessel) mid-run, no crash and the output changes
+    def flip(ctx):
+        if ctx.frame_no == 40:
+            ctx.params["vessel"] = "full"
+            ctx.params["palette"] = "ocean"
+        elif ctx.frame_no == 80:
+            ctx.params["vessel"] = "bottle"
+            ctx.params["palette"] = "cycle"
+    flipped, _, _ = run_lava("21x32", frames=120, hook=flip)
+    plain, _, _ = run_lava("21x32", frames=120)
+    check(flipped["hash"] != plain["hash"] and flipped["max"] > 0,
+          "lava options apply live (palette, vessel switched mid-run)")
+
+    check_lava_colors(run_lava)
+
+    # --- start already in motion: blobs mid-bottle on frame 0
+    def first(ctx):
+        if ctx.frame_no == 1:
+            g = ctx.lava()
+            seen["ys"] = sorted(b[1] for b in g[0])
+    run_lava("21x31", frames=2, hook=first)
+    ys = seen["ys"]
+    check(len(ys) == 4 and ys[0] < 14 and ys[-1] > 18 and sum(1 for y in ys if 7 < y < 24) >= 3,
+          "lava starts in motion: %d blobs spread over the bottle on frame 1" % len(ys))
+
+    # --- soak: object lists stay bounded; surprises are rare (minutes apart)
+    import gc
+    snap = {}
+    marks = []
+
+    def soak(ctx):
+        n = ctx.frame_no
+        blobs, pool, bub, glints, st = ctx.lava()
+        marks.append((len(blobs), len(pool), len(bub), len(glints)))
+        if n == 2990:
+            gc.collect()
+            snap["a"] = len(gc.get_objects())
+        if n == 19990:
+            gc.collect()
+            snap["b"] = len(gc.get_objects())
+            snap["supers"] = st["supers"]
+            snap["fizzes"] = st["fizzes"]
+    soak_script = telemetry_script(lambda t: 0.5 + 0.45 * demo_lava.math.sin(t * 0.0003), 70.0,
+                                   rx=900, tx=300)
+    stt, _, ctx = run_lava("21x31", frames=20000, hook=soak)
+    mx = [max(m[i] for m in marks) for i in range(4)]
+    check(mx[0] <= 4 + demo_lava.MAX_DROPS and mx[1] == 2 and mx[2] <= demo_lava.MAX_BUBBLES and mx[3] <= 4,
+          "lava soak: blob / bubble / glint lists bounded (max %r over 11 min)" % (mx,))
+    check(snap["b"] - snap["a"] < 0.05 * snap["a"] + 200,
+          "lava soak: no object growth (%d -> %d objects)" % (snap["a"], snap["b"]))
+    minutes = 20000 * demo_lava.FRAME_MS / 60000.0
+    check(2 <= snap["supers"] <= 6 and 4 <= snap["fizzes"] <= 10,
+          "lava surprises are rare: %d super-blob pinch-offs and %d fizz trains in %.1f min (every ~%.0f s / ~%.0f s)"
+          % (snap["supers"], snap["fizzes"], minutes, minutes * 60 / max(1, snap["supers"]),
+             minutes * 60 / max(1, snap["fizzes"])))
+    stt2, _, _ = run_lava("21x31", frames=3000, script=soak_script)
+    check(stt2["max"] > 0, "lava soak with a moving CPU load runs")
+    check_lava_telemetry()
+    check_lava_udp()
+
+
+def check_lava_colors(run_lava):
+    """wax_color / liquid_color overrides: unset = unchanged, derived ramps stay readable and in budget."""
+    base = run_lava("21x31", frames=300)[0]["hash"]
+    same = all(run_lava("21x31", frames=300, params=p)[0]["hash"] == base
+               for p in ({"wax_color": None, "liquid_color": None}, {"wax_color": "red", "liquid_color": [1, 2]},
+                         {"wax_color": [], "liquid_color": "x"}))
+    check(same, "lava colours unset or malformed: output identical to the theme")
+    cases = (
+        ([0, 200, 255], [20, 0, 40]), ([255, 255, 255], [255, 255, 255]), ([0, 0, 0], [0, 0, 0]),
+        ([255, 40, 200], None), (None, [10, 60, 20]), ([30, 30, 30], [30, 30, 30]), ([255, 0, 0], [255, 0, 0]),
+    )
+    worst_b = worst_f = 0.0
+    bad = []
+    ok_usb = True
+    for wax, liq in cases:
+        prm = {"wax_color": wax, "liquid_color": liq}
+        for pal in ("classic", "thermal", "cycle"):
+            cols = demo_lava._custom(demo_lava._resolve("classic" if pal == "cycle" else pal, 0.5), demo_lava._rgb(wax),
+                                     demo_lava._rgb(liq))
+            lut = demo_lava._build_lut(cols)
+            n = demo_lava.LUT_N * 3
+            band = 3 * n  # a mid-height band: liquid-only entry vs. wax core entry
+            lq = lut[band:band + 3]
+            wx = lut[band + 3 * 120:band + 3 * 120 + 3]
+            ll = demo_lava._lum(lq) + 0.0
+            lw = demo_lava._lum(wx)
+            dist = sum(abs(a - b) for a, b in zip(lq, wx))
+            if not (lw >= 1.8 * ll and dist >= 60 and max(lq) >= 12):
+                bad.append((wax, liq, pal, tuple(lq), tuple(wx)))
+        sb, _, _ = run_lava("21x31", frames=600, params=prm)
+        sf, _, _ = run_lava("21x31", frames=600, params=dict(prm, vessel="full"))
+        worst_b = max(worst_b, sb["avg"])
+        worst_f = max(worst_f, sf["avg"])
+        for prof in ("21x31", "21x32"):
+            for vessel in ("bottle", "full"):
+                su, _, _ = run_lava(prof, rail="usb", frames=100, params=dict(prm, vessel=vessel))
+                ok_usb = ok_usb and su["over"] <= 0.0
+    check(not bad, "lava custom colours: wax stays distinguishable from the liquid (%s)" % (bad[:1],))
+    check(worst_b < 800 and worst_f < 900,
+          "lava custom colours: main rail avg %d mA bottle / %d mA full across the override combos" % (worst_b, worst_f))
+    check(ok_usb, "lava custom colours: no USB overshoot, bottle and full")
+    # live change: applies at once, and the LUT is rebuilt only when the colours change
+    builds = [0]
+    real_build = demo_lava._build_lut
+
+    def counting(c):
+        builds[0] += 1
+        return real_build(c)
+
+    demo_lava._build_lut = counting
+    try:
+        run_lava("21x31", frames=300, params={"wax_color": [0, 200, 255]})
+        static_builds = builds[0]
+        builds[0] = 0
+
+        def flip(ctx):
+            if ctx.frame_no == 100:
+                ctx.params["wax_color"] = [255, 0, 90]
+            elif ctx.frame_no == 200:
+                ctx.params["liquid_color"] = [0, 40, 90]
+        fl, _, _ = run_lava("21x31", frames=300, hook=flip)
+        flip_builds = builds[0]
+    finally:
+        demo_lava._build_lut = real_build
+    plain = run_lava("21x31", frames=300)[0]
+    check(static_builds <= 2 and flip_builds <= 4 and fl["hash"] != plain["hash"],
+          "lava custom colours apply live, LUTs rebuilt only on change (%d static, %d with 2 changes)"
+          % (static_builds, flip_builds))
+
+
+def check_lava_telemetry():
+    """lumitron_telemetry parsing and its failed-bind fallback."""
+    p = lumitron_telemetry.parse
+    check(p(b"T 1 523 -1 120 30 -1\n") == (0.523, None, 120, 30, None)
+          and p(b"T 1 1000 1500 0 0 1000\n") == (1.0, 150.0, 0, 0, 1.0)
+          and p(b"T 1 400 655 5 6 500 extra fields\n") == (0.4, 65.5, 5, 6, 0.5),
+          "telemetry: T 1 packet parsed (cpu 0..1, temp or None, rx, tx, mem or None; extra fields ignored)")
+    bad = (b"", b"T 2 1 1 1 1 1\n", b"T 1 abc 1 1 1 1\n", b"T 1 5 5 5\n", b"M 1 2 3 4 5\n", b"T 1 5 5 -1 5 5\n",
+           b"\xff\xfe\n", b"T 1 1 1 1 1\n")
+    check(all(p(b) is None for b in bad), "telemetry: other versions and malformed packets ignored")
+    rcv = lumitron_telemetry.TelemetryReceiver(-5)  # unbindable
+    check(rcv.sock is None and rcv.poll(0) is None and not rcv.is_live(0), "telemetry: a failed bind runs standalone")
+    rcv.close()
+
+
+def check_lava_udp():
+    """Real sockets: BPING -> BPONG T 1, T packets make the scene go live, malformed / wrong-version packets are
+    ignored, and the port is freed when the scene is cancelled."""
+    import socket
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("0.0.0.0", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    saved_env = {k: os.environ.get(k) for k in MOUSE_ENV}
+    os.environ["LUMITRON_RAIL"] = "main"
+    os.environ.pop("LUMITRON_SEED", None)
+    os.environ.pop("LUMITRON_FRAMES", None)
+    lumitron_run._NP = None
+    cfg = devices.get_device_config("21x31")
+    ctx = lumitron_run.make_ctx("check", demo_lava.BRIGHTNESS, demo_lava.FRAME_MS, params={"port": port},
+                                cfg=cfg, power=Power(cfg))
+    res = {}
+
+    async def go():
+        task = asyncio.create_task(demo_lava.run(ctx))
+        cl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cl.setblocking(False)
+        reply = None
+        try:
+            for _ in range(100):
+                try:
+                    cl.sendto(b"BPING\n", ("127.0.0.1", port))
+                except OSError:
+                    pass
+                await asyncio.sleep(0.02)
+                try:
+                    reply = cl.recv(64)
+                    break
+                except OSError:
+                    pass
+            for pkt in (b"T 2 900 800 1 1 1\n", b"garbage\n", b"T 1 900 800 5 5 -1\n"):
+                cl.sendto(pkt, ("127.0.0.1", port))
+            for _ in range(150):  # until the scene is live on the good packet (<= 3 s)
+                await asyncio.sleep(0.02)
+                if " live " in ctx.status_text:
+                    break
+            res["status"] = ctx.status_text
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            cl.close()
+        return reply
+
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        reply = asyncio.run(go())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        restore_env(saved_env)
+    check(reply == b"BPONG T 1\n", "lava telemetry answers BPING with BPONG T 1 (%r)" % (reply,))
+    check(" live " in res.get("status", ""), "lava goes live on a real T 1 packet (%s)" % res.get("status"))
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("0.0.0.0", port))
+        freed = True
+    except OSError:
+        freed = False
+    finally:
+        s.close()
+    check(freed, "lava UDP port %d freed after cancel" % port)
 
 
 def check_time():
@@ -1935,7 +2421,7 @@ def check_dim_and_state():
     c.manual_dim = None
     check(ctl.state()["manual_dim"] is None, "state: manual_dim null when cleared")
     import json
-    st["scenes"] = list(st["scenes"]) + ["x" * 12] * 22  # room for ~29 scenes
+    st["scenes"] = list(st["scenes"]) + ["x" * 12] * max(0, 29 - len(st["scenes"]))  # room for ~29 scenes
     n = len(json.dumps(dict(st, id=2 ** 31, v=1, ok=True, heap=8000000)))
     check(n < 1400, "state reply stays under the UDP limit with 29 scenes (%d bytes)" % n)
     ctl.close()
@@ -3493,6 +3979,7 @@ if __name__ == "__main__":
     check_fire()
     check_wordmark()
     check_mouse()
+    check_lava()
     check_static_color()
     check_fade_black()
     check_power_default()

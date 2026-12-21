@@ -62,7 +62,8 @@ CLOCK_TIME = (2026, 12, 3, 10, 10, 0, 3, 337, False)   # local_time() tuple: Thu
 SNAPSHOTS = 12
 # Extra ctx.params per scene for the thumbnail only. FakeMouse makes big jumps (it exercises
 # edge clamping in the tests); a lower sensitivity keeps the comet swirling on the panel.
-THUMB_PARAMS = {"mouse": {"sens": 0.35}}
+# lava binds an ephemeral UDP port (port 0) so a PC streaming telemetry to 5009 cannot change the thumbnail.
+THUMB_PARAMS = {"mouse": {"sens": 0.35}, "lava": {"port": 0}}
 
 
 def _pin_clock():

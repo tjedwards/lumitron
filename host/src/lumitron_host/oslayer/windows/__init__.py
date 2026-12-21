@@ -34,6 +34,7 @@ from ..base import (
     PowerEvents,
     ScreenCapture,
     ScreenLockMonitor,
+    SystemTelemetry,
 )
 from ..null import (
     NullDisplayState,
@@ -84,6 +85,7 @@ class WindowsLayer(NullLayer):
         notifications=True,
         window_activate=True,
         screen_capture=True,
+        telemetry=True,
     )
 
     def __init__(self, window: MessageWindow | None = None) -> None:
@@ -290,3 +292,8 @@ class WindowsLayer(NullLayer):
         except OSError as e:
             logger.debug("activate_window failed: %s", e)
             return False
+
+    def system_telemetry(self) -> SystemTelemetry:
+        from .telemetry import WindowsSystemTelemetry
+
+        return WindowsSystemTelemetry()

@@ -62,6 +62,8 @@ VK_LBUTTON, VK_RBUTTON, VK_MBUTTON = 0x01, 0x02, 0x04
 CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT = 0, 1, 2, 5, 6
 MIB_IPNET_TYPE_DYNAMIC = 3
 MIB_IPNET_TYPE_STATIC = 4
+IF_TYPE_SOFTWARE_LOOPBACK = 24
+IF_OPER_STATUS_UP = 1
 
 # --- Raw Input (mouse scene)
 HID_USAGE_PAGE_GENERIC = 0x01
@@ -173,6 +175,75 @@ class RAWMOUSE(ctypes.Structure):
 class RAWINPUT_MOUSE(ctypes.Structure):
     """``RAWINPUT`` with only the mouse arm of its union (the only usage we register)."""
     _fields_ = [("header", RAWINPUTHEADER), ("mouse", RAWMOUSE)]
+
+
+class FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+class MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+class MIB_IF_ROW2(ctypes.Structure):
+    # WCHAR[257] is UTF-16 (2 bytes each) on Windows; using c_uint16 keeps offsets identical on Linux tests.
+    _fields_ = [
+        ("InterfaceLuid", ctypes.c_uint64),
+        ("InterfaceIndex", ctypes.c_uint32),
+        ("InterfaceGuid", GUID),
+        ("Alias", ctypes.c_uint16 * 257),
+        ("Description", ctypes.c_uint16 * 257),
+        ("PhysicalAddressLength", ctypes.c_uint32),
+        ("PhysicalAddress", ctypes.c_ubyte * 32),
+        ("PermanentPhysicalAddress", ctypes.c_ubyte * 32),
+        ("Mtu", ctypes.c_uint32),
+        ("Type", ctypes.c_uint32),
+        ("TunnelType", ctypes.c_int32),
+        ("MediaType", ctypes.c_int32),
+        ("PhysicalMediumType", ctypes.c_int32),
+        ("AccessType", ctypes.c_int32),
+        ("DirectionType", ctypes.c_int32),
+        ("InterfaceAndOperStatusFlags", ctypes.c_uint32),
+        ("OperStatus", ctypes.c_int32),
+        ("AdminStatus", ctypes.c_int32),
+        ("MediaConnectState", ctypes.c_int32),
+        ("NetworkGuid", GUID),
+        ("ConnectionType", ctypes.c_int32),
+        ("TransmitLinkSpeed", ctypes.c_uint64),
+        ("ReceiveLinkSpeed", ctypes.c_uint64),
+        ("InOctets", ctypes.c_uint64),
+        ("InUcastPkts", ctypes.c_uint64),
+        ("InNUcastPkts", ctypes.c_uint64),
+        ("InDiscards", ctypes.c_uint64),
+        ("InErrors", ctypes.c_uint64),
+        ("InUnknownProtos", ctypes.c_uint64),
+        ("InUcastOctets", ctypes.c_uint64),
+        ("InMulticastOctets", ctypes.c_uint64),
+        ("InBroadcastOctets", ctypes.c_uint64),
+        ("OutOctets", ctypes.c_uint64),
+        ("OutUcastPkts", ctypes.c_uint64),
+        ("OutNUcastPkts", ctypes.c_uint64),
+        ("OutDiscards", ctypes.c_uint64),
+        ("OutErrors", ctypes.c_uint64),
+        ("OutUcastOctets", ctypes.c_uint64),
+        ("OutMulticastOctets", ctypes.c_uint64),
+        ("OutBroadcastOctets", ctypes.c_uint64),
+        ("OutQLen", ctypes.c_uint64),
+    ]
+
+
+class MIB_IF_TABLE2(ctypes.Structure):
+    _fields_ = [("NumEntries", ctypes.c_uint32), ("Table", MIB_IF_ROW2 * 1)]
 
 
 def parse_ipnet_table(buf: bytes) -> list[tuple[str, int]]:
@@ -290,9 +361,13 @@ def _build() -> Any:  # pragma: no cover - Windows only
     proto(kernel32.CreateMutexW, w.HANDLE, w.LPVOID, w.BOOL, w.LPCWSTR)
     proto(kernel32.OpenMutexW, w.HANDLE, w.DWORD, w.BOOL, w.LPCWSTR)
     proto(kernel32.CloseHandle, w.BOOL, w.HANDLE)
+    proto(kernel32.GetSystemTimes, w.BOOL, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME))
+    proto(kernel32.GlobalMemoryStatusEx, w.BOOL, ctypes.POINTER(MEMORYSTATUSEX))
     proto(wtsapi32.WTSRegisterSessionNotification, w.BOOL, w.HWND, w.DWORD)
     proto(wtsapi32.WTSUnRegisterSessionNotification, w.BOOL, w.HWND)
     proto(iphlpapi.GetIpNetTable, w.ULONG, ctypes.c_void_p, ctypes.POINTER(w.ULONG), w.BOOL)
+    proto(iphlpapi.GetIfTable2, w.ULONG, ctypes.POINTER(ctypes.c_void_p))
+    proto(iphlpapi.FreeMibTable, None, ctypes.c_void_p)
     try:
         shcore = ctypes.WinDLL("shcore", use_last_error=True)
         proto(shcore.SetProcessDpiAwareness, ctypes.c_long, ctypes.c_int)

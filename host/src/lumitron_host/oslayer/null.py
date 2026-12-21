@@ -35,6 +35,8 @@ from .base import (
     PointerTracker,
     PowerEvents,
     ScreenLockMonitor,
+    SystemTelemetry,
+    TelemetrySample,
 )
 
 if TYPE_CHECKING:
@@ -117,6 +119,13 @@ class NullPointerTracker(PointerTracker):
     def get_state(self) -> dict[str, Any]:
         return {"available": False, "enabled": False, "active": False, "paused": False, "device_count": 0,
                 "peers": [], "permission_denied": False, "packets_sent": 0, "error": "unsupported"}
+
+
+class NullSystemTelemetry(SystemTelemetry):
+    supported = False
+
+    def sample(self) -> TelemetrySample:
+        return TelemetrySample()
 
 
 class NullDimmer(DesktopDimmer):
@@ -305,5 +314,8 @@ class NullLayer(OsLayer):
 
     async def activate_window(self, caption: str, pid: int | None = None) -> bool:
         return False
+
+    def system_telemetry(self) -> SystemTelemetry:
+        return NullSystemTelemetry()
 
 
