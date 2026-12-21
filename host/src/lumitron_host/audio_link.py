@@ -38,6 +38,9 @@ MAX_PACKET_BYTES = 64
 
 SILENCE_TIMEOUT_S = 2.0
 KEEPALIVE_HZ = 2.0
+# WASAPI delivers ~10 ms packets, so polls between them come back empty even while sound plays.
+# Only a gap longer than this counts as silence.
+EMPTY_READ_GRACE_S = 0.1
 _JOIN_TIMEOUT_S = 1.5
 RETRY_INITIAL_S = 0.5
 RETRY_MAX_S = 10.0
@@ -520,6 +523,12 @@ class AudioLinkSender:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=_JOIN_TIMEOUT_S)
 
+    def _advance_slot(self, now: float, interval: float) -> float:
+        """Next send time on a fixed grid, so ~31 Hz analysis frames keep a 30 Hz stream (``now + interval``
+        made every frame that arrived a hair early wait for the next one: ~21 Hz). Restart the grid after a gap."""
+        nxt = self._next_send_at + interval
+        return nxt if nxt > now else now + interval
+
     def _maybe_send_frame(self, frame: AudioFrame, now: float) -> bool:
         """Apply silence-keepalive pacing and send one datagram if due. Returns True if sent."""
         if not self.enabled or self.paused or not self.host:
@@ -532,7 +541,7 @@ class AudioLinkSender:
             interval = 1.0 / float(self.hz)
             if not waking and now < self._next_send_at:
                 return False
-            self._next_send_at = now + interval
+            self._next_send_at = now + interval if waking else self._advance_slot(now, interval)
             out_frame = frame
         else:
             silent_for = SILENCE_TIMEOUT_S if self._last_sound_at is None else (now - self._last_sound_at)
@@ -544,7 +553,7 @@ class AudioLinkSender:
                 interval = 1.0 / float(self.hz)
             if now < self._next_send_at:
                 return False
-            self._next_send_at = now + interval
+            self._next_send_at = self._advance_slot(now, interval)
             out_frame = ZERO_FRAME
 
         return self._send_packet(out_frame)
@@ -606,6 +615,7 @@ class AudioLinkSender:
             else:
                 buf = array.array("f")
                 self._analyzer.reset()
+                last_chunk_at: float | None = None
                 try:
                     while not self._stop_evt.is_set():
                         chunk = self._capture.read(win)
@@ -616,6 +626,7 @@ class AudioLinkSender:
                             logger.warning("Audio capture ended unexpectedly")
                             break
                         if len(chunk) > 0:
+                            last_chunk_at = self._clock()
                             buf.extend(chunk)
                             if len(buf) >= win:
                                 # Analyze the latest window; keep at most one window in the buffer.
@@ -624,8 +635,11 @@ class AudioLinkSender:
                                 frame = self._analyzer.analyze(buf)
                                 self._maybe_send_frame(frame, self._clock())
                             continue
-                        # No samples yet (e.g. WASAPI silence poll): still drive silence keepalives.
-                        self._maybe_send_frame(ZERO_FRAME, self._clock())
+                        # No samples: a short gap between packets, or real silence (WASAPI loopback
+                        # delivers nothing while nothing plays), which still drives keepalives.
+                        now = self._clock()
+                        if last_chunk_at is None or now - last_chunk_at >= EMPTY_READ_GRACE_S:
+                            self._maybe_send_frame(ZERO_FRAME, now)
                 except Exception as e:
                     if not self._stop_evt.is_set():
                         self.last_error = str(e)

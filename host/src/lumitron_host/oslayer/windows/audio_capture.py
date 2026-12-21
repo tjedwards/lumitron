@@ -15,6 +15,7 @@ import ctypes
 import logging
 import sys
 import threading
+import time
 import uuid
 from typing import Any
 
@@ -24,6 +25,9 @@ logger = logging.getLogger("lumitron_host.oslayer.windows.audio_capture")
 
 DEFAULT_SAMPLE_RATE = 16000
 POLL_SLEEP_S = 0.010
+# A loopback stream stays on its endpoint when the user picks another default output, so re-check the default
+# this often and end the stream (read() -> None) on a change; AudioLinkSender then reopens it on the new one.
+DEVICE_CHECK_S = 1.0
 BUFFER_DURATION_HNS = 1_000_000  # 100 ms in 100-ns REFERENCE_TIME units
 
 E_RENDER = 0
@@ -297,9 +301,21 @@ class WindowsAudioCapture(AudioCapture):
 
     supported = True
 
-    def __init__(self, sample_rate: int = DEFAULT_SAMPLE_RATE, *, poll_sleep_s: float = POLL_SLEEP_S) -> None:
+    def __init__(
+        self,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        *,
+        poll_sleep_s: float = POLL_SLEEP_S,
+        device_check_s: float = DEVICE_CHECK_S,
+        clock: Any = time.monotonic,
+    ) -> None:
         self.sample_rate = int(sample_rate)
         self._poll_sleep_s = max(0.002, float(poll_sleep_s))
+        self._device_check_s = float(device_check_s)
+        self._clock = clock
+        self._enum: ctypes.c_void_p | None = None
+        self._dev_id: str | None = None
+        self._next_device_check = 0.0
         self._stop_event = threading.Event()
         self._owner_tid: int | None = None
         self._ole32: Any = None
@@ -343,6 +359,9 @@ class WindowsAudioCapture(AudioCapture):
                 E_RENDER, E_MULTIMEDIA, ctypes.byref(dev)
             )
             self._dev = dev
+            self._enum, enum = enum, ctypes.c_void_p()  # kept for the default-device check; released in cleanup
+            self._dev_id = self._device_id(dev)
+            self._next_device_check = self._clock() + self._device_check_s
 
             client = ctypes.c_void_p()
             _method(
@@ -410,8 +429,51 @@ class WindowsAudioCapture(AudioCapture):
         finally:
             _release(enum)
 
+    def _device_id(self, dev: ctypes.c_void_p | None) -> str | None:
+        """IMMDevice::GetId (vtable 5), or None."""
+        if not dev or self._ole32 is None:
+            return None
+        pwstr = ctypes.c_void_p()
+        try:
+            _method(dev, 5, ctypes.POINTER(ctypes.c_void_p))(ctypes.byref(pwstr))
+            return ctypes.wstring_at(pwstr.value) if pwstr.value else None
+        except OSError:
+            return None
+        finally:
+            if pwstr.value:
+                self._ole32.CoTaskMemFree(pwstr)
+
+    def _default_endpoint_id(self) -> str | None:
+        """Id of the current default render endpoint, or None if it cannot be read (no output device)."""
+        if not self._enum:
+            return None
+        dev = ctypes.c_void_p()
+        try:
+            _method(self._enum, 4, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                E_RENDER, E_MULTIMEDIA, ctypes.byref(dev)
+            )
+            return self._device_id(dev)
+        except OSError:
+            return None
+        finally:
+            _release(dev)
+
+    def _default_device_changed(self) -> bool:
+        """Rate-limited: True once the default output is no longer the endpoint this stream captures."""
+        now = self._clock()
+        if self._dev_id is None or now < self._next_device_check:
+            return False
+        self._next_device_check = now + self._device_check_s
+        current = self._default_endpoint_id()
+        if current is None or current == self._dev_id:
+            return False
+        logger.info("Default output device changed; reopening WASAPI loopback capture")
+        return True
+
     def read(self, nframes: int = 512) -> array.array[float] | None:
         if self._stop_event.is_set() or self._capture is None:
+            return None
+        if self._default_device_changed():
             return None
         try:
             packet_frames = ctypes.c_uint32()
@@ -471,9 +533,12 @@ class WindowsAudioCapture(AudioCapture):
                 _method(client, 11)()  # IAudioClient::Stop
             except OSError:
                 pass
+        enum, self._enum = self._enum, None
+        self._dev_id = None
         _release(capture)
         _release(client)
         _release(dev)
+        _release(enum)
         if self._com_init and self._ole32 is not None:
             try:
                 self._ole32.CoUninitialize()

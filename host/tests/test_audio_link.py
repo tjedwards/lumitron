@@ -394,6 +394,26 @@ class WindowsCaptureHelperTests(unittest.TestCase):
         )
         self.assertEqual(decode_mix_format(bytes(ext)), (48000, 2, 32, True))
 
+    def test_windows_capture_follows_default_device_change(self) -> None:
+        now = [10.0]
+        cap = WindowsAudioCapture(device_check_s=1.0, clock=lambda: now[0])
+        cap._dev_id, cap._next_device_check = "{speakers}", 11.0
+        default = ["{speakers}"]
+        cap._default_endpoint_id = lambda: default[0]  # type: ignore[method-assign]
+        self.assertFalse(cap._default_device_changed())  # rate-limited: not due yet
+        now[0] = 11.0
+        self.assertFalse(cap._default_device_changed())  # same device
+        default[0] = "{headset}"
+        now[0] = 11.5
+        self.assertFalse(cap._default_device_changed())  # next check not due until 12.0
+        now[0] = 12.0
+        self.assertTrue(cap._default_device_changed())
+        default[0], now[0] = None, 13.0
+        self.assertFalse(cap._default_device_changed())  # no output device at all: keep the stream
+        cap._capture = object()  # type: ignore[assignment]
+        default[0], now[0] = "{headset}", 14.0
+        self.assertIsNone(cap.read())  # a change ends the stream so the sender reopens it
+
     def test_mix_conversion_and_resample(self) -> None:
         # 48 kHz float32 stereo -> 16 kHz mono (3:1 downsample)
         raw_f32 = struct.pack("<12f", 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5)
@@ -507,6 +527,70 @@ class AudioLinkSenderTests(unittest.IsolatedAsyncioTestCase):
 
         await sender.stop()
         self.assertTrue(sock.closed)
+
+    async def test_empty_polls_between_packets_are_not_silence(self) -> None:
+        # Like WASAPI: a 10 ms packet, then an empty poll, while sound plays; then nothing at all.
+        now = [100.0]
+        sig = _sine(440.0, n=160 * 100)
+        sock = _FakeSock()
+
+        class PacketCapture(AudioCapture):
+            supported = True
+            sample_rate = SAMPLE_RATE
+
+            def __init__(self) -> None:
+                self.reads = 0
+                self.done = threading.Event()
+
+            def start(self) -> None:
+                pass
+
+            def read(self, nframes: int = WINDOW_SIZE):
+                now[0] += 0.005
+                i, self.reads = self.reads, self.reads + 1
+                if i >= 240:  # 1 s of sound, then 0.2 s of silence
+                    self.done.set()
+                    time.sleep(0.002)
+                    return array.array("f")
+                if i >= 200 or i % 2:
+                    return array.array("f")
+                k = (i // 2) * 160
+                return sig[k : k + 160]
+
+            def stop(self) -> None:
+                pass
+
+        cap = PacketCapture()
+        sender = AudioLinkSender(cap, hz=30, socket_factory=lambda: sock, clock=lambda: now[0])
+        await sender.start("127.0.0.1")
+        self.assertTrue(await asyncio.to_thread(cap.done.wait, 5.0))
+        await sender.stop()
+        zero = format_packet(ZERO_FRAME)
+        packets = [entry[0] for entry in sock.sent]
+        first = next(i for i, p in enumerate(packets) if p != zero)
+        last = max(i for i, p in enumerate(packets) if p != zero)
+        self.assertGreaterEqual(last - first, 20)
+        self.assertNotIn(zero, packets[first : last + 1])
+        self.assertIn(zero, packets[last + 1 :])  # real silence still zeroes the panel
+
+    def test_send_rate_holds_hz_with_frames_slightly_faster(self) -> None:
+        # 512-sample windows at 16 kHz arrive every 32 ms (~31 Hz): a 30 Hz stream must keep ~30 packets/s,
+        # not drop every other frame that lands a hair before its slot (that gave ~21 Hz on real hardware).
+        sock = _FakeSock()
+        sender = AudioLinkSender(_FakeCapture(), hz=30, socket_factory=lambda: sock)
+        sender.enabled, sender.host = True, "127.0.0.1"
+        sender._open_socket()
+        loud = AudioFrame(level=200, flux=10, bands=(100,) * 8)
+        t, sent = 50.0, 0
+        for _ in range(int(5.0 / 0.032)):
+            sent += sender._maybe_send_frame(loud, t)
+            t += 0.032
+        self.assertGreaterEqual(sent, 5 * 30 - 3)
+        self.assertLessEqual(sent, 5 * 30 + 1)
+        # After a long gap the grid restarts instead of bursting to catch up.
+        t += 1.0
+        burst = sum(sender._maybe_send_frame(loud, t + i * 0.001) for i in range(10))
+        self.assertEqual(burst, 1)
 
     async def test_start_stop_pause_and_privacy(self) -> None:
         sock = _FakeSock()
