@@ -48,7 +48,8 @@ Ports 5005 and 5006 are open only while their scene runs.
 
 ### Auth
 
-If the board's `CONTROL_TOKEN` is set (today in `local_secrets.py`; later in `device.json`), every UDP 5007 request
+If the board has a control token (`control_token` in `device.json`, written by "Set up panel over USB"; legacy:
+`CONTROL_TOKEN` in `local_secrets.py`), every UDP 5007 request
 and every TCP 5008 header must carry `"token": "<value>"`. A wrong or missing token gets
 `{"ok": false, "error": "bad token", "v": 1}` (UDP replies also carry `id`). Discovery (`BPING`) needs no token. The
 token is a LAN guard against accidental control from another PC, not strong security: it travels in clear text.
@@ -79,7 +80,7 @@ Reply: one JSON object, `{"id": 7, "v": 1, "ok": true, ...}` or `{"id": 7, "v": 
   (default 0.4 s, 3 tries), so **every command must be idempotent for a repeated `id`**: leases are absolute
   (`for_s` from now) and repeating a leased `play` extends it.
 - Unknown `cmd`: `{"ok": false, "error": "unknown cmd"}`. Malformed JSON is dropped silently.
-- Accepted action commands (all except `hello`, `state`, `led`) flash the status LED white once.
+- Accepted action commands (all except `hello`, `state`, `led`, `diag`) flash the status LED white once.
 
 | cmd | args | reply extras | effect |
 |---|---|---|---|
@@ -261,5 +262,6 @@ separately because the scene owns the port, and a change to it follows the same 
 ## 8. Not covered yet
 
 OTA updates (the feed, the manifest, slots, the `update` command and state keys) are specified in
-[`OTA.md`](OTA.md). Planned in `docs/roadmap.md` and added here when designed: the rest of the panel's `device.json`
-(provisioning). Share codes themselves (the text format) are in [`SHARECODE.md`](SHARECODE.md).
+[`OTA.md`](OTA.md). The panel's `device.json` (profile, power, Wi-Fi, token, update settings) is described in `firmware/README.md`
+and OTA.md section 7; it is written over USB by "Set up panel over USB" or `firmware/tools/provision.py`, not over
+this protocol. Share codes themselves (the text format) are in [`SHARECODE.md`](SHARECODE.md).

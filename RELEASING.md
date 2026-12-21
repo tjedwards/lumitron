@@ -76,6 +76,7 @@ tree it would deploy (`site/`) plus the per-release bundles (`releases/`).
 https://tjedwards.github.io/lumitron/
   stable/firmware.json  stable/host.json  stable/fw/<current>/  stable/fw/<previous>/
   beta/firmware.json    beta/host.json    beta/fw/<current>/    beta/fw/<previous>/
+  index.html style.css lumitron.svg   the getting-started guide (web/), target of docs/guide-qr.png
   p/                    share-code preview (web/p/ without its tests)
 ```
 - A **beta** tag publishes `beta/` only.
@@ -85,6 +86,11 @@ https://tjedwards.github.io/lumitron/
 ## Beta -> stable
 
 After a day or two on your own desk on the beta:
+
+The gift guide sends recipients to `releases/latest`, which GitHub resolves to the newest release that is **not** a
+pre-release, i.e. the newest stable tag. Until a stable tag exists for the version you are gifting, recipients
+download the older stable installer, and an app on the `stable` channel only updates when a newer stable is tagged.
+
 1. Bump `host/pyproject.toml` to `X.Y.Z` (no beta suffix), `uv lock`, commit on `main` with no other changes.
 2. `git tag -a vX.Y.Z -m X.Y.Z && git push origin main vX.Y.Z`, approve the run.
 
@@ -134,14 +140,23 @@ release public key over USB with `firmware/tools/provision.py`:
    *One-time setup* step 2). If you haven't pinned it yet, `--flash --bin ... --allow-unpinned --dry-run` prints the
    image's sha256.
 2. **Ensure `RELEASE_PUBLIC_KEY` is set** in `firmware/tools/bundle.py` (and matches `host_update.py`).
-3. **Provision over USB** from `firmware/`:
+3. **Provision over USB** from `firmware/`. For the in-PC 21x32 gift panels use the wrapper, which adds the power
+   settings they need (Molex sense on GP4, 650 mA USB budget), automatic updates and the wordmark scene:
+   ```bash
+   tools/provision_gift.sh panel-02 --channel stable --dry-run   # then again without --dry-run
+   ```
+   It defaults to `--channel beta` (for the burn-in); pass `--channel stable` for a panel that leaves the house.
+   The general form, for other boards:
    ```bash
    python3 tools/provision.py --port /dev/ttyACM0 \
        --flash --bin /path/to/ESP32_GENERIC_S3-1.29.0.bin \
        --release-feed https://tjedwards.github.io/lumitron \
-       --channel stable --auto notify \
-       --profile 21x32 --name panel-02
+       --channel stable --auto auto \
+       --profile 21x32 --sense-pin 4 --usb-ma 650 --name panel-02
    ```
+   Without a power setting (`--sense-pin`, `--usb-ma`, `--main-ma`, `--rail-default`) the board fails safe on the USB
+   rail and stays dim even with Molex power. `--auto notify` only reports updates (nothing in the Manager turns
+   automatic installs on), so gift panels need `--auto auto`.
    Pass `--blank-board` if the ESP32-S3 is unformatted / in ROM download mode (otherwise `provision.py` refuses to
    erase flash unless a pre-flash REPL backup succeeds). Pass `--dry-run` first to inspect the plan without touching
    the board.
@@ -160,7 +175,7 @@ release public key over USB with `firmware/tools/provision.py`:
 - PC updates: `host/src/lumitron_host/host_update.py` reads `<channel>/host.json`:
   - Windows (installed app): downloads the installer from
     `github.com/tjedwards/lumitron/releases/download/` only, checks size and sha256, and runs it silently
-    (per-user, no UAC) only after the user clicks *Install now* or *Install at next start*.
+    (per-user, no UAC) only after the user clicks *Update now* or *Install at next start*.
   - Linux, installed with `uv tool install`: after the user clicks *Update now*, runs `uv tool install --force`
     pinned to the release commit that the signed `host.json` names (`linux.commit`, set by `release.py sign
     --commit "$GITHUB_SHA"`), checks the new environment reports the version, then restarts the systemd unit.

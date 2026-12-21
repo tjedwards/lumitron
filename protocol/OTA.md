@@ -50,8 +50,9 @@ Rules:
   `devices.DEVICE_JSON` is already absolute.
 - Slot file names: `^[a-z0-9_]{1,40}\.(mpy|py|json)$`, flat (no directories). The names in `RESERVED`
   (`tools/ota_manifest.py`: the frozen files, `slot.json`, `manifest.json`, per-device files) are refused.
-- Budget: one slot is ~225 KB on flash today (`tools/bundle.py --size`: 25 modules, block-rounded). Two slots plus
-  the frozen layer use ~23% of the 2 MiB filesystem. `bundle.py` keeps one bundle under 30%.
+- Budget: one slot is ~480 KB on flash (`tools/bundle.py --size`, 0.5.1-beta.9: 46 files, block-rounded, 23.4% of
+  the 2 MiB filesystem), so two slots plus the frozen layer use about half of it. `bundle.py` keeps one bundle under
+  30%.
 
 ## 3. `slot.json`
 
@@ -292,7 +293,7 @@ shipped it.
   night, the daily check also runs (check only) when the PC companion reports `away: true` with Wi-Fi up: at most
   one such attempt a day, and none once a check (scheduled or manual) has succeeded that day. It also refreshes a
   stale `available` (a held or `bad` version), so a newer fix is still found. It is tracked apart from the night
-  window, so a failed check in one never skips the other. With `notify` (the default provisioned for gifts)
+  window, so a failed check in one never skips the other. With `notify`
   it checks and reports `available` so the PC companion can notify the user, and never installs automatically. With
   `off` nothing runs automatically.
 - **Away auto-install** (`auto_update` = `auto`): installs when on `main` power **and** the PC companion reports
@@ -519,8 +520,8 @@ new layout has booted; until then a module dropped from a later release could st
 - Roadmap section 5 (`/staging`, `/prev`, `/TRIAL`, file moves in `boot.py`) is replaced by the slots (section 0).
 - "Frozen boot.py" is three files (section 5.1), for the raw-REPL reason, ~390 lines (~260 non-blank, non-comment) rather than ~50.
 - The status LED `updating` is solid, not a distinct "colour while downloading" pattern per step.
-- `auto_update` and `channel` live in `device.json` as section 0 says, and the manager sets them with
-  `update settings` (roadmap section 5 item 7).
+- `auto_update` and `channel` live in `device.json` as section 0 says; provisioning sets both, and the Manager sets
+  `channel` with `update settings` (roadmap section 5 item 7). Gift panels are provisioned with `auto`.
 - Committed-slot crash loops re-enter probation (section 5.3), so a slot that breaks later (e.g. a corrupt `.mpy`)
   also rolls back. Not in the roadmap.
 - `bad_versions` is `slot.json` `bad`; manual install may retry a bad version.

@@ -32,7 +32,7 @@
 <section id="panel">
 <h2>The panel</h2>
 <p>The panel is built into your PC and gets its power from it. It plays its animated scenes (forest, desert,
-fire, aquarium, a big clock and more) by itself, with or without the app.</p>
+fire, aquarium and more, with a clock on top if you like) by itself, with or without the app.</p>
 <p>It has two power sources: the PC's power supply (a Molex cable) for full brightness while the PC is on, and a
 USB header on the motherboard. Most motherboards keep USB power on while the PC is asleep or shut down (but
 still plugged in and switched on at the wall), so the panel keeps going in a dimmer low-power mode then.</p>
@@ -78,7 +78,8 @@ firewall</i> → tick Lumitron under <i>Private</i>.</p>
 <ol>
   <li><b>USB:</b> the panel's USB lead goes on a spare <b>USB 2.0 header</b> on the motherboard (a 9-pin header,
     usually labelled <i>USB</i> or <i>F_USB</i>; your motherboard manual shows where). It runs the panel's
-    controller and is how the app talks to it, even without Wi-Fi. A header is best: it's inside the case, and it
+    controller, and it's how the app sets up the panel's Wi-Fi and gets it going again if Wi-Fi stops working. (Everyday
+    control goes over your home network.) A header is best: it's inside the case, and it
     keeps the panel going in low-power mode while the PC is off. (A USB port on the PC also works, with a 9-pin to
     USB-A adapter, but it's often switched off with the PC.)</li>
   <li><b>Molex power:</b> a 4-pin Molex plug from the PC's power supply goes on the panel's power lead. It powers
@@ -95,10 +96,11 @@ itself. Without the USB lead it stays dark: the Molex cable doesn't power the co
     Lumitron icon in the taskbar tray, then <b>Pair over USB…</b> in the yellow bar at the top of the window.)</li>
   <li>Pick the port marked <i>Lumitron</i> and click <b>Connect</b>. The panel's lights pause while it's being set
     up.</li>
-  <li>Already on your Wi-Fi? Leave <b>Keep the panel's Wi-Fi</b> on. Otherwise turn it off, pick your home network
-    and type its password. Only <b>2.4 GHz</b> networks work; most home routers offer one.</li>
-  <li>Check the <b>Timezone</b> (hours from UTC in standard time, e.g. <code>-5</code>) and <b>US daylight
-    saving</b>, so the clock shows your local time.</li>
+  <li>If the app has already found the panel on your network, <b>Keep the panel's Wi-Fi</b> is on: leave it.
+    Otherwise pick your home network and type its password. Only <b>2.4 GHz</b> networks work; most home routers offer one.</li>
+  <li>Check the <b>Timezone</b> and <b>US daylight saving</b>, so the clock shows your local time. They're filled in
+    from your PC; the timezone is hours from UTC in standard time (Eastern <code>-5</code>, Central <code>-6</code>,
+    Mountain <code>-7</code>, Pacific <code>-8</code>).</li>
   <li>Click <b>Save and restart panel</b>. The panel goes dark for a few seconds; the window says <b>Done</b> when
     the app has found it on the network.</li>
 </ol>
@@ -119,15 +121,17 @@ open the app, right-click it for the menu.</p>
 <p>In <b>Settings</b>, choose what the panel does while the PC is locked or idle: nothing, dim, or go dark.</p>
 
 <h3>Mirror your screen</h3>
-<p>Pick a <b>Hot corner</b> in the tray menu. Push the mouse into that corner to show the Lumitron button:
-click it to open the app, right-click it to start or stop mirroring part of your screen onto the panel. While
-choosing, the mouse wheel sizes the box, a left-click keeps a still picture, a right-click keeps it live, and
-<b>Esc</b> cancels.</p>
+<p>Open Lumitron, click the <b>Screen mirror</b> scene, then <b>Start</b>, and choose the part of the screen to show:
+the mouse wheel sizes the box, a left-click keeps a still picture, a right-click keeps it live, and <b>Esc</b>
+cancels. On Windows it mirrors your main monitor.</p>
+<p>Shortcut: pick a <b>Hot corner</b> in the tray menu. Pushing the mouse into that corner shows the Lumitron button
+(click it to open the app, right-click it to start or stop mirroring). Parking the mouse there also dims your
+monitor and keeps the PC awake until you move away.</p>
 
 <h3>Pictures from friends</h3>
 <p>A Lumitron picture is a link or a code. Open the link to preview it, then press <b>Send to Lumitron</b>. Got
-just the code? Copy it, then choose <b>Paste image</b> from the tray menu. <b>Save image</b> keeps what the panel
-shows so you can share it back.</p>
+just the code? Copy it, then choose <b>Paste image</b> from the tray menu, or paste it into <b>Share code</b> in
+the app. While you mirror your screen, <b>Save image</b> keeps what the panel shows as a picture.</p>
 </section>
 
 <section id="updates">
@@ -139,8 +143,8 @@ shows so you can share it back.</p>
     power…</b> and keep the PC on and awake until the panel lights up again.</li>
   <li>If an update ever fails, the panel undoes it by itself and keeps running the previous version (2 magenta
     blinks on the status light). It skips that version and picks up the next one with a fix.</li>
-  <li><b>The app</b> checks once a day and asks first: <b>Install now</b> (it closes and reopens in a few seconds)
-    or <b>Install at next start</b>. It never installs anything without your click.</li>
+  <li><b>The app</b> checks once a day and asks first: <b>Update now</b> (it closes and reopens in a few seconds)
+    or <b>Install at next start</b> (<b>At next start</b> in Settings). It never installs anything without your click.</li>
   <li>Updates only come from this project's GitHub releases and are signature-checked before they run.</li>
 </ul>
 </section>
@@ -156,6 +160,11 @@ shows so you can share it back.</p>
   <li><b>Clock shows no time:</b> the panel isn't on Wi-Fi yet; see <a href="#connect">Connect the panel</a>.</li>
   <li><b>Panel dim and never updates:</b> its Molex power cable isn't connected; see
     <a href="#connect">Connect the panel</a>.</li>
+  <li><b>Panel acting up after an update:</b> Settings → <b>Set up panel over USB…</b> → <b>Connect</b> →
+    <b>Roll back to the previous firmware</b>. Automatic updates then pause until you click <b>Update now</b>.</li>
+  <li><b>Panel still dark or frozen after Restart panel:</b> shut the PC down, switch it off at the wall (or the
+    power supply's switch) for 10 seconds, then start it again. Restarting Windows isn't enough: the panel keeps its
+    USB power through a restart.</li>
   <li><b>Panel dark while the PC is off:</b> the motherboard switches USB power off when the PC shuts down (some
     have a BIOS setting for this, often called <i>ErP</i>). The panel comes back when the PC starts.</li>
 </ul>
@@ -173,7 +182,7 @@ the panel just accepted a change from the app.</p>
   <tr><td><span class="dot" data-c="off"></span></td><td>Off</td><td>Normal for a few seconds while the panel starts or restarts. Off for more than a minute: restart the panel</td></tr>
   <tr><td><span class="dot" data-c="orange"></span></td><td>2 orange blinks</td><td>No Wi-Fi</td></tr>
   <tr><td><span class="dot" data-c="yellow"></span></td><td>1 yellow blink</td><td>Doesn't know the time yet</td></tr>
-  <tr><td><span class="dot" data-c="amber"></span></td><td>3 amber blinks</td><td>Low-power mode while the PC sleeps or shuts down</td></tr>
+  <tr><td><span class="dot" data-c="amber"></span></td><td>3 amber blinks</td><td>Low-power mode: the PC is asleep or off, or the Molex power cable isn't connected</td></tr>
   <tr><td><span class="dot" data-c="magenta"></span></td><td>2 magenta blinks</td><td>An update didn't work and was undone; it keeps running the previous version</td></tr>
   <tr><td><span class="dot" data-c="violet"></span></td><td>3 violet blinks</td><td>An update needs a USB reinstall: tell whoever gave you the panel</td></tr>
   <tr><td><span class="dot" data-c="white"></span></td><td>1 white blink</td><td>Starting up</td></tr>
@@ -182,8 +191,8 @@ the panel just accepted a change from the app.</p>
 
 <details>
 <summary>Uninstall</summary>
-<p>Settings → Apps → Installed apps → Lumitron → Uninstall. Your settings stay in <code>%APPDATA%\Lumitron</code>;
-delete that folder too if you want them gone. The panel keeps playing its scenes without the app.</p>
+<p>Settings → Apps → Installed apps → Lumitron → Uninstall. Your settings stay in <code>%APPDATA%\Lumitron</code> and
+<code>%LOCALAPPDATA%\Lumitron</code>; delete those folders too if you want them gone. The panel keeps playing its scenes without the app.</p>
 </details>
 
 <p>Still stuck? Ask whoever gave you the panel.</p>
