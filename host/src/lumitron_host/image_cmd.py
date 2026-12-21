@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .share_cmd import _notify
+from . import share_cmd
 
 
 def _call(cfg: Any, method: str, path: str, header_val: str, payload: dict[str, Any] | None = None,
@@ -49,7 +49,7 @@ def open_file(cfg: Any, file_arg: str, *, notify: bool = False) -> int:
         msg = "Lumitron daemon is not running."
         print(msg, file=sys.stderr)
         if notify:
-            _notify("Lumitron", msg)
+            share_cmd._notify("Lumitron", msg)
         return 1
     code, body = res
     if code != 200:

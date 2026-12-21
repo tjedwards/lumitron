@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from lumitron_host import share_cmd
+from lumitron_host import image_cmd, oslayer, share_cmd
 from lumitron_host import sharecode as sc
 from lumitron_host.cli import build_parser
 from lumitron_host.lumitron_client import Pong
@@ -92,8 +93,26 @@ class Cli(unittest.TestCase):
         self.assertEqual(a.code, ["abc", "def"])
         a = p.parse_args(["share", "open", "--", "lumitron://p/-abc"])   # data may start with '-'
         self.assertEqual(a.uri, "lumitron://p/-abc")
+        a = p.parse_args(["share", "open", "--", "lumitron://p/abc"])
+        self.assertEqual((a.share_cmd, a.uri), ("open", "lumitron://p/abc"))
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             p.parse_args(["share", "encode", "x.png", "--size", "99x2"])
+
+    def test_windows_installer_registers_double_dash_handler(self):
+        iss = Path(__file__).resolve().parents[1] / "packaging" / "windows" / "lumitron.iss"
+        self.assertIn('"{app}\\Lumitron.exe"" share open -- ""%1"""', iss.read_text(encoding="utf-8"))
+
+    def test_open_runs_notify_on_success_and_failure(self):
+        p = build_parser()
+        args = p.parse_args(["share", "open", "--", "lumitron://p/-abc"])
+        for ok, msg, want_rc in ((True, "Showing a 21x32 picture on the panel.", 0),
+                                 (False, "No Lumitron panel found on the LAN.", 1)):
+            with mock.patch("lumitron_host.share_cmd.send_text", new=mock.AsyncMock(return_value=(ok, msg))), \
+                    mock.patch("lumitron_host.share_cmd._notify") as notify, \
+                    mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                rc = share_cmd.run(None, args)
+            self.assertEqual(rc, want_rc)
+            notify.assert_called_once_with("Lumitron", msg)
 
     @unittest.skipIf(sys.platform == "win32", "XDG .desktop handler (Linux); POSIX paths")
     def test_handler_entry(self):
@@ -117,6 +136,101 @@ class Cli(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("Not a valid share code", msg)
         d.assert_not_called()
+
+
+class NotifyRouting(unittest.TestCase):
+    def _fake_windows_layer(self, notify_rv=True, notify_exc=None, prepare_exc=None):
+        notifier = mock.Mock()
+        if notify_exc is not None:
+            notifier.notify = mock.AsyncMock(side_effect=notify_exc)
+        else:
+            notifier.notify = mock.AsyncMock(return_value=notify_rv)
+        layer = mock.Mock()
+        layer.name = "windows"
+        layer.prepare_app = mock.Mock(side_effect=prepare_exc)
+        layer.notifier = mock.Mock(return_value=notifier)
+        return layer, notifier
+
+    def test_linux_uses_notify_send(self):
+        layer = mock.Mock()
+        layer.name = "linux"
+        with mock.patch.object(oslayer, "current", return_value=layer), \
+                mock.patch("shutil.which", return_value="/usr/bin/notify-send"), \
+                mock.patch("subprocess.run") as run_mock:
+            share_cmd._notify("Lumitron", "Showing picture")
+        run_mock.assert_called_once_with(
+            ["/usr/bin/notify-send", "--app-name=Lumitron", "--", "Lumitron", "Showing picture"],
+            check=False,
+            timeout=5,
+        )
+        layer.notifier.assert_not_called()
+
+    def test_linux_missing_or_failing_notify_send_never_raises(self):
+        layer = mock.Mock()
+        layer.name = "linux"
+        with mock.patch.object(oslayer, "current", return_value=layer), \
+                mock.patch("shutil.which", return_value=None), \
+                mock.patch("subprocess.run") as run_mock:
+            share_cmd._notify("Lumitron", "Hello")
+        run_mock.assert_not_called()
+        for exc in (OSError("boom"), subprocess.TimeoutExpired("notify-send", 5)):
+            with mock.patch.object(oslayer, "current", return_value=layer), \
+                    mock.patch("shutil.which", return_value="/usr/bin/notify-send"), \
+                    mock.patch("subprocess.run", side_effect=exc):
+                share_cmd._notify("Lumitron", "Hello")
+
+    def test_windows_prepares_layer_and_calls_oslayer_notifier(self):
+        layer, notifier = self._fake_windows_layer()
+        with mock.patch.object(oslayer, "current", return_value=layer), \
+                mock.patch("subprocess.run") as run_mock:
+            share_cmd._notify("Lumitron", "Showing picture")
+        layer.prepare_app.assert_called_once_with()
+        layer.notifier.assert_called_once_with()
+        notifier.notify.assert_awaited_once_with("Lumitron", "Showing picture")
+        run_mock.assert_not_called()
+
+    def test_windows_notify_never_raises_when_unavailable(self):
+        layer, notifier = self._fake_windows_layer(prepare_exc=RuntimeError("no reg"))
+        with mock.patch.object(oslayer, "current", return_value=layer):
+            share_cmd._notify("Lumitron", "Still tries toast")
+        notifier.notify.assert_awaited_once_with("Lumitron", "Still tries toast")
+
+        for kwargs in ({"notify_rv": False}, {"notify_exc": RuntimeError("no winrt")}):
+            layer, _ = self._fake_windows_layer(**kwargs)
+            with mock.patch.object(oslayer, "current", return_value=layer):
+                share_cmd._notify("Lumitron", "Unavailable")
+
+        broken_layer = mock.Mock()
+        broken_layer.name = "windows"
+        broken_layer.prepare_app = mock.Mock()
+        broken_layer.notifier = mock.Mock(side_effect=RuntimeError("broken"))
+        with mock.patch.object(oslayer, "current", return_value=broken_layer):
+            share_cmd._notify("Lumitron", "Broken notifier")
+
+        with mock.patch.object(oslayer, "current", side_effect=RuntimeError("broken layer")):
+            share_cmd._notify("Lumitron", "Broken layer")
+
+    def test_windows_notify_works_when_event_loop_is_running(self):
+        layer, notifier = self._fake_windows_layer()
+
+        async def run_in_loop():
+            share_cmd._notify("Lumitron", "From async caller")
+
+        with mock.patch.object(oslayer, "current", return_value=layer):
+            asyncio.run(run_in_loop())
+        layer.prepare_app.assert_called_once_with()
+        notifier.notify.assert_awaited_once_with("Lumitron", "From async caller")
+
+    def test_image_open_daemon_down_routes_through_windows_notifier(self):
+        layer, notifier = self._fake_windows_layer()
+        with mock.patch.object(oslayer, "current", return_value=layer), \
+                mock.patch("lumitron_host.image_cmd._call", return_value=None), \
+                mock.patch("sys.stderr"):
+            rc = image_cmd.open_file(None, "pic.png", notify=True)
+            rc_quiet = image_cmd.open_file(None, "pic.png", notify=False)
+        self.assertEqual((rc, rc_quiet), (1, 1))
+        layer.prepare_app.assert_called_once_with()
+        notifier.notify.assert_awaited_once_with("Lumitron", "Lumitron daemon is not running.")
 
 
 if __name__ == "__main__":

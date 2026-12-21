@@ -74,7 +74,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Classes\lumitron"; ValueType: string; ValueName: ""; ValueData: "URL:Lumitron share link"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\lumitron"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\lumitron\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\Lumitron.exe"",0"
-Root: HKCU; Subkey: "Software\Classes\lumitron\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Lumitron.exe"" share open ""%1"""
+Root: HKCU; Subkey: "Software\Classes\lumitron\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Lumitron.exe"" share open -- ""%1"""
 ; Written by the app at start (toast attribution); removed with it.
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Lumitron.App"; Flags: uninsdeletekey dontcreatekey
 ; Open with -> Lumitron for .png (per-user; never becomes the default .png handler; never deletes .png or OpenWithProgids)
