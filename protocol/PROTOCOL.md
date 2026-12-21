@@ -44,8 +44,9 @@ A change to the wire lands in one commit with PROTOCOL.md, the fixtures and both
 | 5005 | UDP, text | mouse stream for the `mouse` scene | scene (`lumitron_mouse.py`) |
 | 5006 | UDP, binary | screen mirror for the `screen` scene | scene (`demo_screenshot.py`) |
 | 5009 | UDP, text | system telemetry for the `lava` scene | scene (`lumitron_telemetry.py`) |
+| 5010 | UDP, text | audio stream for the `aurora` scene | scene (`lumitron_audiolink.py`) |
 
-Ports 5005, 5006, and 5009 are open only while their scene runs.
+Ports 5005, 5006, 5009, and 5010 are open only while their scene runs.
 
 ### Auth
 
@@ -294,7 +295,40 @@ Privacy: the host sends only aggregate system numbers, unicast to the paired pan
 active. Users can opt out on the PC via `[telemetry] enabled = false` in `config.toml`, or on the panel via the
 scene's "React to PC" option.
 
-## 9. Not covered yet
+## 9. Audio stream (UDP 5010, `aurora` scene; "audio stream v1")
+
+```
+PC    -> panel  A 1 <level> <flux> <b0> <b1> <b2> <b3> <b4> <b5> <b6> <b7>\n
+PC    -> panel  BPING\n
+panel -> PC     BPONG A 1\n
+```
+
+Single ASCII datagram, newline-terminated, at most 64 bytes, send-only on the host (no receive loop).
+
+- `1`: local audio stream version ("audio stream v1"; additive under `proto` 1 — packets with another version are
+  ignored, and old hosts simply never send so the aurora runs standalone).
+- All 10 values are integers `0..255` (the panel clamps out-of-range integers; any non-integer field or fewer than
+  12 fields causes the whole packet to be ignored; extra trailing fields are ignored for forward compatibility):
+  - `level`: overall loudness after the host's slow AGC (`0` = silence).
+  - `flux`: onset / beat strength (positive spectral flux, AGC'd); a drum hit gives a short spike.
+  - `b0..b7`: 8 log-spaced frequency bands (roughly 60–120, 120–250, 250–500, 500–1k, 1k–2k, 2k–3k, 3k–4.5k,
+    4.5k–7 kHz), each with its own slow AGC so quiet and loud material both read well (`b0` = bass).
+- Rate: the host sends at `hz` (default 30, configurable 5..40) while sound is present. Once output has been silent
+  (`level` = 0 after gating) for 2 s, the host drops to 2 Hz keepalives with all values 0, and returns to full rate
+  on sound.
+- Panel receiver: live while a packet arrived within the last 3000 ms (`LIVE_TIMEOUT_MS = 3000`); otherwise
+  standalone. Each frame drains up to 16 queued packets, keeping the newest `level`/`b0..b7` and the MAX `flux` seen
+  across the drained packets so 30 Hz onsets are not lost.
+- Example: `A 1 180 42 210 190 140 95 70 45 25 10\n`.
+
+No token, no `proto`: it is a best-effort stream (same rationale as the mouse and telemetry streams).
+
+Privacy: raw audio never leaves the PC process — only these 10 numbers are sent, unicast to the paired panel's IP,
+and capture runs only while `aurora` is the active scene, the PC link is enabled, and the session is unlocked /
+awake. Users can opt out on the PC via `[audio_link] enabled = false` in `config.toml`, or on the panel via the
+scene's "React to music" option.
+
+## 10. Not covered yet
 
 OTA updates (the feed, the manifest, slots, the `update` command and state keys) are specified in
 [`OTA.md`](OTA.md). The panel's `device.json` (profile, power, Wi-Fi, token, update settings) is described in `firmware/README.md`

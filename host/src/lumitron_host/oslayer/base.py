@@ -51,6 +51,7 @@ class Capabilities(NamedTuple):
     window_activate: bool = False  # raise an existing window by caption
     screen_capture: bool = False   # OsLayer.screen_capture() returns an adapter (Linux: screen_worker.py instead)
     telemetry: bool = False        # aggregate system stats (CPU, temp, net, mem) for the `lava` scene
+    audio_capture: bool = False    # loopback audio capture (mono PCM) for the `aurora` scene
 
 
 # --------------------------------------------------------------------------- power / session
@@ -198,6 +199,32 @@ class SystemTelemetry(ABC):
 
     def reset(self) -> None:
         """Drop any cached delta baseline so the next sample starts fresh."""
+
+
+# --------------------------------------------------------------------------- audio capture
+
+
+class AudioCapture(ABC):
+    """Blocking loopback audio capture (mono float32 PCM in [-1, 1]) for the ``aurora`` scene.
+
+    Called from the sender's background reader thread. ``read()`` returns an ``array('f')`` of mono
+    samples (empty if temporarily no data is ready) or ``None`` when the stream stops / hits EOF.
+    """
+
+    supported: bool = False
+    sample_rate: int = 16000
+
+    @abstractmethod
+    def start(self) -> None:
+        """Open the loopback stream (raises OSError/RuntimeError/NotImplementedError on failure)."""
+
+    @abstractmethod
+    def read(self, nframes: int = 512) -> Any:
+        """Read up to ``nframes`` mono float32 samples (``array('f')``), or ``None`` on EOF/stop."""
+
+    @abstractmethod
+    def stop(self) -> None:
+        """Stop capturing and release resources (idempotent)."""
 
 
 # --------------------------------------------------------------------------- desktop
@@ -437,3 +464,7 @@ class OsLayer(ABC):
     @abstractmethod
     def system_telemetry(self) -> SystemTelemetry:
         """Aggregate host telemetry sampler (CPU, temperature, network, RAM)."""
+
+    @abstractmethod
+    def audio_capture(self, sample_rate: int = 16000) -> AudioCapture:
+        """Loopback audio capturer (mono float32 PCM) for the ``aurora`` scene."""

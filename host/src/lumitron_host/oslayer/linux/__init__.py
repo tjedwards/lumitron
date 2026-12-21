@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..base import (
     AudioBackend,
+    AudioCapture,
     Autostart,
     BluetoothBackend,
     Capabilities,
@@ -57,7 +58,9 @@ class LinuxLayer(OsLayer):
         hot_corner=True,
         notifications=True,
         window_activate=True,
+        screen_capture=False,  # Linux captures in screen_worker.py
         telemetry=True,
+        audio_capture=True,
     )
 
     def __init__(self) -> None:
@@ -198,3 +201,8 @@ class LinuxLayer(OsLayer):
         from .telemetry import LinuxSystemTelemetry
 
         return LinuxSystemTelemetry()
+
+    def audio_capture(self, sample_rate: int = 16000) -> AudioCapture:
+        from .audio_capture import LinuxAudioCapture
+
+        return LinuxAudioCapture(sample_rate)

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..base import (
     AudioBackend,
+    AudioCapture,
     Autostart,
     Capabilities,
     DesktopDimmer,
@@ -86,6 +87,7 @@ class WindowsLayer(NullLayer):
         window_activate=True,
         screen_capture=True,
         telemetry=True,
+        audio_capture=True,
     )
 
     def __init__(self, window: MessageWindow | None = None) -> None:
@@ -297,3 +299,8 @@ class WindowsLayer(NullLayer):
         from .telemetry import WindowsSystemTelemetry
 
         return WindowsSystemTelemetry()
+
+    def audio_capture(self, sample_rate: int = 16000) -> AudioCapture:
+        from .audio_capture import WindowsAudioCapture
+
+        return WindowsAudioCapture(sample_rate)

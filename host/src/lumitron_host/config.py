@@ -188,6 +188,13 @@ class TelemetryConfig:
 
 
 @dataclass
+class AudioLinkConfig:
+    # Stream audio spectrum/onset features over UDP 5010 while the `aurora` scene runs
+    enabled: bool = True
+    hz: int = 30
+
+
+@dataclass
 class AppConfig:
     tv: TVConfig = field(default_factory=TVConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
@@ -198,6 +205,7 @@ class AppConfig:
     screen: ScreenConfig = field(default_factory=ScreenConfig)
     updates: UpdatesConfig = field(default_factory=UpdatesConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
+    audio_link: AudioLinkConfig = field(default_factory=AudioLinkConfig)
     config_path: Path = DEFAULT_CONFIG_PATH
     client_key_path: Path = DEFAULT_CLIENT_KEY_PATH
 
@@ -351,6 +359,20 @@ class AppConfig:
                 hz=max(0.5, min(5.0, parsed_hz)),
             )
 
+        if isinstance(raw.get("audio_link"), dict):
+            al = raw["audio_link"]
+            raw_hz = al.get("hz", cfg.audio_link.hz)
+            try:
+                parsed_hz = float(raw_hz)
+            except (TypeError, ValueError):
+                parsed_hz = float(cfg.audio_link.hz)
+            if not math.isfinite(parsed_hz):
+                parsed_hz = float(cfg.audio_link.hz)
+            cfg.audio_link = AudioLinkConfig(
+                enabled=bool(al.get("enabled", cfg.audio_link.enabled)),
+                hz=max(5, min(40, round(parsed_hz))),
+            )
+
         return cfg
 
     def render_toml(self) -> str:
@@ -481,6 +503,11 @@ channel = {json.dumps(self.updates.channel)}
 # Stream aggregate system stats (CPU, temperature, network, RAM) over UDP 5009 while the `lava` scene runs
 enabled = {b(self.telemetry.enabled)}
 hz = {self.telemetry.hz}
+
+[audio_link]
+# Stream audio spectrum/onset features over UDP 5010 while the `aurora` scene runs
+enabled = {b(self.audio_link.enabled)}
+hz = {self.audio_link.hz}
 """
 
     def save(self) -> None:

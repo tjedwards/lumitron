@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from .base import (
     ActionCallback,
     AudioBackend,
+    AudioCapture,
     Autostart,
     BluetoothBackend,
     Capabilities,
@@ -126,6 +127,22 @@ class NullSystemTelemetry(SystemTelemetry):
 
     def sample(self) -> TelemetrySample:
         return TelemetrySample()
+
+
+class NullAudioCapture(AudioCapture):
+    supported = False
+
+    def __init__(self, sample_rate: int = 16000) -> None:
+        self.sample_rate = int(sample_rate)
+
+    def start(self) -> None:
+        raise NotImplementedError("loopback audio capture is not supported on this OS")
+
+    def read(self, nframes: int = 512) -> Any:
+        return None
+
+    def stop(self) -> None:
+        pass
 
 
 class NullDimmer(DesktopDimmer):
@@ -317,5 +334,8 @@ class NullLayer(OsLayer):
 
     def system_telemetry(self) -> SystemTelemetry:
         return NullSystemTelemetry()
+
+    def audio_capture(self, sample_rate: int = 16000) -> AudioCapture:
+        return NullAudioCapture(sample_rate)
 
 

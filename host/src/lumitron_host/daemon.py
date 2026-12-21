@@ -27,6 +27,7 @@ from . import image_ops
 from .recent import RecentStore, clamp_keep, default_save_dir, is_valid_id
 from . import ui
 from .oslayer.base import DelayLock, DisplayStateEvents, IdleMonitor, KeepAwake, PowerEvents, ScreenLockMonitor
+from .audio_link import AudioLinkSender
 from .screen import ScreenMirror
 from .telemetry_udp import TelemetrySender
 from .displays import Capability, create_display
@@ -169,6 +170,7 @@ class LGC6Daemon:
         self.bt_mgr = self.os.bluetooth()
         self.mouse_tracker = self.os.pointer_tracker(cfg.mouse)
         self.telemetry_sender = TelemetrySender(self.os.system_telemetry(), cfg.telemetry)
+        self.audio_link_sender = AudioLinkSender(self.os.audio_capture(), cfg.audio_link)
         self.screen_mirror = ScreenMirror(
             cfg.screen,
             on_select_start=self._on_screen_select_start,
@@ -523,6 +525,8 @@ class LGC6Daemon:
         self.screen_mirror.set_paused(paused)
         if getattr(self, "telemetry_sender", None) is not None:
             self.telemetry_sender.set_paused(paused)
+        if getattr(self, "audio_link_sender", None) is not None:
+            self.audio_link_sender.set_paused(paused)
 
     async def _set_telemetry_streaming(self, want: bool) -> None:
         """Lumitron active scene entered / left a telemetry scene (e.g. ``lava``)."""
@@ -538,6 +542,27 @@ class LGC6Daemon:
             if not getattr(self, "_telemetry_unsupported_logged", False):
                 logger.info("System telemetry is not supported on %s; skipping", self.os.name)
                 self._telemetry_unsupported_logged = True
+            return
+        host = self.lumitron.host
+        if not host:
+            return
+        sender.set_paused(self.screen_locked or self.suspending)
+        await sender.start(host)
+
+    async def _set_audio_streaming(self, want: bool) -> None:
+        """Lumitron active scene entered / left an audio-link scene (e.g. ``aurora``)."""
+        sender = getattr(self, "audio_link_sender", None)
+        if sender is None:
+            return
+        if not want:
+            await sender.stop()
+            return
+        if not self.cfg.audio_link.enabled:
+            return
+        if not self.os.caps.audio_capture:
+            if not getattr(self, "_audio_link_unsupported_logged", False):
+                logger.info("Audio capture is not supported on %s; skipping", self.os.name)
+                self._audio_link_unsupported_logged = True
             return
         host = self.lumitron.host
         if not host:
@@ -1629,6 +1654,8 @@ class LGC6Daemon:
                     "mouse": self.mouse_tracker.get_state(),
                     "telemetry": (self.telemetry_sender.get_state()
                                   if getattr(self, "telemetry_sender", None) is not None else None),
+                    "audio_link": (self.audio_link_sender.get_state()
+                                   if getattr(self, "audio_link_sender", None) is not None else None),
                     "screen": {**self.screen_mirror.get_state(), "can_grab": self.can_grab_screen()},
                     "lumitron": self.lumitron.get_state(),
                     "updates": self._updates_summary(),
@@ -2441,6 +2468,7 @@ class LGC6Daemon:
         # Mouse streaming follows the `mouse` scene selection (the controller calls this on changes)
         self.lumitron.on_mouse_want = self._set_mouse_streaming
         self.lumitron.on_telemetry_want = self._set_telemetry_streaming
+        self.lumitron.on_audio_want = self._set_audio_streaming
         self.screen_mirror.scope = self._screen_scope
 
         # If a previous daemon died mid-selection, give Dim Inactive back
@@ -2486,6 +2514,8 @@ class LGC6Daemon:
         await self.mouse_tracker.stop()
         if getattr(self, "telemetry_sender", None) is not None:
             await self.telemetry_sender.stop()
+        if getattr(self, "audio_link_sender", None) is not None:
+            await self.audio_link_sender.stop()
         for task in list(getattr(self, "_reveal_tasks", ())):
             task.cancel()
         image_ops.stop_clipboard_helper()
