@@ -28,6 +28,7 @@ from .recent import RecentStore, clamp_keep, default_save_dir, is_valid_id
 from . import ui
 from .oslayer.base import DelayLock, DisplayStateEvents, IdleMonitor, KeepAwake, PowerEvents, ScreenLockMonitor
 from .audio_link import AudioLinkSender
+from .marquee_link import MarqueeLinkSender
 from .screen import ScreenMirror
 from .telemetry_udp import TelemetrySender
 from .displays import Capability, create_display
@@ -171,6 +172,11 @@ class LGC6Daemon:
         self.mouse_tracker = self.os.pointer_tracker(cfg.mouse)
         self.telemetry_sender = TelemetrySender(self.os.system_telemetry(), cfg.telemetry)
         self.audio_link_sender = AudioLinkSender(self.os.audio_capture(), cfg.audio_link)
+        self.marquee_link_sender = MarqueeLinkSender(
+            cfg=cfg.marquee,
+            get_params=self._marquee_params,
+            get_scene_seq=self._marquee_scene_seq,
+        )
         self.screen_mirror = ScreenMirror(
             cfg.screen,
             on_select_start=self._on_screen_select_start,
@@ -527,6 +533,25 @@ class LGC6Daemon:
             self.telemetry_sender.set_paused(paused)
         if getattr(self, "audio_link_sender", None) is not None:
             self.audio_link_sender.set_paused(paused)
+        if getattr(self, "marquee_link_sender", None) is not None:
+            self.marquee_link_sender.set_paused(paused)
+
+    def _marquee_params(self) -> dict[str, Any]:
+        lum = getattr(self, "lumitron", None)
+        if lum is None:
+            return {}
+        settings = lum.file.settings if isinstance(lum.file.settings, dict) else {}
+        scenes = settings.get("scenes")
+        entry = scenes.get("marquee") if isinstance(scenes, dict) else None
+        params = entry.get("params") if isinstance(entry, dict) else None
+        return dict(params) if isinstance(params, dict) else {}
+
+    def _marquee_scene_seq(self) -> int | None:
+        lum = getattr(self, "lumitron", None)
+        if lum is None or not isinstance(lum.panel, dict):
+            return None
+        seq = lum.panel.get("scene_seq")
+        return seq if isinstance(seq, int) else None
 
     async def _set_telemetry_streaming(self, want: bool) -> None:
         """Lumitron active scene entered / left a telemetry scene (e.g. ``lava``)."""
@@ -563,6 +588,22 @@ class LGC6Daemon:
             if not getattr(self, "_audio_link_unsupported_logged", False):
                 logger.info("Audio capture is not supported on %s; skipping", self.os.name)
                 self._audio_link_unsupported_logged = True
+            return
+        host = self.lumitron.host
+        if not host:
+            return
+        sender.set_paused(self.screen_locked or self.suspending)
+        await sender.start(host)
+
+    async def _set_marquee_streaming(self, want: bool) -> None:
+        """Lumitron active scene entered / left a marquee scene (e.g. ``marquee``)."""
+        sender = getattr(self, "marquee_link_sender", None)
+        if sender is None:
+            return
+        if not want:
+            await sender.stop()
+            return
+        if not self.cfg.marquee.enabled:
             return
         host = self.lumitron.host
         if not host:
@@ -1656,6 +1697,8 @@ class LGC6Daemon:
                                   if getattr(self, "telemetry_sender", None) is not None else None),
                     "audio_link": (self.audio_link_sender.get_state()
                                    if getattr(self, "audio_link_sender", None) is not None else None),
+                    "marquee": (self.marquee_link_sender.get_state()
+                                if getattr(self, "marquee_link_sender", None) is not None else None),
                     "screen": {**self.screen_mirror.get_state(), "can_grab": self.can_grab_screen()},
                     "lumitron": self.lumitron.get_state(),
                     "updates": self._updates_summary(),
@@ -1814,6 +1857,8 @@ class LGC6Daemon:
                     **b.get_state(),
                     "host_update": hs.status() if hs is not None else _HOST_UPDATES_OFF,
                     "ui_focus": dict(focus),
+                    "marquee": (self.marquee_link_sender.get_state()
+                                if getattr(self, "marquee_link_sender", None) is not None else None),
                 }
             if path == "/lumitron/health":  # Settings > Panel health: temperature / memory history, restart counts
                 return 200, b.get_health()
@@ -1837,7 +1882,10 @@ class LGC6Daemon:
             if path == "/lumitron/images/copy":
                 return await self.copy_recent_image(data)
             if path == "/lumitron/settings":
-                return await b.settings_put(data)
+                code, body = await b.settings_put(data)
+                if code == 200 and getattr(self, "marquee_link_sender", None) is not None:
+                    self.marquee_link_sender.notify()
+                return code, body
             if path == "/lumitron/overlay/clock":
                 return await b.clock_put(data)
             if path == "/lumitron/share":  # a share code (protocol/SHARECODE.md) -> show_picture
@@ -2469,6 +2517,7 @@ class LGC6Daemon:
         self.lumitron.on_mouse_want = self._set_mouse_streaming
         self.lumitron.on_telemetry_want = self._set_telemetry_streaming
         self.lumitron.on_audio_want = self._set_audio_streaming
+        self.lumitron.on_marquee_want = self._set_marquee_streaming
         self.screen_mirror.scope = self._screen_scope
 
         # If a previous daemon died mid-selection, give Dim Inactive back
@@ -2516,6 +2565,8 @@ class LGC6Daemon:
             await self.telemetry_sender.stop()
         if getattr(self, "audio_link_sender", None) is not None:
             await self.audio_link_sender.stop()
+        if getattr(self, "marquee_link_sender", None) is not None:
+            await self.marquee_link_sender.stop()
         for task in list(getattr(self, "_reveal_tasks", ())):
             task.cancel()
         image_ops.stop_clipboard_helper()

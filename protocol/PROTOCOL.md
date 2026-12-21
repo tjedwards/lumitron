@@ -45,8 +45,9 @@ A change to the wire lands in one commit with PROTOCOL.md, the fixtures and both
 | 5006 | UDP, binary | screen mirror for the `screen` scene | scene (`demo_screenshot.py`) |
 | 5009 | UDP, text | system telemetry for the `lava` scene | scene (`lumitron_telemetry.py`) |
 | 5010 | UDP, text | audio stream for the `aurora` scene | scene (`lumitron_audiolink.py`) |
+| 5011 | UDP, text | marquee feed stream for the `marquee` scene | scene (`lumitron_marquee_link.py`) |
 
-Ports 5005, 5006, 5009, and 5010 are open only while their scene runs.
+Ports 5005, 5006, 5009, 5010, and 5011 are open only while their scene runs.
 
 ### Auth
 
@@ -180,7 +181,7 @@ after 5 s.
 
 | header | body | reply |
 |---|---|---|
-| `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc, options?}, ...]}`; `kind` = ambient / clock / live; optional `options` lists per-scene option descriptors (`key`, `label`, `type`: `choice`/`number`/`bool`/`color`, `default`, and optional `nullable`, `show_if`, `choices`, or `min`/`max`/`step`/`unit`) |
+| `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc, options?}, ...]}`; `kind` = ambient / clock / live; optional `options` lists per-scene option descriptors (`key`, `label`, `type`: `choice`/`number`/`bool`/`color`/`text`, `default`, and optional `group`, `nullable`, `show_if`, `choices`, `min`/`max`/`step`/`unit`, or `max_len`/`placeholder` for `text`). `show_if` may be a key/array of keys (all truthy) or an object `{key: value \| [values]}` (shown while each option equals one of the values); `group` draws a sub-header when it changes. These fields are additive under `proto` 1. |
 | `{"cmd": "check_config", "len": N}` | N bytes of JSON | `{"ok": true}` or `{"ok": false, "error": "invalid config: ..."}`; validation only, nothing written |
 | `{"cmd": "put_config", "len": N}` | N bytes of JSON | `{"ok": true, "hash": "<8 hex>"}`; written atomically (`.tmp` + rename), applied live |
 | `{"cmd": "show_picture", "fmt": 1, "len": N}` | N bytes: a picture (section 5.2) | `{"ok": true, "play_s": <lease s>}`, or `"picture is WxH, this panel is CxR"`, `"unknown fmt"`, `"bad length"`, ... |
@@ -328,7 +329,58 @@ and capture runs only while `aurora` is the active scene, the PC link is enabled
 awake. Users can opt out on the PC via `[audio_link] enabled = false` in `config.toml`, or on the panel via the
 scene's "React to music" option.
 
-## 10. Not covered yet
+## 10. Marquee stream (UDP 5011, `marquee` scene; "marquee stream v1")
+
+```
+PC    -> panel  BPING\n
+panel -> PC     BPONG Q 1\n
+PC    -> panel  Q 1 <set_id> <part> <parts>\n
+                <kind> <prio> <ttl_s> <text>\n      (0..N item lines)
+```
+
+Each datagram is ASCII, newline-terminated (`\n` after the header and after every item line), and at most **1200 bytes**.
+
+- `1`: local marquee stream version ("marquee stream v1"; additive under `proto` 1 — datagrams with another version
+  are ignored, and extra header fields are ignored for forward compatibility).
+- `set_id`: integer `1..65535`, a stable 16-bit hash of the item set content (changes whenever the set changes).
+- `part`: `0..parts-1`; `parts`: `1..8`.
+- **Clear**: `parts` = `0` (with `part` = `0` and no item lines) drops all feed items immediately.
+- Item line:
+  - `kind`: one lowercase ASCII letter (`w` weather now, `f` forecast, `a` alert with `prio` 9, `n` news, `i` other
+    info, `s` structured status not shown as text: space-separated `key=value` pairs
+    `icon=<token> temp=<int> unit=F|C hi=<int> lo=<int>`). Unknown kinds are ignored.
+  - `prio`: integer `0..9`.
+  - `ttl_s`: integer `1..86400`; items expire on the panel `ttl_s` after the last complete set that contained them.
+  - `text`: printable ASCII (`0x20..0x7E`), at most 160 bytes (longer is truncated by the panel); may contain `{token}`
+    icon markers (`{sun}`, `{moon}`, `{cloud}`, `{pcloud}`, `{rain}`, `{snow}`, `{storm}`, `{fog}`, `{wind}`, `{deg}`,
+    `{up}`, `{down}`, `{warn}`, `{news}`, `{heart}`, `{star}`, `{note}`, `{dot}`). Malformed item lines are skipped.
+- Assembly: the panel assembles parts of one `set_id`; a datagram with a different `set_id` starts a new pending set;
+  when all parts arrive it replaces the feed items (at most 32 items).
+- Rate: the host sends the full set on scene entry (`scene_seq` change), whenever content changes, and every 20 s,
+  pacing parts 20 ms apart.
+- Example datagram:
+  ```
+  Q 1 4242 0 1
+  s 0 7200 icon=pcloud temp=72 unit=F hi=78 lo=61
+  w 0 7200 {pcloud} 72{deg}F Partly cloudy, feels 70{deg}
+  f 0 7200 Tomorrow {rain} 64{deg}/55{deg} 70% rain
+  a 9 3600 {warn} Wind Advisory until 6:00 PM
+  n 0 21600 BBC: Example headline about something
+  ```
+
+No token, no `proto`: it is a best-effort stream (same rationale as ports 5005, 5009, and 5010). The panel answers
+`BPING` with `BPONG Q 1`. Port 5011 is open only while the `marquee` scene runs.
+
+Privacy: the panel never talks to the internet and never receives the user's raw `location` or `feed_url` (the host's
+push compiler strips both keys from `scenes.marquee.params` before pushing `lumitron.json`). On the PC, only the
+configured location string / resolved coordinates leave the machine (to Open-Meteo geocoding/forecast, zippopotam.us
+for 5-digit US ZIP fallback, and `api.weather.gov` for US alerts); news is fetched only from the chosen feed (official
+RSS, Hacker News Firebase API, up to four user `http`/`https` URLs in `feed_url`, or, for `local`, a Google News
+search for the resolved place name, so that name goes to `news.google.com`). Feeds are fetched only while `marquee` is the
+active scene (or within 10 min after it was) and the session is unlocked / awake. Users can opt out on the PC via
+`[marquee] enabled = false` in `config.toml`.
+
+## 11. Not covered yet
 
 OTA updates (the feed, the manifest, slots, the `update` command and state keys) are specified in
 [`OTA.md`](OTA.md). The panel's `device.json` (profile, power, Wi-Fi, token, update settings) is described in `firmware/README.md`

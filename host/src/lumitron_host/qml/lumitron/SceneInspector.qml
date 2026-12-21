@@ -16,14 +16,102 @@ Card {
     function hasParam(key) { return sceneParams[key] !== null && sceneParams[key] !== undefined; }
     function paramVal(opt) { return hasParam(opt.key) ? sceneParams[opt.key] : opt["default"]; }
     function hasAnyParam() { return Object.keys(sceneParams).length > 0; }
-    // An option with "show_if": [keys] shows only while every one of those options is on / non-null.
+    // An option with "show_if": [keys] shows only while every one of those options is on / non-null;
+    // "show_if": {key: value | [values]} shows only while each option's current value matches one of the values.
     function shown(opt) {
-        var keys = Array.isArray(opt.show_if) ? opt.show_if : (opt.show_if ? [opt.show_if] : []);
+        var cond = opt.show_if;
+        if (!cond) return true;
+        if (typeof cond === "object" && !Array.isArray(cond)) {
+            var ckeys = Object.keys(cond);
+            for (var j = 0; j < ckeys.length; j++) {
+                var ck = ckeys[j];
+                var depObj = sceneOptions.find((o) => o.key === ck);
+                if (!depObj) return false;
+                var cur = paramVal(depObj);
+                var wanted = Array.isArray(cond[ck]) ? cond[ck] : [cond[ck]];
+                var matched = false;
+                for (var m = 0; m < wanted.length; m++) {
+                    var w = wanted[m];
+                    if (typeof w === "boolean" ? Boolean(cur) === w : (cur === w || String(cur) === String(w))) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return false;
+            }
+            return true;
+        }
+        var keys = Array.isArray(cond) ? cond : [cond];
         for (var i = 0; i < keys.length; i++) {
             var dep = sceneOptions.find((o) => o.key === keys[i]);
             if (!dep || !Boolean(paramVal(dep))) return false;
         }
         return true;
+    }
+    function showGroupHeader(idx) {
+        var opt = sceneOptions[idx];
+        if (!opt || !opt.group) return false;
+        for (var i = idx - 1; i >= 0; i--) {
+            if (shown(sceneOptions[i])) {
+                return (sceneOptions[i].group || "") !== opt.group;
+            }
+        }
+        return true;
+    }
+    function fmtAge(ageS) {
+        if (ageS === null || ageS === undefined) return "";
+        var s = Math.max(0, Math.round(Number(ageS)));
+        if (s < 60) return "just now";
+        var mins = Math.round(s / 60);
+        if (mins < 60) return mins + " min ago";
+        var hrs = Math.round(mins / 60);
+        return hrs + " hr ago";
+    }
+    function marqueeStatusText() {
+        var mq = Store.marquee;
+        if (mq.config_enabled === false) return "Live feeds disabled in config.toml";
+        var feeds = Store.obj(mq.feeds);
+        var w = Store.obj(feeds.weather);
+        var a = Store.obj(feeds.alerts);
+        var n = Store.obj(feeds.news);
+        var parts = [];
+        if (w.enabled) {
+            if (w.status === "no_location") {
+                parts.push("Set a location to show weather");
+            } else if (w.status === "error") {
+                parts.push("Weather: " + (w.place ? w.place + " · " : "") + (w.error || "error"));
+            } else if (w.status === "ok") {
+                var wAge = fmtAge(w.age_s);
+                parts.push("Weather: " + (w.place || "ok") + (wAge ? " · updated " + wAge : ""));
+            } else if (w.status === "idle") {
+                parts.push("Weather: " + (w.place ? w.place + " · updating…" : "waiting for update"));
+            }
+        }
+        if (a.status === "ok" && Number(a.count) > 0) {
+            parts.push(a.count + (Number(a.count) === 1 ? " alert" : " alerts"));
+        }
+        if (n.enabled) {
+            var nLabel = String(n.source || "news").toUpperCase();
+            if (n.status === "error") {
+                parts.push(nLabel + ": " + (n.error || "error"));
+            } else if (n.status === "ok") {
+                var nAge = fmtAge(n.age_s);
+                parts.push(nLabel + ": " + n.count + " items" + (nAge && parts.length === 0 ? " · updated " + nAge : ""));
+            } else if (parts.length === 0) {
+                parts.push(nLabel + ": waiting for update");
+            }
+        }
+        return parts.length > 0 ? parts.join(" · ") : "Live feeds off";
+    }
+    function marqueeStatusColor() {
+        var mq = Store.marquee;
+        if (mq.config_enabled === false) return Theme.dim;
+        var feeds = Store.obj(mq.feeds);
+        var w = Store.obj(feeds.weather);
+        var n = Store.obj(feeds.news);
+        if (w.status === "error" || n.status === "error") return Theme.errText;
+        if (w.status === "ok" || n.status === "ok") return Theme.dim;
+        return Theme.faint;
     }
     function shortChoices(choices) {
         if (!Array.isArray(choices) || choices.length > 4) return false;
@@ -118,6 +206,20 @@ Card {
                     Layout.fillWidth: true
                 }
 
+                Rectangle {      // marquee: single-line live feed status
+                    visible: insp.entry.name === "marquee"
+                    Layout.fillWidth: true; implicitHeight: 28; radius: 6
+                    color: Theme.fill; border.color: Theme.line
+                    Text {
+                        anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        font.pixelSize: 11
+                        color: insp.marqueeStatusColor()
+                        text: insp.marqueeStatusText()
+                    }
+                }
+
                 Repeater {       // per-scene brightness / HDR, relative to the global level (panel: scene x global)
                     model: [{ "key": "brightness", "label": "Brightness" }, { "key": "hdr", "label": "HDR" }]
                     BrightnessSlider {
@@ -162,11 +264,64 @@ Card {
                     model: insp.sceneOptions
                     ColumnLayout {
                         id: optItem
+                        required property int index
                         required property var modelData
                         readonly property var opt: modelData
                         readonly property var curVal: insp.paramVal(opt)
                         visible: insp.shown(opt)
                         Layout.fillWidth: true; spacing: 6
+
+                        // group sub-header when an option's `group` differs from the previous visible option's
+                        Rectangle {
+                            visible: insp.showGroupHeader(optItem.index) && optItem.index > 0
+                            Layout.fillWidth: true; Layout.topMargin: 4
+                            height: 1; color: "#14FFFFFF"
+                        }
+                        Text {
+                            visible: insp.showGroupHeader(optItem.index)
+                            text: opt.group || ""
+                            color: Theme.accentText
+                            font { pixelSize: 11; weight: Font.DemiBold; letterSpacing: 0.4 }
+                        }
+
+                        // text: single-line field, committed on Enter / focus loss
+                        Text {
+                            visible: opt.type === "text"
+                            text: opt.label || opt.key; color: Theme.text
+                            font { pixelSize: 12; weight: Font.Medium }
+                            Layout.fillWidth: true
+                        }
+                        TextField {
+                            id: txtField
+                            visible: opt.type === "text"
+                            enabled: Store.editable
+                            Layout.fillWidth: true
+                            placeholderText: opt.placeholder || ""
+                            color: Theme.text; placeholderTextColor: Theme.faint
+                            font.pixelSize: 12
+                            selectByMouse: true
+                            maximumLength: opt.max_len !== undefined ? Number(opt.max_len) : 200
+                            background: Rectangle {
+                                radius: 6; color: Theme.fill
+                                border.color: txtField.activeFocus ? Theme.accentLine : Theme.line
+                            }
+                            function syncFromParam() {
+                                if (activeFocus) return;
+                                var v = optItem.curVal !== undefined && optItem.curVal !== null ? String(optItem.curVal) : "";
+                                if (text !== v) text = v;
+                            }
+                            function commit() {
+                                var cur = optItem.curVal !== undefined && optItem.curVal !== null ? String(optItem.curVal) : "";
+                                if (text !== cur) Store.setSceneParam(insp.entry.name, opt.key, text);
+                            }
+                            Component.onCompleted: syncFromParam()
+                            Connections {
+                                target: optItem
+                                function onCurValChanged() { txtField.syncFromParam(); }
+                            }
+                            onAccepted: { commit(); focus = false; }
+                            onActiveFocusChanged: if (!activeFocus) commit()
+                        }
 
                         // choice: segmented control for <=4 short items, wrapping pills otherwise
                         SectionLabel { visible: opt.type === "choice"; text: opt.label || opt.key }
