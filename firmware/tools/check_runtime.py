@@ -42,6 +42,8 @@ import demo_fire  # noqa: E402
 import demo_mouse  # noqa: E402
 import demo_lava  # noqa: E402
 import lumitron_telemetry  # noqa: E402
+import demo_aurora  # noqa: E402
+import lumitron_audiolink  # noqa: E402
 from lumitron_power import Power  # noqa: E402
 
 FAILS = []
@@ -1027,6 +1029,567 @@ def check_lava_udp():
     finally:
         s.close()
     check(freed, "lava UDP port %d freed after cancel" % port)
+
+
+class FakeAudio:
+    """Stands in for lumitron_audiolink.AudioReceiver: `script(now_ms)` returns (level, flux, bands) (or None) per poll."""
+
+    script = None
+    closed = 0
+
+    def __init__(self, port=0):
+        self.port = port
+        self.packets_received = 0
+        self.last_ms = None
+
+    def poll(self, now_ms=None):
+        fn = FakeAudio.script
+        s = fn(now_ms) if fn else None
+        if s is not None:
+            self.packets_received += 1
+            self.last_ms = now_ms
+        return s
+
+    def is_live(self, now_ms=None):
+        return self.last_ms is not None and now_ms - self.last_ms < lumitron_audiolink.LIVE_TIMEOUT_MS
+
+    def close(self):
+        FakeAudio.closed += 1
+
+
+def audio_script(level=200, bass=220, mids=140, highs=90, flux=None, until_ms=None, every_ms=33, start_ms=0):
+    """A PC streaming one packet per 33 ms frame (every_ms=500: 2 Hz keepalives), until `until_ms`. flux is a number
+    or fn(now_ms); band levels 0..255. Stateless: the same script can drive several runs."""
+    def fn(now_ms):
+        if now_ms < start_ms or (until_ms is not None and now_ms >= until_ms):
+            return None
+        if every_ms > 33 and now_ms % every_ms >= 33:
+            return None
+        f = flux(now_ms) if callable(flux) else (flux or 0)
+        b = (bass, bass, mids, mids, mids, mids, highs, highs)
+        return (level, f, tuple(int(max(0, min(255, v))) for v in b))
+    return fn
+
+
+def aurora_metrics(ctx):
+    """(sum of all fb bytes above the water + ridge, mean top row of the lit curtain over the lit columns)."""
+    fb = ctx.fb
+    cols, rows = ctx.cols, ctx.rows
+    tot = 0
+    tops = []
+    for x in range(cols):
+        top = -1
+        for y in range(rows):
+            o = (y * cols + x) * 3
+            v = fb[o] + fb[o + 1] + fb[o + 2]
+            if y >= 5:
+                tot += v
+                if v > 60:
+                    top = y
+        if top >= 0:
+            tops.append(top)
+    return tot, (sum(tops) / len(tops) if tops else 0.0)
+
+
+def run_aurora(profile, rail="main", frames=300, seed=7, params=None, script=None, hdr_rel=1.0, hook=None,
+               usb_ma=None):
+    saved_env = {k: os.environ.get(k) for k in MOUSE_ENV}
+    os.environ["LUMITRON_RAIL"] = rail
+    os.environ["LUMITRON_SEED"] = str(seed)
+    lumitron_run._NP = None
+    cfg = devices.get_device_config(profile)
+    power = Power(cfg)
+    if usb_ma:
+        power.usb_total_ma = float(usb_ma)
+    ctx = lumitron_run.make_ctx("check", demo_aurora.BRIGHTNESS, demo_aurora.FRAME_MS, params=params, cfg=cfg, power=power)
+    ctx.max_frames = frames
+    ctx.out.hdr_rel = hdr_rel
+    stats = {"over": 0.0, "max": 0.0, "sum": 0.0, "hdr_frames": 0, "hdr_peak": 0, "trips": 0, "live": [],
+             "peaks": [], "bright": [], "top": [], "hash": 2166136261, "corner": 0, "water": 0}
+    budget = power.led_budget_ma()
+    orig = ctx.out.present
+    orig_write = ctx.out.np.write
+
+    def write():
+        peak = max(ctx.out.nb)
+        if peak > ctx.out.lut[255]:
+            stats["hdr_frames"] += 1
+        stats["hdr_peak"] = max(stats["hdr_peak"], peak)
+        stats["peaks"].append(peak)
+        return orig_write()
+
+    ctx.out.np.write = write
+
+    def present(raw=False):
+        cols, rows = ctx.cols, ctx.rows
+        cw = 4 if cols > 16 else 2
+        fb = ctx.fb
+        for y in range(rows - cw, rows):
+            o = (y * cols + cols - cw) * 3
+            if any(fb[o:o + cw * 3]):
+                stats["corner"] += 1
+        b, t = aurora_metrics(ctx)
+        stats["bright"].append(b)
+        stats["top"].append(t)
+        r = orig(raw)
+        ma = ctx.out.led_ma
+        stats["over"] = max(stats["over"], ma - budget)
+        stats["max"] = max(stats["max"], ma)
+        stats["sum"] += ma
+        stats["hash"] = ((stats["hash"] ^ lumitron_run.frame_hash(ctx.out.nb)) * 16777619) & 0xFFFFFFFF
+        stats["live"].append(ctx.aurora()[2]["live"])
+        if hook:
+            hook(ctx)
+        return r
+
+    ctx.out.present = present
+    real = demo_aurora.lumitron_audiolink.AudioReceiver
+    demo_aurora.lumitron_audiolink.AudioReceiver = FakeAudio
+    FakeAudio.script = script
+    closed = FakeAudio.closed
+    try:
+        asyncio.run(demo_aurora.run(ctx))
+    except lumitron_run.StopRun:
+        pass
+    finally:
+        demo_aurora.lumitron_audiolink.AudioReceiver = real
+        FakeAudio.script = None
+        restore_env(saved_env)
+    stats["closed"] = FakeAudio.closed - closed
+    stats["avg"] = stats["sum"] / max(1, ctx.frame_no)
+    stats["trips"] = ctx.out.acl_trips
+    return stats, budget, ctx
+
+
+def check_aurora():
+    import scenes
+
+    entry = scenes.SCENES.get("aurora", {})
+    check(entry.get("module") == "demo_aurora" and entry.get("kind") == "ambient" and entry.get("hdr") is True
+          and entry.get("needs_pc") is False and abs(entry.get("max_brightness", 0) - demo_aurora.BRIGHTNESS) < 1e-9
+          and scenes.DEFAULT_SCENE != "aurora",
+          "aurora scene registered: ambient, HDR, needs no PC, max_brightness == module BRIGHTNESS (%.2f), not the default"
+          % demo_aurora.BRIGHTNESS)
+    names = list(scenes.SCENES)
+    check(names.index("aurora") == names.index("lava") + 1 and names.index("aurora") < names.index("screen")
+          and "aurora" in scenes.random_pool(),
+          "aurora sits with the ambient scenes (right after lava, before screen) and is in the random pool")
+
+    # --- options match the catalogue shape and the spec defaults; every value (and garbage) renders
+    opts = {o["key"]: o for o in entry["options"]}
+    check(list(opts) == ["palette", "pc_link", "reactivity", "activity", "reflection", "stars", "speed"],
+          "aurora options: palette, pc_link, reactivity, activity, reflection, stars, speed")
+    good = True
+    for o in entry["options"]:
+        good = good and isinstance(o.get("label"), str) and o["label"] and o["type"] in ("choice", "bool", "number")
+        if o["type"] == "choice":
+            vals = [c["value"] for c in o["choices"]]
+            good = good and o["default"] in vals and all(isinstance(c["label"], str) and c["label"] for c in o["choices"])
+        elif o["type"] == "number":
+            good = good and o["min"] <= o["default"] <= o["max"] and o["step"] > 0 and o.get("unit") == "x"
+        else:
+            good = good and isinstance(o["default"], bool)
+    check(good and opts["palette"]["default"] == "nordic" and opts["pc_link"]["default"] is True
+          and opts["reactivity"]["default"] == 1.0 and (opts["reactivity"]["min"], opts["reactivity"]["max"],
+                                                        opts["reactivity"]["step"]) == (0.3, 2.0, 0.1)
+          and opts["activity"]["default"] == "normal"
+          and [c["value"] for c in opts["activity"]["choices"]] == ["calm", "normal", "storm"]
+          and opts["reflection"]["default"] is True and opts["stars"]["default"] is True
+          and opts["speed"]["default"] == 1.0 and (opts["speed"]["min"], opts["speed"]["max"],
+                                                   opts["speed"]["step"]) == (0.1, 2.5, 0.05),
+          "aurora options: well-formed, with the documented defaults")
+    check([c["value"] for c in opts["palette"]["choices"]] == ["nordic", "solar_storm", "arctic", "emerald_gold", "cycle"]
+          and set(demo_aurora.PALETTE_NAMES) == {c["value"] for c in opts["palette"]["choices"]},
+          "aurora palettes in the scene file match the module")
+    ok = True
+    for o in entry["options"]:
+        values = [c["value"] for c in o["choices"]] if o["type"] == "choice" else (
+            [True, False] if o["type"] == "bool" else [o["min"], o["max"]])
+        values += ["bogus", None, -3, [1], float("nan")]
+        for v in values:
+            try:
+                st, _, _ = run_aurora("21x31", frames=24, params={o["key"]: v},
+                                      script=audio_script(flux=lambda n: 200 if (n // 33) % 5 == 0 else 0))
+                ok = ok and st["max"] > 0
+            except Exception as e:  # noqa: BLE001
+                ok = False
+                print("      option %s=%r raised %r" % (o["key"], v, e))
+    check(ok, "aurora options: every value (and garbage) renders; none raises")
+
+    # --- determinism under the seeded virtual clock, composition, receiver closed on exit
+    for profile in ("11x16", "21x31", "21x32"):
+        st1, _, ctx = run_aurora(profile, frames=400)
+        st2, _, _ = run_aurora(profile, frames=400)
+        st3, _, _ = run_aurora(profile, frames=400, seed=8)
+        check(st1["hash"] == st2["hash"] and st1["hash"] != st3["hash"] and st1["closed"] == 1,
+              "%s aurora deterministic per seed (%08x), receiver closed on exit" % (profile, st1["hash"]))
+        geo = ctx.aurora()[2]["geo"]
+        cols, rows = ctx.cols, ctx.rows
+        lit = sum(1 for i in range(cols * rows) if any(ctx.fb[i * 3:i * 3 + 3]))
+        ridge_dark = all(not any(ctx.fb[(y * cols + x) * 3:(y * cols + x) * 3 + 3])
+                         for x in range(cols) for y in range(geo.nr, geo.lo_y[x]))
+        check(0.12 * cols * rows < lit < 0.65 * cols * rows and ridge_dark,
+              "%s aurora: %d of %d pixels lit (lots of black), the ridge silhouette (%s rows) stays pitch black"
+              % (profile, lit, cols * rows, "/".join(str(h) for h in sorted(set(geo.ridge)))))
+    stress = audio_script(level=230, bass=250, mids=200, highs=200, flux=lambda n: 250 if (n // 33) % 4 == 0 else 0)
+    corner = 0
+    for profile in ("11x16", "21x31", "21x32"):
+        def force(ctx):
+            s = ctx.aurora()[2]
+            if ctx.frame_no == 5:
+                s["next_sub"] = 0.0
+                s["next_star"] = 0.0
+        for pr in ({}, {"activity": "storm", "palette": "solar_storm"}):
+            st, _, ctx = run_aurora(profile, frames=700, params=pr, script=stress, hook=force)
+            corner += st["corner"]
+    check(corner == 0, "aurora: the clock overlay corner stays dark on every profile, even in a loud substorm with a shooting star")
+
+    # --- current: every palette x activity on the USB rail inside the budget (ACL), main rail average reported
+    worst = 0.0
+    loud = audio_script(level=255, bass=255, mids=255, highs=255, flux=lambda n: 255 if (n // 33) % 3 == 0 else 0)
+
+    def force_sub(ctx):
+        if ctx.frame_no == 5:
+            ctx.aurora()[2]["next_sub"] = 0.0
+    for profile in ("21x31", "21x32", "11x16"):
+        for pal in demo_aurora.PALETTE_NAMES:
+            for act in ("calm", "storm"):
+                st, budget, _ = run_aurora(profile, rail="usb", frames=1500 if pal == "cycle" and profile == "21x31" and act == "storm" else 150,
+                                           params={"palette": pal, "activity": act, "reactivity": 2.0}, script=loud,
+                                           hook=force_sub)
+                worst = max(worst, st["over"])
+    check(worst <= 0.0, "aurora: all palettes x activities, loudest stream + substorm, on the USB rail stay within the LED budget (worst overshoot %.1f mA)" % worst)
+    sm, budget, _ = run_aurora("21x31", rail="main", frames=900)
+    sl, _, _ = run_aurora("21x31", rail="main", frames=400, script=loud, hook=force_sub)
+    check(sm["avg"] < 400 and sm["trips"] == 0 and sl["trips"] == 0,
+          "aurora on the main rail: ~%d mA avg standalone (max %d), %d mA avg in a loud substorm (max %d) of %d mA, no limiter"
+          % (sm["avg"], sm["max"], sl["avg"], sl["max"], budget))
+    su, budget, _ = run_aurora("21x31", rail="usb", frames=900)
+    print("      (usb rail: %d mA avg, %d max of %d mA LED budget, %d ACL trips)" % (su["avg"], su["max"], budget, su["trips"]))
+
+    # --- HDR: bounded peaks above the LUT, none standalone in the quiet first seconds, off at hdr_rel 0
+    quiet, _, ctx = run_aurora("21x31", frames=400)
+    lutw = ctx.out.lut[255]
+    pulse = audio_script(level=200, bass=200, mids=140, highs=60, flux=lambda n: 220 if (n // 33) % 12 == 0 else 20)
+    hp, _, _ = run_aurora("21x31", frames=400, script=pulse)
+    hq, _, _ = run_aurora("21x31", frames=400, script=pulse, hdr_rel=0.0)
+    stm, _, _ = run_aurora("21x31", frames=600, script=loud, hook=force_sub)
+    check(quiet["hdr_frames"] == 0 and quiet["hdr_peak"] <= lutw,
+          "aurora standalone: no HDR in the calm first seconds (peak PWM %d, LUT white %d)" % (quiet["hdr_peak"], lutw))
+    check(hp["hdr_frames"] > 20 and lutw < hp["hdr_peak"] <= 175,
+          "aurora onset crests are HDR and bounded (PWM %d, LUT white %d, %d frames)" % (hp["hdr_peak"], lutw, hp["hdr_frames"]))
+    check(stm["hdr_peak"] <= 190, "aurora HDR peak stays bounded even in a loud substorm (PWM %d)" % stm["hdr_peak"])
+    check(hq["hdr_peak"] <= lutw, "aurora HDR 0 stays at the LUT peak (+%d PWM)" % (hq["hdr_peak"] - lutw))
+
+    # --- PC link: bass / mids / highs / onsets, silence, pc_link off, going standalone
+    solo, _, _ = run_aurora("21x31", frames=600)
+    bass_only = audio_script(level=200, bass=240, mids=0, highs=0)
+    quiet_s = audio_script(level=0, bass=0, mids=0, highs=0, every_ms=500)
+    hi = run_aurora("21x31", frames=600, script=bass_only)[0]
+    check(sum(hi["bright"][-100:]) > 1.25 * sum(solo["bright"][-100:]) and sum(hi["top"][-100:]) > sum(solo["top"][-100:]) + 100 * 0.8,
+          "aurora loud bass raises curtain brightness (x%.2f) and height (+%.1f rows) over standalone"
+          % (sum(hi["bright"][-100:]) / sum(solo["bright"][-100:]), (sum(hi["top"][-100:]) - sum(solo["top"][-100:])) / 100.0))
+    sil = run_aurora("21x31", frames=600, script=quiet_s)[0]
+    check(sil["hash"] == solo["hash"] and sil["live"][-1] and not solo["live"][-1],
+          "aurora silent stream (2 Hz keepalives, all 0) looks exactly like standalone")
+    link_off = run_aurora("21x31", frames=600, params={"pc_link": False}, script=bass_only)[0]
+    check(link_off["hash"] == solo["hash"] and not any(link_off["live"]),
+          "aurora pc_link off: the stream is ignored, identical to standalone")
+    lo_r = run_aurora("21x31", frames=600, params={"reactivity": 0.3}, script=bass_only)[0]
+    hi_r = run_aurora("21x31", frames=600, params={"reactivity": 2.0}, script=bass_only)[0]
+    check(sum(hi_r["bright"][-100:]) > sum(hi["bright"][-100:]) > sum(lo_r["bright"][-100:]) > sum(solo["bright"][-100:]),
+          "aurora reactivity scales the music response (0.3x < 1x < 2x)")
+    mid_only = audio_script(level=200, bass=0, mids=230, highs=0)
+    mi = run_aurora("21x31", frames=600, script=mid_only)[0]
+    check(mi["hash"] != solo["hash"] and sum(mi["bright"]) != sum(solo["bright"]),
+          "aurora mids drive the fold ripple (output differs from standalone)")
+
+    # onsets launch crests; no onsets, no crests
+    seen = {}
+
+    def grab(ctx):
+        s = ctx.aurora()[2]
+        seen["launched"] = s["launched"]
+        seen["glints"] = s["glints_made"]
+        seen["pulses"] = max(seen.get("pulses", 0), len(ctx.aurora()[0]))
+    beat = audio_script(level=190, bass=120, mids=100, highs=0, flux=lambda n: 230 if (n // 33) % 15 == 0 else 15)
+    run_aurora("21x31", frames=450, script=beat, hook=grab)
+    n_beat = dict(seen)
+    seen.clear()
+    run_aurora("21x31", frames=450, script=audio_script(level=190, bass=120, mids=100, highs=0, flux=15), hook=grab)
+    n_flat = dict(seen)
+    check(n_beat["launched"] >= 8 and n_beat["pulses"] <= demo_aurora.MAX_PULSES and n_flat["launched"] == 0,
+          "aurora flux onsets launch crests (%d beats -> %d crests, <= %d at once; none without onsets)"
+          % (450 // 15, n_beat["launched"], demo_aurora.MAX_PULSES))
+    # highs add glints
+    hg = audio_script(level=100, bass=100, mids=100, highs=230)
+    seen.clear()
+    run_aurora("21x31", frames=450, script=hg, hook=grab)
+    g_hi = dict(seen)
+    seen.clear()
+    run_aurora("21x31", frames=450, script=audio_script(level=100, bass=100, mids=100, highs=0), hook=grab)
+    g_lo = dict(seen)
+    check(g_hi["glints"] >= 15 and g_lo["glints"] == 0,
+          "aurora highs add glints along the lower edge (%d with bright highs, %d without)" % (g_hi["glints"], g_lo["glints"]))
+    # live music adds a substorm after a sustained loud passage; a quiet stream never does
+    seen.clear()
+
+    def subs(ctx):
+        s = ctx.aurora()[2]
+        seen["subs"] = s["sub_music"]
+        seen["env"] = max(seen.get("env", 0.0), s["sub_env"])
+    run_aurora("21x31", frames=1100, script=loud, hook=subs)
+    s_loud = dict(seen)
+    seen.clear()
+    run_aurora("21x31", frames=1100, script=audio_script(level=90, bass=90, mids=90, highs=40), hook=subs)
+    check(s_loud["subs"] >= 1 and s_loud["env"] > 0.8 and seen["subs"] == 0,
+          "aurora: a sustained loud passage triggers a corona substorm (%d), a moderate one does not" % s_loud["subs"])
+    # goes standalone ~3 s after the last packet and blends back smoothly
+    gone = run_aurora("21x31", frames=900, script=audio_script(level=140, bass=240, mids=150, highs=60, until_ms=5000))[0]
+    live_idx = [i for i, v in enumerate(gone["live"]) if v]
+    first_solo = next((i for i, v in enumerate(gone["live"]) if not v and i > live_idx[0]), None)
+    check(live_idx and first_solo is not None and 5000 // 33 + 3000 // 33 - 3 <= first_solo <= 5000 // 33 + 3000 // 33 + 5,
+          "aurora goes standalone ~3 s after the last packet (frame %r, last packet at frame %d)" % (first_solo, 5000 // 33))
+    br = gone["bright"]
+    solo9, _, _ = run_aurora("21x31", frames=900)
+    solo_br = solo9["bright"]
+    jump = max(abs(br[i + 1] - br[i]) for i in range(150, 899))
+    ref = max(abs(solo_br[i + 1] - solo_br[i]) for i in range(150, 899))
+    check(jump < 0.04 * max(br) and jump < 4 * ref + 0.01 * max(br) and sum(br[-60:]) / 60.0 < 1.15 * sum(solo_br[-60:]) / 60.0 + 1,
+          "aurora blends back to the standalone look over seconds without a snap (max step %d = %.1f%% of the loud peak; %d standalone)"
+          % (jump, 100.0 * jump / max(br), ref))
+
+    # --- palettes, option combos, live changes
+    hashes = set()
+    for pal in demo_aurora.PALETTE_NAMES:
+        hashes.add(run_aurora("21x31", frames=200, params={"palette": pal})[0]["hash"])
+    check(len(hashes) == 4, "aurora palettes render differently (Auto Cycle starts on Nordic Green)")
+    off = run_aurora("21x31", frames=300, params={"reflection": False, "stars": False})[0]
+    base_run, _, ctxb = run_aurora("21x31", frames=300)
+    st_off, _, ctxo = run_aurora("21x31", frames=300, params={"reflection": False})
+    nr = ctxb.aurora()[2]["geo"].nr
+    water_b = any(ctxb.fb[:ctxb.cols * nr * 3])
+    water_o = any(ctxo.fb[:ctxo.cols * nr * 3])
+    check(water_b and not water_o and off["hash"] != base_run["hash"],
+          "aurora reflection / stars options switch the water and the stars off")
+
+    def flip(ctx):
+        if ctx.frame_no == 40:
+            ctx.params["palette"] = "arctic"
+            ctx.params["activity"] = "storm"
+            ctx.params["speed"] = 2.0
+        elif ctx.frame_no == 80:
+            ctx.params["palette"] = "cycle"
+            ctx.params["stars"] = False
+    fl, _, _ = run_aurora("21x32", frames=120, hook=flip)
+    pl, _, _ = run_aurora("21x32", frames=120)
+    check(fl["hash"] != pl["hash"] and fl["max"] > 0, "aurora options apply live (palette, activity, speed, stars mid-run)")
+    builds = [0]
+    real_t = demo_aurora._tables
+
+    def counting(*a):
+        builds[0] += 1
+        return real_t(*a)
+    demo_aurora._tables = counting
+    try:
+        run_aurora("21x31", frames=900)
+        quiet_builds = builds[0]
+        builds[0] = 0
+        run_aurora("21x31", frames=int(demo_aurora.CYCLE_S * 1000 / demo_aurora.FRAME_MS) + 300, params={"palette": "cycle"})
+        cyc_builds = builds[0]
+    finally:
+        demo_aurora._tables = real_t
+    check(quiet_builds == 1 and cyc_builds <= 3 + demo_aurora.MQ,
+          "aurora colour tables are rebuilt only when the palette step changes (%d standalone, %d across one cycle change)"
+          % (quiet_builds, cyc_builds))
+
+    # --- surprises: a forced substorm shifts the tips and glints, a shooting star streaks, the ripple crosses
+    probe = {}
+
+    def ev(ctx):
+        s = ctx.aurora()[2]
+        if ctx.frame_no == 3:
+            s["next_sub"] = 0.0
+            s["next_star"] = 0.0
+            s["next_ripple"] = 0.0
+        probe["sub"] = max(probe.get("sub", 0.0), s["sub_env"])
+        probe["stars"] = s["stars"]
+        probe["ripples"] = s["ripples"]
+        probe["glints"] = s["glints_made"]
+        if ctx.frame_no in (30, 200, 400):
+            fb = ctx.fb
+            rr = sum(fb[0::3])
+            gg = sum(fb[1::3])
+            probe["red_%d" % ctx.frame_no] = rr / float(gg + 1)
+    run_aurora("21x31", frames=420, hook=ev, params={"palette": "nordic"})
+    check(probe["sub"] > 0.95 and probe["stars"] == 1 and probe["ripples"] == 1 and probe["glints"] >= 3,
+          "aurora surprises fire: substorm (peak %.2f, %d HDR glints), shooting star, horizon ripple" % (probe["sub"], probe["glints"]))
+    check(probe["red_200"] > 1.15 * probe["red_30"],
+          "aurora substorm shifts the curtain tips toward crimson / violet (red share %.2f -> %.2f)"
+          % (probe["red_30"], probe["red_200"]))
+    streak = {}
+
+    def shoot(ctx):
+        if ctx.frame_no == 3:
+            ctx.aurora()[2]["next_star"] = 0.0
+        if ctx.out.hdr:
+            streak["hdr"] = streak.get("hdr", 0) + 1
+    st_s, _, _ = run_aurora("21x31", frames=60, hook=shoot, params={"stars": True})
+    check(st_s["hdr_frames"] >= 8 and st_s["hdr_peak"] > 80,
+          "aurora shooting star is an HDR streak (%d frames, peak PWM %d)" % (st_s["hdr_frames"], st_s["hdr_peak"]))
+
+    # --- soak: lists stay bounded, no object growth; surprises are rare (minutes apart)
+    import gc
+    snap = {}
+    marks = []
+
+    def soak(ctx):
+        n = ctx.frame_no
+        pulses, glints, s = ctx.aurora()
+        marks.append((len(pulses), len(glints)))
+        if n == 2990:
+            gc.collect()
+            snap["a"] = len(gc.get_objects())
+        if n == 19990:
+            gc.collect()
+            snap["b"] = len(gc.get_objects())
+            snap["subs"] = s["subs"]
+            snap["stars"] = s["stars"]
+            snap["ripples"] = s["ripples"]
+    mus = audio_script(level=150, bass=130, mids=110, highs=70, flux=lambda n: 200 if (n // 33) % 14 == 0 else 20)
+    run_aurora("21x31", frames=20000, hook=soak)
+    mx = [max(m[i] for m in marks) for i in range(2)]
+    check(mx[0] <= demo_aurora.MAX_PULSES and mx[1] <= demo_aurora.MAX_GLINTS,
+          "aurora soak: crest / glint lists bounded (max %r over 11 min)" % (mx,))
+    check(snap["b"] - snap["a"] < 0.05 * snap["a"] + 200, "aurora soak: no object growth (%d -> %d objects)" % (snap["a"], snap["b"]))
+    minutes = 20000 * demo_aurora.FRAME_MS / 60000.0
+    check(2 <= snap["subs"] <= 5 and 5 <= snap["stars"] <= 14 and 4 <= snap["ripples"] <= 10,
+          "aurora surprises are rare: %d substorms, %d shooting stars, %d horizon ripples in %.1f min "
+          "(every ~%.0f s / ~%.0f s / ~%.0f s)"
+          % (snap["subs"], snap["stars"], snap["ripples"], minutes, minutes * 60 / max(1, snap["subs"]),
+             minutes * 60 / max(1, snap["stars"]), minutes * 60 / max(1, snap["ripples"])))
+    run_aurora("21x31", frames=3000, script=mus)
+    check_aurora_audiolink()
+    check_aurora_udp()
+
+
+def check_aurora_audiolink():
+    """lumitron_audiolink parsing and its failed-bind fallback."""
+    p = lumitron_audiolink.parse
+    check(p(b"A 1 200 55 1 2 3 4 5 6 7 8\n") == (200, 55, (1, 2, 3, 4, 5, 6, 7, 8))
+          and p(b"A 1 255 255 255 255 255 255 255 255 255 255\n") == (255, 255, (255,) * 8)
+          and p(b"A 1 0 0 0 0 0 0 0 0 0 0 extra 9 fields\n") == (0, 0, (0,) * 8),
+          "audiolink: A 1 packet parsed (level, flux, 8 bands; extra trailing fields ignored)")
+    check(p(b"A 1 300 -5 256 999 -1 0 7 8 9 10\n") == (255, 0, (255, 255, 0, 0, 7, 8, 9, 10)),
+          "audiolink: out-of-range values are clamped to 0..255")
+    bad = (b"", b"A 2 1 1 1 1 1 1 1 1 1 1\n", b"A 1 x 1 1 1 1 1 1 1 1 1\n", b"A 1 1.5 1 1 1 1 1 1 1 1 1\n",
+           b"A 1 1 1 1 1 1 1 1 1 1\n", b"A 1\n", b"T 1 1 1 1 1 1 1 1 1 1 1\n", b"\xff\xfe\n",
+           b"A 1 1 1 1 1 1 1 1 1 1 z\n", b"BPING\n", b"A\n")
+    check(all(p(b) is None for b in bad),
+          "audiolink: other versions, short packets and non-integer fields are ignored")
+    rcv = lumitron_audiolink.AudioReceiver(-5)  # unbindable
+    check(rcv.sock is None and rcv.poll(0) is None and not rcv.is_live(0), "audiolink: a failed bind runs standalone")
+    rcv.close()
+    check(lumitron_audiolink.DEFAULT_UDP_PORT == 5010 and lumitron_audiolink.LIVE_TIMEOUT_MS == 3000
+          and lumitron_audiolink.STREAM_VERSION == b"1", "audiolink: port 5010, 3 s live timeout, stream version 1")
+
+
+def check_aurora_udp():
+    """Real sockets: BPING -> BPONG A 1, A packets make the scene go live, malformed / wrong-version packets are
+    ignored, a drained burst keeps the max flux, and the port is freed when the scene is cancelled."""
+    import socket
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("0.0.0.0", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    saved_env = {k: os.environ.get(k) for k in MOUSE_ENV}
+    os.environ["LUMITRON_RAIL"] = "main"
+    os.environ.pop("LUMITRON_SEED", None)
+    os.environ.pop("LUMITRON_FRAMES", None)
+    lumitron_run._NP = None
+    cfg = devices.get_device_config("21x31")
+    ctx = lumitron_run.make_ctx("check", demo_aurora.BRIGHTNESS, demo_aurora.FRAME_MS, params={"port": port},
+                                cfg=cfg, power=Power(cfg))
+    res = {}
+
+    async def go():
+        task = asyncio.create_task(demo_aurora.run(ctx))
+        cl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cl.setblocking(False)
+        reply = None
+        try:
+            for _ in range(100):
+                try:
+                    cl.sendto(b"BPING\n", ("127.0.0.1", port))
+                except OSError:
+                    pass
+                await asyncio.sleep(0.02)
+                try:
+                    reply = cl.recv(64)
+                    break
+                except OSError:
+                    pass
+            for pkt in (b"A 2 200 200 9 9 9 9 9 9 9 9\n", b"garbage\n", b"A 1 200 90 200 200 100 100 50 50 50 50\n"):
+                cl.sendto(pkt, ("127.0.0.1", port))
+            for _ in range(150):  # until the scene is live on the good packet (<= 3 s)
+                await asyncio.sleep(0.02)
+                if " live " in ctx.status_text:
+                    break
+            res["status"] = ctx.status_text
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            cl.close()
+        return reply
+
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        reply = asyncio.run(go())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+        restore_env(saved_env)
+    check(reply == b"BPONG A 1\n", "aurora audio link answers BPING with BPONG A 1 (%r)" % (reply,))
+    check(" live " in res.get("status", ""), "aurora goes live on a real A 1 packet (%s)" % res.get("status"))
+    # a burst of queued datagrams in one poll: newest bands / level, MAX flux
+    rcv = lumitron_audiolink.AudioReceiver(0)
+    port2 = rcv.sock.getsockname()[1]
+    cl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for f in (10, 240, 30):
+        cl.sendto(b"A 1 100 %d 1 2 3 4 5 6 7 8\n" % f, ("127.0.0.1", port2))
+    cl.sendto(b"A 1 120 5 9 9 9 9 9 9 9 9\n", ("127.0.0.1", port2))
+    got = None
+    for _ in range(50):
+        got = rcv.poll(1000)
+        if got:
+            break
+        time.sleep(0.01)
+    drained = [got]
+    for _ in range(20):
+        more = rcv.poll(1001)
+        if more:
+            drained.append(more)
+        else:
+            time.sleep(0.005)
+    cl.close()
+    rcv.close()
+    flux = max(d[1] for d in drained)
+    check(drained and flux == 240 and drained[-1][0] == 120 and drained[-1][2] == (9,) * 8,
+          "audiolink: a drained burst keeps the newest level / bands and the MAX flux (%r)" % (drained,))
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("0.0.0.0", port))
+        freed = True
+    except OSError:
+        freed = False
+    finally:
+        s.close()
+    check(freed, "aurora UDP port %d freed after cancel" % port)
 
 
 def check_time():
@@ -3996,6 +4559,7 @@ if __name__ == "__main__":
     check_wordmark()
     check_mouse()
     check_lava()
+    check_aurora()
     check_static_color()
     check_fade_black()
     check_power_default()

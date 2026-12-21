@@ -688,6 +688,37 @@ SCENES = {
             {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
         ],
     },
+    "aurora": {
+        "module": "demo_aurora", "params": {}, "title": "Aurora", "kind": "ambient",
+        "max_brightness": 0.30, "hdr": True, "needs_pc": False,
+        "options": [
+            {
+                "key": "palette", "label": "Palette", "type": "choice",
+                "choices": [
+                    {"value": "nordic", "label": "Nordic Green"},
+                    {"value": "solar_storm", "label": "Solar Storm"},
+                    {"value": "arctic", "label": "Arctic Ice"},
+                    {"value": "emerald_gold", "label": "Emerald & Gold"},
+                    {"value": "cycle", "label": "Auto Cycle"},
+                ],
+                "default": "nordic",
+            },
+            {"key": "pc_link", "label": "React to music", "type": "bool", "default": True},
+            {"key": "reactivity", "label": "Music reactivity", "type": "number", "min": 0.3, "max": 2.0, "step": 0.1, "unit": "x", "default": 1.0},
+            {
+                "key": "activity", "label": "Solar activity", "type": "choice",
+                "choices": [
+                    {"value": "calm", "label": "Calm"},
+                    {"value": "normal", "label": "Normal"},
+                    {"value": "storm", "label": "Storm"},
+                ],
+                "default": "normal",
+            },
+            {"key": "reflection", "label": "Water reflection", "type": "bool", "default": True},
+            {"key": "stars", "label": "Stars", "type": "bool", "default": True},
+            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+        ],
+    },
     "screen": {
         "module": "demo_screenshot", "params": {}, "title": "Screen mirror", "kind": "live",
         "max_brightness": 0.22, "hdr": False, "needs_pc": True,
