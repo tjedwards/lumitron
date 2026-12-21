@@ -110,7 +110,7 @@ class UserFacingQml(unittest.TestCase):
         hud = (PKG / "qml" / "lumitron" / "CornerHud.qml").read_text(encoding="utf-8")
         self.assertIn('s.display_backend || ""', hud)
         self.assertIn("s.display_caps", hud)
-        self.assertIn('displayBackend !== "" && displayBackend !== "none"', hud)
+        self.assertIn('hasTvBackend: displayBackend === "lg_webos"', hud)
         self.assertIn("visible: win.hasTvBackend", hud)
         self.assertIn('visible: win.hasTvBackend && win.hasDisplayCap("volume")', hud)
         self.assertIn('visible: win.hasTvBackend && win.hasDisplayCap("panel_blank")', hud)

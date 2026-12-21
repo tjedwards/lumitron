@@ -30,7 +30,7 @@ Window {
     property string displaySummary: ""
     property string displayBackend: ""
     property var displayCaps: []
-    readonly property bool hasTvBackend: displayBackend !== "" && displayBackend !== "none"
+    readonly property bool hasTvBackend: displayBackend === "lg_webos"   // the TV card, volume, idle-off and standby are webOS-only
 
     function hasDisplayCap(cap) {
         return Array.isArray(displayCaps) && displayCaps.indexOf(cap) >= 0;
