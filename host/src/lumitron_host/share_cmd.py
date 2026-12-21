@@ -14,9 +14,11 @@ import asyncio
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
+from . import oslayer
 from . import sharecode as sc
 from .lumitron_client import LumitronError
 
@@ -189,13 +191,53 @@ async def _picture_action(action: str) -> tuple[bool, str]:
     return False, "This panel's firmware has no pictures yet (update it)." if err == "unknown cmd" else f"Refused: {err}"
 
 
-def _notify(title: str, body: str) -> None:
-    exe = shutil.which("notify-send")
-    if exe:
+def _run_coro_sync(coro_fn: Any) -> None:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(coro_fn())
+        return
+    err: BaseException | None = None
+
+    def _runner() -> None:
+        nonlocal err
         try:
-            subprocess.run([exe, "--app-name=Lumitron", "--", title, body], check=False, timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
+            asyncio.run(coro_fn())
+        except BaseException as exc:  # noqa: BLE001
+            err = exc
+
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+    t.join(timeout=5.0)
+    if err is not None:
+        raise err
+
+
+def _notify(title: str, body: str) -> None:
+    """Show a desktop notification (notify-send on Linux, oslayer notifier elsewhere); never raise."""
+    try:
+        layer = oslayer.current()
+    except Exception:  # noqa: BLE001
+        return
+    if getattr(layer, "name", None) == "linux":
+        exe = shutil.which("notify-send")
+        if exe:
+            try:
+                subprocess.run([exe, "--app-name=Lumitron", "--", title, body], check=False, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return
+    prepare = getattr(layer, "prepare_app", None)
+    if prepare is not None:
+        try:
+            prepare()
+        except Exception:  # noqa: BLE001
             pass
+    try:
+        notifier = layer.notifier()
+        _run_coro_sync(lambda: notifier.notify(title, body))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # --- link handler -----------------------------------------------------------------------------
