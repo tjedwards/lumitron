@@ -16,7 +16,7 @@ sections below where they conflict.
 | B | UI host: isolate `org.kde.layershell` into Linux-only QML wrappers; a PySide6 `QQmlApplicationEngine` host so the same QML runs on Windows | done |
 | B | Share codes (format below) | done |
 | C | OTA design + manifest schema, release pipeline + Pages feed + Windows installer, updater code | done |
-| D | Windows port: Win32 adapters, tray app with the daemon in-process, CI on windows-latest, screen mirror, mouse scene, hot corner, audio outputs; still to do: a full install and self-update run on a real Windows 11 PC | in progress |
+| D | Windows port is code-complete (Win32 adapters, tray app with the daemon in-process, CI on windows-latest, screen mirror, mouse scene, hot corner, audio outputs); remaining: a full install and self-update run on a real Windows 11 PC | in progress |
 | D | DDC/CI backend (`displays/ddcci.py`): brightness on Linux + Windows, profiles, `lumitron displays`; OMEN 27q profile is an unprobed draft | done |
 | D | "Set up panel" over USB + dev `tools/provision.py` | done (D3) |
 
@@ -67,7 +67,7 @@ sections below where they conflict.
   - **Not yet.** Input switching waits for probing on real hardware.
 
 **Windows mapping additions**
-- Audio (`pactl`) and Bluetooth: hidden on Windows.
+- Audio outputs: Core Audio COM over `ctypes` (`oslayer/windows/audio.py`); Bluetooth remains hidden on Windows (`oslayer/windows/__init__.py`).
 - `discovery.py`: no `/proc/net/arp`, no hard-coded gateway.
 - Screen lock: `WTSRegisterSessionNotification`.
 - Modern Standby: `RegisterPowerSettingNotification` (display state) + `SetThreadExecutionState`.
@@ -76,7 +76,7 @@ sections below where they conflict.
 - Capture exclusion: `SetWindowDisplayAffinity`; `mss` or `windows-capture`, DPI-aware.
 - `dbus-fast` only on Linux.
 - Autostart via `HKCU\...\Run`.
-- Tray + Manager first; hot-corner flyout deferred.
+- Tray, Manager, and hot-corner flyout (`oslayer/windows/hotcorner.py` polling pointer, `ui/inproc_hud.py` showing `CornerHud.qml` in-process, `oslayer/windows/dimmer.py` desktop dimming).
 
 **Share codes (replaces 10a format details)**
 - Same payload struct as the mailbox:
@@ -95,10 +95,14 @@ sections below where they conflict.
   the host's config, and checks LAN `BPING`.
 - `esptool` flashing only in dev `tools/provision.py`.
 
-**Also added**: a "Copy diagnostics" button (panel state + update status, host logs, EDID/VCP probe).
+**Planned**: a "Copy diagnostics" button (panel state + update status, host logs, EDID/VCP probe).
 
 **Deferred**: Cloudflare mailbox (until share codes prove insufficient), DDC 0xD6, zxing QR decode, Bluetooth on
-Windows, Linux self-updater.
+Windows, "Copy diagnostics" button.
+
+---
+
+> Note: Sections 1–10 below are historical design notes; section 0 and the code win where they differ.
 
 ## 1. Goals
 
@@ -115,28 +119,31 @@ lumitron/
     boot.py                 tiny, rarely changed: applies staged updates, rollback
     updater.py              tiny, rarely changed: polls feed, downloads, verifies
     lumitron_*.py, scenes.py, demo_*.py, archive/, tests/
-    tools/                  build_mpy.py, bundle.py, check_runtime.py, lumitron_ctl.py, provision.py (new), release.py (new)
+    tools/                  build_mpy.py, bundle.py, check_runtime.py, lumitron_ctl.py, provision.py
     devices.py              built-in profile defaults only
+  tools/
+    release.py              repo-root release tool (builds manifests, dry-run)
   host/                     PC companion, package `lumitron_host`
     pyproject.toml, uv.lock
     src/lumitron_host/
-      core/                 platform-neutral: wire client, config, state, switch, rules, scene meta
+      (root modules)        wire client, config, lumitron_config, state, switch, rules, scene meta
       displays/             Display protocol + backends
         base.py             capabilities: power, standby, brightness, input, dim
         lg_webos.py         from webos.py
-        ddcci.py            generic DDC/CI (monitorcontrol: Linux i2c-dev + Windows Dxva2)
+        ddcci.py            generic DDC/CI (Linux i2c-dev + Windows Dxva2 via monitorcontrol)
         profiles/*.toml     per-model quirks keyed by EDID (hp_omen_oled_27q.toml, ...)
         none.py             panel-only installs
       oslayer/              (not `platform/`: that would shadow the stdlib module)
         base.py             interfaces: sleep/shutdown + delay locks, lock, idle, display state, keep-awake,
                             mouse, autostart, paths, stop signals, LAN hints, audio/BT, dimming, capture
-        null.py             "unsupported" implementations (unknown OS; base of the Windows stubs)
+        null.py             "unsupported" implementations (unknown OS)
         linux/              logind, ScreenSaver lock, wayland_idle, evdev mouse, kde, bluetooth, audio,
                             /proc/net/arp, systemd unit
-        windows/            stubs until wave D: WM_POWERBROADCAST, WTS session, GUID_CONSOLE_DISPLAY_STATE,
-                            SetThreadExecutionState, GetLastInputInfo, Raw Input, HKCU Run, platformdirs
-      ui/                   QML manager, HUD, popups (PySide6 runs on both OSes)
-      update.py             host self-update check
+        windows/            Win32 adapters: WM_POWERBROADCAST, WTS session, GUID_CONSOLE_DISPLAY_STATE,
+                            SetThreadExecutionState, GetLastInputInfo, Raw Input, HKCU Run, platformdirs,
+                            Core Audio, hot corner, Magnification dimmer, mss screen worker
+      ui/                   QML manager, HUD, popups (PySide6 runs on both OSes; qml6 default on Linux)
+      updates.py, host_update.py  update polling/notices + host self-update backend
     tests/
     tools/                  lumitron_hw_roundtrip.py, import_report.py
   protocol/
@@ -144,7 +151,7 @@ lumitron/
     fixtures/*.json         golden request/reply messages, tested by firmware sim AND host
   docs/                     roadmap, screenshots; later a README per audience: "I got a panel as a gift", "developing", hardware
   .github/workflows/
-    ci.yml                  host pytest on ubuntu + windows; firmware desktop-sim tests; mpy-cross build check
+    ci.yml                  host unittest on ubuntu + windows; firmware desktop-sim tests; mpy-cross build check
     release.yml             on tag vX.Y.Z: build .mpy bundle + manifests, Windows installer, publish feed
 ```
 
@@ -204,9 +211,10 @@ channel live in `device.json`, written at provisioning. Gifted panels' chip IDs 
 
 ## 6. PC companion self-update
 
-- Linux: install with `uv tool install "git+https://github.com/<owner>/lumitron#subdirectory=host"`. `update.py` reads
-  `host.json` daily; the tray/manager shows "Update available" and one click runs `uv tool upgrade`, then restarts the
-  service.
+- Linux: install with `uv tool install "git+https://github.com/<owner>/lumitron#subdirectory=host"`. `host_update.py`
+  (via `updates.py`) reads `host.json` daily; the tray/manager shows "Update available" and for a `uv tool` install,
+  "Update now" runs `uv tool install --force "lumitron @ git+https://github.com/tjedwards/lumitron@<commit>#subdirectory=host"`,
+  then restarts the service (a git checkout shows update instructions instead).
 - Windows: CI builds a PyInstaller onedir app + Inno Setup installer, attached to the release and linked from
   `host.json`. App downloads, checks sha256, runs the installer silently, relaunches. Default: notify, install at next
   login; no silent mid-session restarts.
@@ -286,7 +294,7 @@ Wave D (`oslayer/windows/`, ctypes, no pywin32):
   would lift that. Single (primary) monitor only.
 - Both stream only to the paired panel (device id verified by the controller): the mouse and screen scenes' `BPONG`
   replies carry no device id, so discovery alone also reached other PCs' panels.
-- Not yet: the hot-corner flyout; audio and Bluetooth stay hidden.
+- Implemented in `oslayer/windows/`: hot-corner flyout (`hotcorner.py`, `ui/inproc_hud.py`, `dimmer.py`) and audio outputs (`audio.py`); Bluetooth stays hidden.
 
 ## 9. Provisioning a gifted panel
 
