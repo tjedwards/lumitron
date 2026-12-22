@@ -26,7 +26,7 @@ Do these once, before the first tag. The workflow can't check most of them, so d
 3. **Environment `release`** (Settings -> Environments -> New environment):
    - *Required reviewers*: yourself. **Required**, not optional: the workflow file comes from the tagged commit,
      so this approval (with 2FA) is the gate that keeps a stolen token or a bad tag from reaching the key.
-     *Status (2026-12-16): not enabled yet, deferred; the tag rules and tag ruleset are the only gate until it is.*
+     *Status: enabled 2026-12-22.*
    - *Deployment branches and tags*: "Selected", add the tag rules `v*.*.*`.
    - Environment secret `OTA_SIGNING_KEY` = the seed (64 lowercase hex).
    - Don't create a repository-level secret with that name.
