@@ -147,6 +147,8 @@ class TcpAndConfig(PanelCase):
         self.assertNotIn("scenes", ctl.panel)
         self.assertEqual(ctl.scene_names(), self.panel.scenes)
         self.assertEqual(ctl.catalog_view()["source"], "panel")
+        titles = [s["title"] for s in ctl.catalog_view()["scenes"]]
+        self.assertEqual(titles, sorted(titles, key=str.casefold))  # the app lists scenes A-Z by title
         self.panel.scenes = self.panel.scenes + ["lava"]
         self.panel.scenes_hash = "0000bbbb"
         for i in range(1, 40):
@@ -255,7 +257,9 @@ class HttpRoutes(PanelCase):
     async def test_routes(self) -> None:
         code, body = await self.http("GET", "/lumitron/scenes")
         self.assertEqual((code, body["source"]), (200, "panel"))
-        self.assertEqual(body["scenes"][0]["title"], "Fire")
+        titles = [s["title"] for s in body["scenes"]]
+        self.assertIn("Fire", titles)
+        self.assertEqual(titles, sorted(titles, key=str.casefold))   # A-Z by title, not the panel's order
         code, cfg = await self.http("GET", "/lumitron/config")
         self.assertEqual(code, 200)
         code, body = await self.http("PUT", "/lumitron/config", {"config": cfg["config"], "base_sha": "nope"})

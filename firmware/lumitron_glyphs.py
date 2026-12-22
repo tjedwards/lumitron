@@ -7,11 +7,15 @@ Fonts (printable ASCII 0x20..0x7E, proportional, column masks: bit 0 = top row):
   bold     6x7, classic with double-width verticals    (cell 8 rows)
   tall     5x11 condensed                              (cell 11 rows, caps rows 0..8)
   big      classic scaled 2x (done while rendering)    (cell 16 rows, caps rows 0..13)
-Letter gap 1 px, word gap 3 px (2 for tiny); `big` doubles both.
+Letter gap 1 px in every font (big too); a space is a blank glyph of the font's average letter width (`Font.space`),
+so a word gap is space + 2 px (`Font.wgap`).
 
 Text may carry icon tokens: {sun} {moon} {cloud} {pcloud} {rain} {snow} {storm} {fog} {wind} {deg} {up} {down}
-{warn} {news} {heart} {star} {note} {dot}. An unknown {token} (or a lone brace) is DROPPED: it is never drawn, so
-a stray word in braces cannot show up as text. Characters outside 0x20..0x7E are dropped too.
+{warn} {news} {heart} {star} {note} {dot} {tree} {gift} {bell} {snowman} {smile} {fire} {check}. An unknown {token}
+(or a lone brace) is DROPPED: it is never drawn, so a stray word in braces cannot show up as text.
+Pasted emoji draw as the nearest icon (see _EMOJI; a UTF-16 surrogate pair, as the host's JSON escapes them, counts
+as one emoji), typographic quotes / dashes / ellipsis / no-break space as their ASCII look-alikes; any other
+character outside 0x20..0x7E is dropped.
 
 API
   atoms(text)                       -> list of ints (32..126 = character, 128+n = icon n)
@@ -32,12 +36,68 @@ except ImportError:  # pragma: no cover
 
 FONT_NAMES = ("tiny", "classic", "bold", "tall", "big")
 ICON_NAMES = ("sun", "moon", "cloud", "pcloud", "rain", "snow", "storm", "fog", "wind", "deg", "up", "down", "warn",
-              "news", "heart", "star", "note", "dot")
+              "news", "heart", "star", "note", "dot", "tree", "gift", "bell", "snowman", "smile", "fire", "check")
 # Icon tint colours (sRGB), None = drawn in the text colour. attr value = icon index + 1 (0 = plain text).
 ICON_RGB = ((255, 200, 30), (200, 210, 255), (190, 200, 215), (240, 210, 110), (70, 150, 255), (210, 235, 255),
             (255, 220, 60), (170, 180, 190), (150, 220, 240), None, (80, 230, 110), (255, 110, 80), (255, 190, 0),
-            None, (255, 60, 90), (255, 215, 70), (230, 110, 255), None)
+            None, (255, 60, 90), (255, 215, 70), (230, 110, 255), None, (60, 200, 80), (255, 70, 70), (255, 200, 40),
+            (225, 240, 255), (255, 210, 40), (255, 120, 20), (80, 230, 110))
 _ICON_IDX = {n: i for i, n in enumerate(ICON_NAMES)}
+
+# Pasted emoji -> icon. Code points only: a variation selector (U+FE0F), zero-width joiner or skin tone after one is
+# dropped like any other unmapped character, so "\u2764\ufe0f" is a plain {heart}.
+_EMOJI = (
+    ("sun", (0x2600, 0x1F31E, 0x1F505, 0x1F506)),
+    ("moon", (0x1F319, 0x1F31A, 0x1F31B, 0x1F31C, 0x1F315, 0x1F311, 0x1F312, 0x1F313, 0x1F314, 0x1F316, 0x1F317,
+              0x1F318)),
+    ("cloud", (0x2601,)),
+    ("pcloud", (0x26C5, 0x1F324, 0x1F325, 0x1F326)),
+    ("rain", (0x1F327, 0x2614, 0x1F4A7, 0x2602, 0x1F302)),
+    ("snow", (0x2744, 0x2745, 0x2746, 0x1F328)),
+    ("storm", (0x26C8, 0x1F329, 0x26A1)),
+    ("fog", (0x1F32B,)),
+    ("wind", (0x1F32C, 0x1F4A8, 0x1F32A)),
+    ("deg", (0xB0, 0xBA)),
+    ("up", (0x2191, 0x2B06, 0x1F53C, 0x23EB)),
+    ("down", (0x2193, 0x2B07, 0x1F53D, 0x23EC)),
+    ("warn", (0x26A0, 0x1F6A8, 0x26D4, 0x1F6D1)),
+    ("news", (0x1F4F0, 0x1F5DE)),
+    ("heart", (0x2764, 0x2665, 0x2661, 0x2763, 0x1F493, 0x1F495, 0x1F496, 0x1F497, 0x1F498, 0x1F499, 0x1F49A,
+               0x1F49B, 0x1F49C, 0x1F49D, 0x1F49E, 0x1F49F, 0x1F5A4, 0x1F90D, 0x1F90E, 0x1F9E1, 0x1FA75, 0x1FA76,
+               0x1FA77, 0x1F60D, 0x1F970, 0x1F618)),
+    ("star", (0x2B50, 0x1F31F, 0x2728, 0x2605, 0x2606, 0x1F4AB, 0x1F320, 0x1F389, 0x1F38A, 0x1F387, 0x1F386)),
+    ("note", (0x1F3B5, 0x1F3B6, 0x266A, 0x266B, 0x1F3BC)),
+    ("dot", (0x2022, 0xB7, 0x2219, 0x25CF, 0x26AB, 0x26AA)),
+    ("tree", (0x1F384, 0x1F332, 0x1F333)),
+    ("gift", (0x1F381,)),
+    ("bell", (0x1F514, 0x1F6CE)),
+    ("snowman", (0x2603, 0x26C4)),
+    ("smile", (0x263A, 0x1F600, 0x1F601, 0x1F602, 0x1F603, 0x1F604, 0x1F605, 0x1F606, 0x1F607, 0x1F609, 0x1F60A,
+               0x1F60E, 0x1F642, 0x1F917, 0x1F923, 0x1F929, 0x1F973, 0x1F385, 0x1F936)),
+    ("fire", (0x1F525,)),
+    ("check", (0x2705, 0x2714, 0x2713, 0x2611, 0x1F44D)),
+)
+# Typographic characters phones and word processors substitute -> their ASCII look-alikes (a tuple = several atoms).
+_TYPO = ((0xA0, 32), (0x2018, 39), (0x2019, 39), (0x201A, 39), (0x2032, 39), (0x201C, 34), (0x201D, 34),
+         (0x201E, 34), (0x2033, 34), (0x2010, 45), (0x2011, 45), (0x2012, 45), (0x2013, 45), (0x2014, 45),
+         (0x2212, 45), (0x2026, (46, 46, 46)), (0xD7, 120), (0x2044, 47), (0x2002, 32), (0x2003, 32), (0x2009, 32),
+         (0x202F, 32), (0x3000, 32))
+_UNI = None
+
+
+def _uni():
+    """Code point -> atom (or tuple of atoms) for the non-ASCII characters we draw; built on first use."""
+    global _UNI
+    if _UNI is None:
+        t = {}
+        for name, cps in _EMOJI:
+            a = 128 + _ICON_IDX[name]
+            for cp in cps:
+                t[cp] = a
+        for cp, a in _TYPO:
+            t[cp] = a
+        _UNI = t
+    return _UNI
 
 # <DATA> generated by tools/gen_glyphs.py; do not edit by hand
 _TINY_W = (
@@ -157,23 +217,28 @@ _TALL_D = (
     b'\xee\x00\x10\x00`\x00\x10\x00p\x00`\x00\x10\x00'
 )
 _I7_W = (
-    b'\x07\x07\x07\x07\x07\x07\x07\x07\x07\x03\x05\x05\x07\x07\x07\x07\x07\x03'
+    b'\x07\x07\x07\x07\x07\x07\x07\x07\x07\x03\x05\x05\x07\x07\x07\x07\x07\x03\x07\x07\x07\x07\x07\x07'
+    b'\x07'
 )
 _I7_D = (
     b'\x08"\x1c]\x1c"\x08\x1c>cAA``\x18<>>><\x18\x02\x07\x1a'
     b"<>>\x1cT&\x07W'\x06T\x08*\x1c\x7f\x1c*\x08\x04\x16?o'\x06"
     b'\x04\x08*****\x08\x04\x15UUUb\x04\x02\x05\x02\x04\x02\x7f\x02\x04\x10'
     b' \x7f \x10`XFYFX`\x7fEWWWE\x7f\x06\x0f\x1f>\x1f\x0f'
-    b'\x06\x04l>\x1f>l\x04 pp?\x01\x01\x02\x08\x1c\x08'
+    b'\x06\x04l>\x1f>l\x04 pp?\x01\x01\x02\x08\x1c\x08 4>\x7f>4'
+    b' |}}\x06}}| <>\x7f>< 0x{\x7f{x0>o'
+    b'[_[o>0|N_x|0\x180`0\x18\x0c\x06'
 )
 _I5_W = (
-    b'\x05\x05\x05\x05\x05\x05\x05\x05\x05\x03\x05\x05\x05\x05\x05\x05\x05\x01'
+    b'\x05\x05\x05\x05\x05\x05\x05\x05\x05\x03\x05\x05\x05\x05\x05\x05\x05\x01\x05\x05\x05\x05\x05\x05'
+    b'\x05'
 )
 _I5_D = (
     b'\x15\x0e\x1f\x0e\x15\x0e\x1f\x11\x19\x18\x0c\x1e\x1e\x1c\x0c\r\x1e\x1f\x1e\x0c\x12\x0f\x17\x0f'
     b'\x12\x15\x0e\x1f\x0e\x15\x02\x17\x0f\x07\x02\x15\x15\x15\x15\x15\x15\x15\x15\x15\x0e\x02\x05\x02'
     b'\x04\x02\x1f\x02\x04\x04\x08\x1f\x08\x04\x18\x16\x11\x16\x18\x1f\x15\x1f\x15\x1f\x06\x0f\x1e\x0f'
-    b'\x06\x04\x1e\x0f\x1e\x04\x18\x18\x0f\x01\x03\x04'
+    b'\x06\x04\x1e\x0f\x1e\x04\x18\x18\x0f\x01\x03\x04\x14\x1e\x1f\x1e\x14\x1e\x1f\x02\x1f\x1e\x08\x0f'
+    b'\x1f\x0f\x08\x08\x1d\x1f\x1d\x08\x0e\x15\x17\x15\x0e\x08\x1e\x17\x1c\x08\x0c\x18\x0c\x06\x03'
 )
 # </DATA>
 
@@ -206,7 +271,7 @@ def _offsets(widths, bpc):
 
 
 class Font:
-    def __init__(self, name, cell, cap, w, d, bpc, icon_set, ishift, scale=1, wgap=3):
+    def __init__(self, name, cell, cap, w, d, bpc, icon_set, ishift, scale=1):
         self.name = name
         self.scale = scale
         self.cell = cell * scale          # rows of one glyph cell (descenders included)
@@ -218,8 +283,11 @@ class Font:
         self.iw, self.id = icon_set
         self.ioff = _offsets(self.iw, 1)
         self.ishift = ishift              # rows the 7-row icons are lowered by (tall)
-        self.gap = scale
-        self.wgap = wgap * scale
+        self.gap = 1                      # always one blank column between glyphs (big too)
+        # a space is a blank glyph of the average letter / digit width, with the usual gap on each side
+        al = [w[c - 32] for c in range(48, 58)] + [w[c - 32] for c in range(65, 91)] + [w[c - 32] for c in range(97, 123)]
+        self.space = int(sum(al) / len(al) + 0.5) * scale
+        self.wgap = self.space + 2 * self.gap   # columns between two words
         self.x_height = (cap - 2) * scale
 
 
@@ -230,7 +298,7 @@ _FONTS = {}
 
 def get(name):
     if not _FONTS:
-        _FONTS["tiny"] = Font("tiny", 5, 5, _TINY_W, _TINY_D, 1, _I5, 0, 1, 2)
+        _FONTS["tiny"] = Font("tiny", 5, 5, _TINY_W, _TINY_D, 1, _I5, 0, 1)
         _FONTS["classic"] = Font("classic", 8, 7, _CLASSIC_W, _CLASSIC_D, 1, _I7, 0)
         _FONTS["bold"] = Font("bold", 8, 7, _BOLD_W, _BOLD_D, 1, _I7, 0)
         _FONTS["tall"] = Font("tall", 11, 9, _TALL_W, _TALL_D, 2, _I7, 1)
@@ -258,6 +326,19 @@ def atoms(text):
         o = ord(c)
         if 32 <= o <= 126:
             out.append(o)
+        elif o > 126:
+            if 0xD800 <= o < 0xDC00 and i + 1 < n:
+                # a UTF-16 surrogate pair: MicroPython's json keeps "\ud83c\udf84" as two characters
+                lo = ord(text[i + 1])
+                if 0xDC00 <= lo < 0xE000:
+                    o = 0x10000 + ((o - 0xD800) << 10) + (lo - 0xDC00)
+                    i += 1
+            a = _uni().get(o)
+            if a is not None:
+                if isinstance(a, int):
+                    out.append(a)
+                else:
+                    out.extend(a)
         i += 1
     return out
 
@@ -276,7 +357,7 @@ def measure(text, font):
     for a in at:
         if a == 32:
             if not first:
-                pend += font.wgap
+                pend = (pend or font.gap) + font.space + font.gap
             continue
         if not first:
             x += pend if pend else font.gap
@@ -299,7 +380,7 @@ def render(text, font, buf, attr=None, cells=None, x0=0, ci0=0):
     for a in at:
         if a == 32:
             if not first:
-                pend += font.wgap
+                pend = (pend or font.gap) + font.space + font.gap
                 if cells is not None and ci < nc:
                     cells[2 * ci] = x + pend
                     cells[2 * ci + 1] = 0
@@ -322,7 +403,15 @@ def render(text, font, buf, attr=None, cells=None, x0=0, ci0=0):
             shift = 0
             tint = 0
         if not first:
-            x += pend if pend else font.gap
+            # blank the letter gap / word space: the caller's buffer is reused, and a stale column from an earlier
+            # (taller) run would draw as stray strokes between the glyphs and below them
+            x1 = x + (pend if pend else font.gap)
+            while x < x1 and x < nb:
+                buf[x] = 0
+                if attr is not None:
+                    attr[x] = 0
+                x += 1
+            x = x1
         pend = 0
         first = False
         if x + w * sc > nb:

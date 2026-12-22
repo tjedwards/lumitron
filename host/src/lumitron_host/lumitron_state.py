@@ -403,6 +403,7 @@ class LumitronApiMixin:
             if opts:
                 entry["options"] = opts
             scenes.append(entry)
+        scenes.sort(key=lambda s: (str(s["title"]).casefold(), s["name"]))  # the app lists scenes A-Z by title
         return {"scenes": scenes, "source": source}
 
     def pairing_state(self) -> str:

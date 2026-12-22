@@ -35,7 +35,8 @@ PC (host)                                        panel (firmware)
 
 Item = `(kind, prio, text)`. Kinds: `custom`, `clock`, `date`, `weather`, `alert`, `news`. Inline tokens in text
 render as icon glyphs: `{sun} {moon} {cloud} {pcloud} {rain} {snow} {storm} {fog} {wind} {deg} {up} {down}
-{warn} {news} {heart} {star} {note} {dot}`. Users can type them in custom messages too.
+{warn} {news} {heart} {star} {note} {dot} {tree} {gift} {bell} {snowman} {smile} {fire} {check}`. Users can type
+them in custom messages too, or paste emoji: the panel draws a known emoji as the nearest icon.
 
 Playlist (rebuilt when inputs change, at item boundaries only):
 1. Active alerts first (and again every ~3 items while active), red/amber, `{warn}` prefix.

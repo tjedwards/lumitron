@@ -353,7 +353,9 @@ Each datagram is ASCII, newline-terminated (`\n` after the header and after ever
   - `ttl_s`: integer `1..86400`; items expire on the panel `ttl_s` after the last complete set that contained them.
   - `text`: printable ASCII (`0x20..0x7E`), at most 160 bytes (longer is truncated by the panel); may contain `{token}`
     icon markers (`{sun}`, `{moon}`, `{cloud}`, `{pcloud}`, `{rain}`, `{snow}`, `{storm}`, `{fog}`, `{wind}`, `{deg}`,
-    `{up}`, `{down}`, `{warn}`, `{news}`, `{heart}`, `{star}`, `{note}`, `{dot}`). Malformed item lines are skipped.
+    `{up}`, `{down}`, `{warn}`, `{news}`, `{heart}`, `{star}`, `{note}`, `{dot}`, `{tree}`, `{gift}`, `{bell}`,
+    `{snowman}`, `{smile}`, `{fire}`, `{check}`; a panel drops tokens it does not know). Malformed item lines are
+    skipped.
 - Assembly: the panel assembles parts of one `set_id`; a datagram with a different `set_id` starts a new pending set;
   when all parts arrive it replaces the feed items (at most 32 items).
 - Rate: the host sends the full set on scene entry (`scene_seq` change), whenever content changes, and every 20 s,

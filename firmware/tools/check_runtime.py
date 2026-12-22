@@ -4575,14 +4575,28 @@ def check_marquee():
     check(t5.cell == 5 and c7.cell == 8 and glyphs.get("bold").cell == 8 and glyphs.get("tall").cell == 11
           and big.cell == 16 and glyphs.measure("A", big) == 2 * glyphs.measure("A", c7),
           "fonts: cells 5 / 8 / 8 / 11 / 16 rows, big is classic doubled")
-    check(glyphs.measure("a a", c7) == 2 * glyphs.measure("a", c7) + 3 and glyphs.measure("a a", t5) == 2 * glyphs.measure("a", t5) + 2
+    check(glyphs.measure("a a", c7) == 2 * glyphs.measure("a", c7) + 7 and glyphs.measure("a a", t5) == 2 * glyphs.measure("a", t5) + 5
+          and glyphs.measure("a  a", t5) == 2 * glyphs.measure("a", t5) + 9
           and glyphs.measure("ab", c7) == glyphs.measure("a", c7) + 1 + glyphs.measure("b", c7)
+          and glyphs.measure("ab", big) == glyphs.measure("a", big) + 1 + glyphs.measure("b", big)
+          and (t5.space, c7.space, big.space) == (3, 5, 10)
           and glyphs.measure("hello", t5) == glyphs.measure("HELLO", t5),
-          "fonts: letter gap 1, word gap 3 (2 for tiny), tiny maps lowercase to capitals")
+          "fonts: letter gap 1 (big too), a space is a blank average-width glyph (tiny 3, classic 5, big 10) between "
+          "1 px gaps, tiny maps lowercase to capitals")
     check(glyphs.atoms("a{bogus}b{ sun}{sun") == [97, 98, 115, 117, 110] or glyphs.atoms("a{bogus}b") == [97, 98],
           "tokens: an unknown {token} is dropped")
     check(glyphs.atoms("{sun}x") == [128, 120] and glyphs.atoms("é\x01") == [],
           "tokens: {sun} is icon 0; non-ASCII and control characters are dropped")
+    check(glyphs.atoms("\U0001F384\u2764\ufe0f") == [128 + glyphs.ICON_NAMES.index("tree"), 128 + glyphs.ICON_NAMES.index("heart")]
+          and glyphs.atoms("Hi \ud83c\udf84") == glyphs.atoms("Hi {tree}")
+          and glyphs.atoms("It\u2019s\u2026") == glyphs.atoms("It's...") and glyphs.atoms("\U0001F9A9") == [],
+          "tokens: pasted emoji (also as a JSON surrogate pair) draw as icons, smart quotes as ASCII, unknown emoji dropped")
+    stale = array("H", [0xFFFF] * 64)
+    clean = array("H", [0] * 64)
+    xs, _ = glyphs.render("Hi a b!", t5, stale)
+    xc, _ = glyphs.render("Hi a b!", t5, clean)
+    check(xs == xc and stale[:xs] == clean[:xc],
+          "render: letter gaps and word spaces are blanked (a reused buffer keeps no stale columns)")
     lines = glyphs.wrap("HELLO FROM LUMITRON AND SOME EXTRAORDINARILY LONG WORD", t5, 20)
     check(all(glyphs.measure(l, t5) <= 20 for l in lines) and len(lines) >= 4,
           "wrap: every line fits the width, over-long words are cut (%d lines)" % len(lines))

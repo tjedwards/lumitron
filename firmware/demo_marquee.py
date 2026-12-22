@@ -40,6 +40,8 @@ UDP_PORT = lumitron_marquee_link.DEFAULT_UDP_PORT
 BUF_COLS = 2048
 MAX_CELLS = 600
 PX_PER_S = 12.0
+DRUM_MAG = 2.4      # rotating drum: text magnification at the front of the drum (it shrinks toward the edges)
+DRUM_ARC = 1.40     # rotating drum: the edge columns look at the drum this far round (radians, ~80 degrees)
 STATIC_MIN_MS = 60
 MAX_RUN_COLS = 1500
 
@@ -382,6 +384,7 @@ class Marquee:
         self.touched = []
         self._nb = None
         self._nb_key = None
+        self._drum = None
         self.cfg = None
         self.lsig = None
         self.playlist = Playlist()
@@ -420,6 +423,7 @@ class Marquee:
                     fx, fr = cols - 1 - vy, rows - 1 - vx
                 imap[vy * vw + vx] = (fr * cols + fx) * 3
         self.imap = imap
+        self.zline = memoryview(bytes(max(vw, vh) * 3))   # zeros for _clear_band's slice writes
         self.smooth = cfg["smooth"]
         self.dash = cfg["dashboard"] and self.upright
         theme = cfg["theme"]
@@ -465,6 +469,10 @@ class Marquee:
             f = glyphs.get(name)
             if style in ("wave", "diagonal"):
                 ok = (clip_h - f.cell) // 2 >= 2
+            elif style == "drum":
+                # room for the magnified front (auto: and two letters across it)
+                ok = f.cell * DRUM_MAG + 2 <= clip_h and (want != "auto" or
+                                                          (f.space + 1) * DRUM_MAG * 2 <= (self.cx1 - self.cx0) + 2)
             elif lanes:
                 ok = f.cell <= clip_h
             elif style in ("cards", "departure"):
@@ -860,16 +868,42 @@ class Marquee:
             return self.W
         return self._stack_layout()
 
+    def _ink(self, c0, c1):
+        """(top, bottom) lit rows of buffer columns c0..c1-1, or None when they are blank."""
+        m = 0
+        buf = self.buf
+        for c in range(c0, c1):
+            m |= buf[c]
+        if not m:
+            return None
+        top = 0
+        while not (m >> top) & 1:
+            top += 1
+        bot = top
+        while m >> (bot + 1):
+            bot += 1
+        return top, bot
+
     def _stack_layout(self):
-        """Top offset of every glyph in the vertical sign; returns the total height."""
+        """Top offset of every glyph in the vertical sign; returns the total height. Glyphs are packed by their lit
+        rows, one blank row apart; a space is a blank glyph as tall as a capital (plus the gap)."""
         f = self.font
         cells = self.cells
         ys = self.ys = []
-        y = 0
+        y = 0             # first free row (the blank row after the previous glyph is already counted)
+        started = False
         for g in range(self.ncells):
-            ys.append(y)
-            y += (f.cell if cells[2 * g + 1] else f.cell // 2 + 1)
-        return y
+            c0, w = cells[2 * g], cells[2 * g + 1]
+            ink = self._ink(c0, c0 + w) if w else None
+            if ink is None:
+                ys.append(y)
+                if started:
+                    y += f.cap + f.gap
+                continue
+            ys.append(y - ink[0])
+            y += ink[1] - ink[0] + 1 + f.gap
+            started = True
+        return max(0, y - f.gap)
 
     def _prep_pages(self, text):
         f = self.font
@@ -886,10 +920,25 @@ class Marquee:
             if x + 2 < BUF_COLS:
                 x += 2
         self.W = x
-        pitch = f.cell + (2 if f.cell <= 5 else 1)
-        self.pitch = pitch
-        lpp = max(1, (self.cy1 - self.cy0 + 1) // pitch)
-        self.pages = [self.lines[i:i + lpp] for i in range(0, len(self.lines), lpp)]
+        # pages of lines packed by their lit rows, one blank row apart: (c0, width, ci0, ci1, y of the cell top)
+        avail = self.cy1 - self.cy0
+        pages, heights = [], []
+        page, h = [], 0
+        for (c0, wl, ci0, ci1) in self.lines:
+            ink = self._ink(c0, c0 + wl) or (0, f.cap - 1)
+            ih = ink[1] - ink[0] + 1
+            need = h + 1 + ih if page else ih
+            if page and need > avail:
+                pages.append(page)
+                heights.append(h)
+                page, h, need = [], 0, ih
+            page.append((c0, wl, ci0, ci1, need - ih - ink[0]))
+            h = need
+        if page:
+            pages.append(page)
+            heights.append(h)
+        self.pages = pages
+        self.page_h = heights
         self.page_chars = [sum(l[3] - l[2] for l in pg) for pg in self.pages]
         return True
 
@@ -941,7 +990,12 @@ class Marquee:
             return self._draw_pages(t, now, st == "departure")
         if st == "stacked":
             return self._draw_stacked(t, now)
-        pos, static, done = self.timeline(t, self.cx0, self.cx1, self.extent)
+        if st == "drum":
+            # the timeline runs over the text visible on the drum's face (source columns), not screen columns
+            span = self._drum_geo()[0]
+            pos, static, done = self.timeline(t, 0, span, self.extent)
+        else:
+            pos, static, done = self.timeline(t, self.cx0, self.cx1, self.extent)
         if done:
             return True, 0
         if st == "wave":
@@ -949,6 +1003,7 @@ class Marquee:
             static = 0
         elif st == "drum":
             self._draw_drum(pos, now)
+            return False, static
         elif st == "diagonal":
             self._draw_diag(pos)
         else:
@@ -957,6 +1012,34 @@ class Marquee:
 
     def _tg(self, c, now):
         return ((c * 3) // 2 + now // 70) & 63
+
+    def _clear_band(self, xa, xb, ya=None, yb=None):
+        """Black out the lane (its font cell plus a row above and below) over canvas columns xa..xb-1.
+
+        The keep-out themes ring every lit pixel with one dark pixel; along the top and bottom of a line of text that
+        ring is ragged (the background shows wherever a glyph has a gap in its first or last row), and the specks
+        scroll with the text. A solid band behind the run keeps the edges clean."""
+        if not (self.keepout or self.cur_alert):
+            return
+        xa = max(xa, self.cx0)
+        xb = min(xb, self.cx1)
+        ya = max(0, self.lane_y - 1 if ya is None else ya)
+        yb = min(self.VH, self.lane_y + self.font.cell + 1 if yb is None else yb)
+        if xa >= xb or ya >= yb:
+            return
+        fb, imap, vw, z = self.fb, self.imap, self.VW, self.zline
+        if self.upright:            # a canvas row is a run of framebuffer pixels
+            n = (xb - xa) * 3
+            for y in range(ya, yb):
+                o = imap[y * vw + xa]
+                fb[o:o + n] = z[:n]
+        else:                       # a canvas column is (rotated): left runs forwards, right backwards
+            n = (yb - ya) * 3
+            for x in range(xa, xb):
+                a = imap[ya * vw + x]
+                b = imap[(yb - 1) * vw + x]
+                o = a if a < b else b
+                fb[o:o + n] = z[:n]
 
     def _draw_lane(self, pos, now):
         buf, attr = self.buf, self.attr
@@ -968,6 +1051,7 @@ class Marquee:
         y0 = self.lane_y
         put = self.put
         hue = self.hue
+        self._clear_band(xi0 - 1, xi0 + W + 2)
         for c in range(c0, c1):
             m = buf[c]
             if m:
@@ -994,35 +1078,91 @@ class Marquee:
                     yo = (yo + 8) & ~15
                 put(m, xi0 + c, fx, self.lane_y + (yo >> 4), yo & 15, 16, self._tg(c, now) if hue else 0, attr[c])
 
+    def _drum_geo(self):
+        """The drum as seen from the front, per screen column: (span, ya, yb, cols) where span = source columns visible
+        across the face, ya..yb = rows it can light, cols = [(x, du, sh, y0, rows)]: du = source column offset from the
+        one facing the viewer, sh = shade 0..16, rows = source row for each lit row from y0 (-1 = none).
+
+        A screen column at distance d from the middle sees the drum at angle th = asin(d / R); the text there is
+        arc length R*th along the surface (scaled by DRUM_MAG, so the front is magnified and the sides squeezed) and
+        its height follows the perspective: DRUM_MAG at the front, about half that at the very edge."""
+        f = self.font
+        key = (f.name, self.cx0, self.cx1, self.cy0, self.cy1, self.lane_y)
+        if self._drum is not None and self._drum[0] == key:
+            return self._drum[1]
+        half = (self.cx1 - self.cx0) / 2.0
+        cxf = (self.cx0 + self.cx1) / 2.0
+        R = (half - 0.5) / math.sin(DRUM_ARC)        # the outermost column centres sit DRUM_ARC round the drum
+        mag = min(DRUM_MAG, max(1.0, (self.cy1 - self.cy0 - 2) / float(f.cell)))
+        cap2 = f.cap / 2.0
+        ycen = self.lane_y + cap2                    # the middle of a capital stays on this row
+        cols = []
+        ya, yb = 9999, -9999
+        umax = 0.0
+
+        def arc(d):
+            return R * math.asin(max(-1.0, min(1.0, d / R))) / mag
+
+        for x in range(self.cx0, self.cx1):
+            d = x + 0.5 - cxf
+            th = math.asin(max(-1.0, min(1.0, d / R)))
+            cs = math.cos(th)
+            du = (arc(d - 0.5), arc(d + 0.5))         # the stretch of text this column covers
+            umax = max(umax, abs(du[0]), abs(du[1]))
+            s = mag * (0.2 + 0.8 * cs)                # vertical scale here (perspective: the front is nearest)
+            sh = int(16 * (0.25 + 0.75 * cs) + 0.5)
+            top = int(math.floor(ycen - cap2 * s))
+            bot = int(math.ceil(ycen + (f.cell - cap2) * s))
+            rows = []
+            for y in range(top, bot):
+                r = int(math.floor((y + 0.5 - ycen) / s + cap2))
+                rows.append(r if 0 <= r < f.cell else -1)
+            cols.append((x, du, sh, top, tuple(rows)))
+            ya = min(ya, top)
+            yb = max(yb, bot)
+        geo = (int(2 * umax) + 3, ya - 1, yb + 1, cols)
+        self._drum = (key, geo)
+        return geo
+
     def _draw_drum(self, pos, now):
         buf, attr = self.buf, self.attr
         W = self.W
-        half = (self.cx1 - self.cx0) / 2.0
-        cxf = (self.cx0 + self.cx1) / 2.0
-        R = half * (1.35 if self.upright else 1.25)
-        ctr = (cxf * 16 - pos) / 16.0
-        lo_c = int(ctr - R * 1.5) - 1
-        hi_c = int(ctr + R * 1.5) + 2
+        span, ya, yb, cols = self._drum_geo()
+        ctr = span / 2.0 - pos / 16.0               # source column facing the viewer
         put = self.put
         hue = self.hue
-        sin = math.sin
-        cos = math.cos
-        y0 = self.lane_y
-        smooth = self.smooth
-        for c in range(max(0, lo_c), min(W, hi_c)):
-            m = buf[c]
+        floor = math.floor
+        xa, xb = 9999, -9999
+        # crisp sampling (blending a magnified texture smears the 1 px letter gaps): a column shows the text column
+        # under its middle, or, where the side of the drum squeezes several into it, all of them OR-ed together
+        for (x, du, sh, y0, rows) in cols:
+            ul = ctr + du[0]
+            ur = ctr + du[1]
+            c0 = int(floor(ul + 0.5))
+            c1 = int(floor(ur + 0.5))
+            if c1 <= c0:
+                c0 = int(floor((ul + ur) / 2.0))
+                c1 = c0 + 1
+            m = 0
+            cc = -1
+            for c in range(max(0, c0), min(W, c1)):
+                if buf[c]:
+                    m |= buf[c]
+                    if cc < 0:
+                        cc = c
             if not m:
                 continue
-            th = (c + 0.5 - ctr) / R
-            if th > 1.45 or th < -1.45:
-                continue
-            xl = cxf + R * sin(th) - 0.5
-            if not smooth:
-                xl = int(xl + 0.5)
-            xs = int(xl * 16)
-            cs = cos(th)
-            sh = int(16 * (0.15 + 0.85 * cs * cs))
-            put(m, xs >> 4, xs & 15, y0, 0, sh, self._tg(c, now) if hue else 0, attr[c])
+            om = 0
+            k = 0
+            for r in rows:
+                if r >= 0 and (m >> r) & 1:
+                    om |= 1 << k
+                k += 1
+            if om:
+                put(om, x, 0, y0, 0, sh, self._tg(cc, now) if hue else 0, attr[cc])
+                xa = x
+        if xa != 9999:          # the drum's face is one dark band while any text is on it
+            self._clear_band(self.cx0, self.cx1, ya, yb)
 
     def _draw_diag(self, pos):
         buf, attr, cells = self.buf, self.attr, self.cells
@@ -1097,8 +1237,7 @@ class Marquee:
             return True, 0
         lines = pages[pi]
         f = self.font
-        pitch = self.pitch
-        block = len(lines) * pitch - 1
+        block = self.page_h[pi]
         ytop = self.cy0 + max(0, ((self.cy1 - self.cy0) - block) // 2)
         buf, attr, cells = self.buf, self.attr, self.cells
         put = self.put
@@ -1117,9 +1256,9 @@ class Marquee:
         yb = ytop + (off16 >> 4)
         fy = off16 & 15
         gidx = 0
-        for li, (c0, wl, ci0, ci1) in enumerate(lines):
+        for (c0, wl, ci0, ci1, ly) in lines:
             xl = self.cx0 + ((self.cx1 - self.cx0) - wl) // 2
-            yl = yb + li * pitch
+            yl = yb + ly
             if not flip:
                 for c in range(c0, c0 + wl):
                     m = buf[c]
