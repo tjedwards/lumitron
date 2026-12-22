@@ -64,7 +64,7 @@ SNAPSHOTS = 12
 # edge clamping in the tests); a lower sensitivity keeps the comet swirling on the panel.
 # lava / aurora bind an ephemeral UDP port (port 0) so a PC streaming telemetry (5009) or audio (5010)
 # cannot change the thumbnail.
-THUMB_PARAMS = {"mouse": {"sens": 0.35}, "lava": {"port": 0}, "aurora": {"port": 0}}
+THUMB_PARAMS = {"mouse": {"sens": 0.35}, "lava": {"port": 0}, "aurora": {"port": 0}, "marquee": {"port": 0, "message": "HI {heart}", "show_time": False, "hold": 10}}
 
 
 def _pin_clock():

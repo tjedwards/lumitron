@@ -43,6 +43,8 @@ QtObject {
     readonly property var update: obj(st.update)
     // the panel's chip temperature: { c, max_c, band, max_band ("normal" | "warm" | "hot"), at, warm_c, hot_c }
     readonly property var temp: obj(st.temp)
+    // marquee live feed status (UDP 5011 sender): { config_enabled, active, feeds: { weather, alerts, news } }
+    readonly property var marquee: obj(st.marquee)
     // GET /lumitron/health (Settings > Panel health, fetched while it is shown): 24 h of
     // { history: [[t, C, heap KB, exec KB]], restart_at, restarts: {"1h", "8h", "24h"}, now, step_s, ... }
     property var health: ({})
