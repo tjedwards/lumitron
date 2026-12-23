@@ -81,7 +81,8 @@ class FakeBoard:
     def __init__(self, files: dict[str, bytes] | None = None, supports_setup: bool = True, raw_paste: bool = True,
                  window: int = 32, networks: dict[str, str] | None = None, device_id: bytes = b"\xa1\xb2\xc3\xd4\xe5\xf6",
                  legacy_secrets: dict[str, object] | None = None, corrupt_writes: bool = False,
-                 fail_writes: bool = False):
+                 fail_writes: bool = False, mpy: int = 11014, mp_version: tuple = (1, 29, 0, ""),
+                 has_bootloader: bool = True):
         self.fs: dict[str, bytes] = dict(files or {})
         self.dirs = {"/", "/slot_a", "/slot_b"}
         self.supports_setup = supports_setup
@@ -92,6 +93,9 @@ class FakeBoard:
         self.legacy_secrets = legacy_secrets
         self.corrupt_writes = corrupt_writes
         self.fail_writes = fail_writes
+        self.mpy = mpy
+        self.mp_version = mp_version
+        self.has_bootloader = has_bootloader
         self.open_files = 0
         self.sys_path = ["", ".frozen", "/lib"]
         self.mode = "app"          # app -> friendly -> raw
@@ -102,6 +106,7 @@ class FakeBoard:
         self.esc = bytearray()
         self.execs: list[str] = []
         self.reset_scheduled = False
+        self.bootloader_scheduled = False
         self.closed = False
         self.written = bytearray()  # everything the host sent (tests grep it for secrets)
 
@@ -256,21 +261,32 @@ class FakeBoard:
                 raise OSError(17, "EEXIST")
             board.dirs.add(d)
 
+        def rmdir(d):
+            d = d.rstrip("/") or "/"
+            if d not in board.dirs:
+                raise OSError(2, "ENOENT")
+            pre = d.rstrip("/") + "/"
+            if any(p.startswith(pre) for p in board.fs):
+                raise OSError(39, "ENOTEMPTY")
+            board.dirs.discard(d)
+
         def listdir(d):
             d = d.rstrip("/") or "/"
             if d not in board.dirs:
                 raise OSError(2, "ENOENT")
             pre = d.rstrip("/") + "/"
-            return sorted({p[len(pre):].split("/")[0] for p in board.fs if p.startswith(pre)})
+            entries = {p[len(pre):].split("/")[0] for p in board.fs if p.startswith(pre)}
+            entries |= {sub[len(pre):].split("/")[0] for sub in board.dirs if sub != d and sub.startswith(pre)}
+            return sorted(entries)
 
-        os_mod.rename, os_mod.remove, os_mod.mkdir = rename, remove, mkdir
+        os_mod.rename, os_mod.remove, os_mod.mkdir, os_mod.rmdir = rename, remove, mkdir, rmdir
         os_mod.statvfs = lambda p: (4096, 4096, 512, 380, 380, 0, 0, 0, 0, 255)
         os_mod.listdir = listdir
 
         sys_mod = types.ModuleType("sys")
         sys_mod.path = board.sys_path
-        sys_mod.implementation = types.SimpleNamespace(version=(1, 29, 0, ""), _build="ESP32_GENERIC_S3",
-                                                       _mpy=11014)
+        sys_mod.implementation = types.SimpleNamespace(version=board.mp_version, _build="ESP32_GENERIC_S3",
+                                                       _mpy=board.mpy)
         time_mod = types.ModuleType("time")
         clock = [0]
 
@@ -295,11 +311,18 @@ class FakeBoard:
 
             def init(self, mode=0, period=0, callback=None):
                 board.reset_scheduled = True
+                if callback is not None:
+                    callback(self)
 
         def reset():
             board.reset_scheduled = True
 
+        def bootloader():
+            board.bootloader_scheduled = True
+
         machine.Timer, machine.reset = Timer, reset
+        if board.has_bootloader:
+            machine.bootloader = bootloader
 
         devices = types.ModuleType("devices")
         devices.DEVICE_KEYS = ("name", "profile") + (("wifi", "tz", "control_token") if board.supports_setup else ())

@@ -15,6 +15,7 @@ Popup {
     x: parent ? (parent.width - width) / 2 : 0
     y: parent ? Math.max(16, (parent.height - height) / 2) : 0
     width: Math.min(parent ? parent.width - 48 : 560, 560)
+    height: Math.min(contentCol.implicitHeight + 2 * padding, parent ? parent.height - 32 : 620)
     padding: 20
     closePolicy: stage === "running" ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
     background: Rectangle { radius: 14; color: Theme.card; border.color: Theme.line }
@@ -26,6 +27,7 @@ Popup {
     property var networks: []
     property string ssid: ""
     property bool keepWifi: false
+    property bool showPw: false
     property var job: ({})
     property string error: ""
     // Hardware (profile + power): off = keep the board's own settings
@@ -35,8 +37,12 @@ Popup {
     property bool hwExpert: false
     property string hwProfile: ""
     property bool sensing: false
-    property bool beta: false             // blank board: install the beta channel instead of stable
+    property bool beta: false             // blank board / full reset: install the beta channel instead of stable
+    property bool reinstall: false        // full reset of an existing board to the latest signed firmware
     readonly property bool blank: board.blank === true
+    readonly property bool isUnpaired: !blank && board.paired === false
+    readonly property bool wifiConnected: board.wifi_connected === true
+    readonly property bool hasValidTz: board.tz !== null && board.tz !== undefined && board.tz.offset_hours !== undefined
     property bool rbConfirm: false        // "Roll back panel": a second click confirms
     property bool rbBusy: false
     property string rbMessage: ""
@@ -107,7 +113,7 @@ Popup {
         "wifi": "Try the Wi-Fi on the panel", "write": "Save the settings on the panel", "save": "Save the pairing on this PC",
         "reboot": "Restart the panel", "find": "Find the panel on the network", "pair": "Pair" })
 
-    function openSetup() { stage = "ports"; error = ""; board = ({}); networks = []; job = ({}); open(); loadPorts(); }
+    function openSetup() { stage = "ports"; error = ""; board = ({}); networks = []; job = ({}); showPw = false; reinstall = false; open(); loadPorts(); }
     function loadPorts() {
         Store.request("GET", "/lumitron/setup/ports", null, function(code, body) {
             if (code !== 200) { error = Store.errText(code, body); return; }
@@ -123,7 +129,7 @@ Popup {
             if (code !== 200) { error = Store.errText(code, body); stage = "ports"; return; }
             board = body.board || {}; networks = body.networks || [];
             hwInfo = body.hardware || {}; hwEdit = board.blank === true; hwExpert = false; rbConfirm = false; rbMessage = "";
-            beta = false;
+            beta = false; reinstall = false; showPw = false;
             hwProfile = board.profile || "21x32";
             var cur = presetFor(board.power);
             choosePreset(cur || "box-a");
@@ -137,8 +143,9 @@ Popup {
                 hwPreset = "";
             }
             ssid = board.wifi_ssid || (networks.length ? networks[0].ssid : "");
-            // only pairing needed (the app already sees this panel on the network): keep its Wi-Fi
-            keepWifi = hasWifi && Boolean(board.device_id) && Store.st.device_id === board.device_id;
+            // If the panel already has Wi-Fi saved, keep it by default so the user can simply pair
+            var _known = Array.isArray(board.wifi_networks) ? board.wifi_networks : [];
+            keepWifi = Boolean(board.wifi_ssid) || _known.length > 0;
             var tz = Store.obj(board.tz);
             var guess = pcTz();
             tzField.text = String(tz.offset_hours !== undefined ? tz.offset_hours : guess[0]);
@@ -157,6 +164,35 @@ Popup {
         var us = off(2, ms - 1) === std && off(2, ms + 1) > std && off(10, ns - 1) > std && off(10, ns + 1) === std;
         return [std, us];
     }
+    function enterReinstall() {
+        reinstall = true;
+        keepWifi = false;
+        hwEdit = true;
+        rbConfirm = false; rbMessage = ""; error = "";
+    }
+    function cancelReinstall() {
+        reinstall = false;
+        keepWifi = hasWifi;
+        hwEdit = false;
+        error = "";
+    }
+    function pairNow() {
+        error = "";
+        var req = { "port": port };
+        if (!hasValidTz) {
+            var tzOffset = Number(tzField.text);
+            if (tzField.text.trim() !== "" && !isNaN(tzOffset) && isFinite(tzOffset)) {
+                req.tz_offset = tzOffset;
+                req.us_dst = dstSwitch.checked;
+            }
+        }
+        pw.text = ""; showPw = false;
+        stage = "running"; job = ({});
+        Store.request("POST", "/lumitron/setup/apply", req, function(code, body) {
+            if (code !== 202) { error = Store.errText(code, body); stage = "form"; return; }
+            job = body; poller.start();
+        });
+    }
     function apply() {
         error = "";
         var tzOffset = Number(tzField.text);
@@ -166,9 +202,10 @@ Popup {
         }
         var req = { "port": port, "tz_offset": tzOffset, "us_dst": dstSwitch.checked };
         if (!keepWifi) { req.ssid = ssid; req.password = pw.text; }
-        if (hwEdit || blank) req.hardware = hardwareRequest();
+        if (hwEdit || blank || reinstall) req.hardware = hardwareRequest();
         if (blank) { req.install = true; req.channel = beta ? "beta" : "stable"; }
-        pw.text = "";
+        else if (reinstall) { req.reinstall = true; req.channel = beta ? "beta" : "stable"; }
+        pw.text = ""; showPw = false;
         stage = "running"; job = ({});
         Store.request("POST", "/lumitron/setup/apply", req, function(code, body) {
             if (code !== 202) { error = Store.errText(code, body); stage = "form"; return; }
@@ -192,10 +229,15 @@ Popup {
             }
         })
     }
-    onClosed: { pw.text = ""; poller.stop(); }
+    onClosed: { pw.text = ""; showPw = false; poller.stop(); }
 
-    contentItem: ColumnLayout {
-        spacing: 12
+    contentItem: ScrollView {
+        clip: true
+        contentWidth: availableWidth
+        ColumnLayout {
+            id: contentCol
+            width: parent.width
+            spacing: 12
         RowLayout {
             Layout.fillWidth: true
             SectionLabel { text: "Set up panel over USB"; Layout.fillWidth: true }
@@ -235,7 +277,61 @@ Popup {
                 visible: !dlg.blank
                 Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.text; font.pixelSize: 12
                 text: "Panel " + (dlg.board.device_id || "?") + " · firmware " + (dlg.board.version || "?")
+                      + (dlg.wifiConnected ? " · Wi-Fi connected" + (dlg.board.wifi_ip ? " (" + dlg.board.wifi_ip + ")" : "") : "")
                       + " · " + dlg.wifiText
+            }
+            // Connected device that isn't paired with this PC yet
+            Rectangle {
+                visible: !dlg.blank && !dlg.reinstall && dlg.board.supports_setup !== false && dlg.isUnpaired
+                Layout.fillWidth: true
+                implicitHeight: pairNoticeRow.implicitHeight + 16
+                radius: 8; color: "#24F59E0B"; border.color: "#55F59E0B"
+                RowLayout {
+                    id: pairNoticeRow
+                    anchors { fill: parent; leftMargin: 12; rightMargin: 12; topMargin: 8; bottomMargin: 8 }
+                    spacing: 10
+                    Text {
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.warn; font.pixelSize: 12
+                        text: dlg.wifiConnected
+                            ? "This panel is connected to Wi-Fi" + (dlg.board.wifi_ip ? " (" + dlg.board.wifi_ip + ")" : "")
+                              + ", but it needs to be paired with this PC."
+                            : dlg.hasWifi
+                            ? "This panel is connected over USB and already has Wi-Fi saved, but it needs to be paired with this PC."
+                            : "This panel is connected over USB, but it needs to be paired with this PC."
+                    }
+                    Pill {
+                        visible: dlg.hasWifi
+                        text: "Pair now"; size: 11; selected: true
+                        onClicked: dlg.pairNow()
+                    }
+                }
+            }
+            // Full reset warning + channel choice
+            Rectangle {
+                visible: dlg.reinstall
+                Layout.fillWidth: true
+                implicitHeight: resetNoticeCol.implicitHeight + 16
+                radius: 8; color: "#24F87171"; border.color: "#55F87171"
+                ColumnLayout {
+                    id: resetNoticeCol
+                    anchors { fill: parent; leftMargin: 12; rightMargin: 12; topMargin: 8; bottomMargin: 8 }
+                    spacing: 8
+                    Text {
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.errText; font.pixelSize: 12
+                        text: "Full reset downloads the latest signed Lumitron firmware, erases all files and settings on this panel "
+                              + "(saved scenes, Wi-Fi, and previous firmware slots), installs a fresh copy, and sets it up below. "
+                              + "Keep the board plugged in until it finishes."
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 8
+                        ToggleSwitch {
+                            text: "Install the beta channel (newer, less tested)"
+                            checked: dlg.beta; onToggled: (next) => dlg.beta = next
+                        }
+                        Item { Layout.fillWidth: true }
+                        Pill { text: "Cancel full reset"; size: 11; flat: true; onClicked: dlg.cancelReinstall() }
+                    }
+                }
             }
             // A new board: Lumitron gets installed first
             Text {
@@ -250,12 +346,12 @@ Popup {
                 checked: dlg.beta; onToggled: (next) => dlg.beta = next
             }
             Text {
-                visible: !dlg.blank && dlg.board.supports_setup === false
+                visible: !dlg.blank && !dlg.reinstall && dlg.board.supports_setup === false
                 Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.errText; font.pixelSize: 12
-                text: "This panel's firmware predates USB setup. Let it update first."
+                text: "This panel's firmware predates USB setup (or is incomplete). Let it update first, or use Full reset below to install the latest firmware."
             }
             ToggleSwitch {
-                visible: dlg.hasWifi; text: "Keep the panel's Wi-Fi"
+                visible: dlg.hasWifi && !dlg.reinstall; text: "Keep the panel's Wi-Fi"
                 checked: dlg.keepWifi; onToggled: (next) => dlg.keepWifi = next
             }
             ColumnLayout {
@@ -276,10 +372,19 @@ Popup {
                     Layout.fillWidth: true; placeholderText: "Network name"; text: dlg.ssid
                     onTextEdited: dlg.ssid = text
                 }
-                TextField {
-                    id: pw
-                    Layout.fillWidth: true; placeholderText: "Wi-Fi password (empty for an open network)"
-                    echoMode: TextInput.Password; inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 6
+                    TextField {
+                        id: pw
+                        Layout.fillWidth: true; placeholderText: "Wi-Fi password (empty for an open network)"
+                        echoMode: dlg.showPw ? TextInput.Normal : TextInput.Password
+                        inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                    }
+                    Pill {
+                        text: dlg.showPw ? "Hide" : "Show"; size: 11; flat: true
+                        tip: dlg.showPw ? "Hide the Wi-Fi password" : "Show the Wi-Fi password"
+                        onClicked: dlg.showPw = !dlg.showPw
+                    }
                 }
             }
             Caption { text: "Timezone (standard time, hours from UTC)" }
@@ -290,21 +395,21 @@ Popup {
             }
             // Hardware: what the box is built like (profile + power). Off = keep the board's own settings.
             Text {
-                visible: !dlg.blank
+                visible: !dlg.blank && !dlg.reinstall
                 Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.dim; font.pixelSize: 11
                 text: "Hardware: " + (dlg.board.profile || "?") + " · " + dlg.powerText
                       + (dlg.sense.pin !== undefined ? " · Molex power " + (dlg.sense.high ? "detected" : "not detected")
                          + " on GP" + dlg.sense.pin + (dlg.sense.configured ? "" : " (not configured)") : "")
             }
             ToggleSwitch {
-                visible: !dlg.blank
+                visible: !dlg.blank && !dlg.reinstall
                 text: "Change hardware settings"
                 checked: dlg.hwEdit; onToggled: (next) => dlg.hwEdit = next
             }
-            // A new board has no size yet: ask up front (columns x LEDs per column, as on the panel's label)
-            Caption { visible: dlg.blank; text: "Panel size (columns x rows)" }
+            // A new board or full reset: ask/confirm panel size up front (columns x LEDs per column, as on the panel's label)
+            Caption { visible: dlg.blank || dlg.reinstall; text: "Panel size (columns x rows)" }
             Flow {
-                visible: dlg.blank
+                visible: dlg.blank || dlg.reinstall
                 Layout.fillWidth: true; spacing: 6
                 Repeater {
                     model: dlg.hwInfo.profiles || []
@@ -369,26 +474,37 @@ Popup {
                 }
             }
             Pill {
-                text: dlg.blank ? "Erase and install Lumitron" : "Save and restart panel"; selected: enabled
-                enabled: (dlg.board.supports_setup === true || dlg.blank) && tzField.acceptableInput
+                text: dlg.blank ? "Erase and install Lumitron"
+                    : dlg.reinstall ? "Erase and install latest firmware"
+                    : (dlg.keepWifi && !dlg.hwEdit && dlg.isUnpaired) ? "Pair with this PC"
+                    : "Save and restart panel"
+                selected: enabled
+                enabled: (dlg.board.supports_setup === true || dlg.blank || dlg.reinstall) && tzField.acceptableInput
                     && (dlg.keepWifi || dlg.ssid !== "")
                     && (!dlg.hwEdit || (railMain.checked ? mainField.acceptableInput : usbField.acceptableInput)
                         && (senseField.text.trim() === "" || senseField.acceptableInput))
                 onClicked: dlg.apply()
             }
-            // Recovery: what the BOOT button does at power-on, without opening the box
-            RowLayout {
-                visible: !dlg.blank
-                spacing: 8
+            // Recovery: rollback (what BOOT does at power-on) or full reset to latest firmware
+            Flow {
+                visible: !dlg.blank && !dlg.reinstall
+                Layout.fillWidth: true; spacing: 8
                 Pill {
                     text: dlg.rbBusy ? "Rolling back…" : dlg.rbConfirm ? "Click again to roll back" : "Roll back to the previous firmware"
                     size: 11; flat: !dlg.rbConfirm; enabled: !dlg.rbBusy && dlg.board.slot !== null && dlg.board.slot !== undefined
                     onClicked: dlg.rollback()
                 }
                 Pill { visible: dlg.rbConfirm; text: "Cancel"; size: 11; flat: true; onClicked: dlg.rbConfirm = false }
+                Pill {
+                    visible: !dlg.rbConfirm
+                    text: "Full reset to latest firmware…"
+                    size: 11; flat: dlg.board.supports_setup !== false; selected: dlg.board.supports_setup === false
+                    enabled: !dlg.rbBusy
+                    onClicked: dlg.enterReinstall()
+                }
             }
             Text {
-                visible: dlg.rbConfirm || dlg.rbMessage !== ""
+                visible: !dlg.reinstall && (dlg.rbConfirm || dlg.rbMessage !== "")
                 Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 11
                 color: dlg.rbMessage !== "" ? Theme.ok : Theme.warn
                 text: dlg.rbMessage !== "" ? dlg.rbMessage
@@ -435,6 +551,7 @@ Popup {
         Text {
             visible: dlg.error !== ""
             Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.errText; font.pixelSize: 12; text: dlg.error
+        }
         }
     }
 

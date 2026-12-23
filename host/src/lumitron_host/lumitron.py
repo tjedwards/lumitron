@@ -78,6 +78,7 @@ class LumitronController(LumitronApiMixin):
         self.host: str | None = None
         self.pong: Pong | None = None
         self.boot_id: int | None = None
+        self._unpaired_panel: tuple[str, str, float] | None = None
         self.panel: dict[str, Any] = {}
         self.diag: dict[str, Any] | None = None  # the panel's `diag` reply for this boot (None: not read / older firmware)
         self._diag_boot: int | None = None       # boot_id that `diag` was read (or given up) for
@@ -240,9 +241,11 @@ class LumitronController(LumitronApiMixin):
 
     # ------------------------------------------------------------------ discovery
     def _on_pong(self, ip: str, pong: Pong) -> None:
-        if (self.pc.device_id and pong.device_id != self.pc.device_id) or (
-            self.pc.fixed_host and ip != self.pc.fixed_host
-        ):
+        if self.pc.device_id and pong.device_id != self.pc.device_id:
+            if pong.device_id and pong.proto in PROTOS:
+                self._unpaired_panel = (pong.device_id, ip, time.monotonic())
+            return
+        if self.pc.fixed_host and ip != self.pc.fixed_host:
             return
         if pong.proto not in PROTOS:
             self._warn_once(
@@ -254,6 +257,7 @@ class LumitronController(LumitronApiMixin):
             if self.host == ip:
                 self.pong = pong
             return
+        self._unpaired_panel = None
         self.host, self.pong, self._fails, self._next_poll, self._sweep_every = ip, pong, 0, 0.0, SWEEP_FIRST_S
         logger.info("Discovered Lumitron coordinator %s at %s (%dx%d, boot %d)",
                     pong.device_id, ip, pong.cols, pong.rows, pong.boot_id)

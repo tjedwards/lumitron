@@ -103,6 +103,22 @@ def port_info(port: str, find_ports: Callable[[], list[Any]] | None = None) -> A
     return next((p for p in (find_ports or panel_usb.find_ports)() if p.device == port), None)
 
 
+def wait_for_bootloader(timeout_s: float = 15.0, find_ports: Callable[[], list[Any]] | None = None,
+                        sleep: Callable[[float], None] = time.sleep,
+                        monotonic: Callable[[], float] = time.monotonic) -> str | None:
+    """The port of the first Espressif board in ROM bootloader mode (not MicroPython), or None on timeout."""
+    find = find_ports or panel_usb.find_ports
+    deadline = monotonic() + timeout_s
+    sleep(FLASH_SETTLE_S)
+    while True:
+        found = [p for p in find() if is_blank(p)]
+        if found:
+            return found[0].device
+        if monotonic() >= deadline:
+            return None
+        sleep(0.5)
+
+
 def wait_for_micropython(timeout_s: float = FLASH_WAIT_S, find_ports: Callable[[], list[Any]] | None = None,
                          sleep: Callable[[float], None] = time.sleep,
                          monotonic: Callable[[], float] = time.monotonic) -> str | None:
@@ -351,6 +367,49 @@ for n in names:
     if n != 'manifest.json':
         os.remove(d + '/' + n)
 """
+
+
+WIPE_FS_CODE = r"""
+import os, sys
+def _rm(p):
+    try:
+        names = os.listdir(p)
+    except OSError:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+        return
+    for n in names:
+        _rm((p.rstrip('/') + '/' + n) if p != '/' else '/' + n)
+    if p != '/':
+        try:
+            os.rmdir(p)
+        except OSError:
+            pass
+for n in os.listdir('/'):
+    if n == 'boot.py':
+        continue
+    _rm('/' + n)
+mods = getattr(sys, 'modules', None)
+if isinstance(mods, dict):
+    for m in list(mods):
+        if m not in ('os', 'sys', 'json', 'binascii', 'hashlib', 'machine', 'network', 'time'):
+            try:
+                del mods[m]
+            except Exception:
+                pass
+"""
+
+
+def board_runtime(panel: Panel) -> dict[str, Any]:
+    """Read MicroPython mpy/version/build/free flash from an open board."""
+    return panel.repl.exec_json(BOARD_CODE, "board check")
+
+
+def wipe_filesystem(panel: Panel) -> None:
+    """Remove every file and directory on the board's flash except /boot.py (replaced by install_release)."""
+    panel.repl.exec(WIPE_FS_CODE, "wipe flash", timeout=30)
 
 
 def boot_file(name: str) -> bytes:

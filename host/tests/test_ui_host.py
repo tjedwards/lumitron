@@ -142,6 +142,11 @@ class UserFacingQml(unittest.TestCase):
         mgr = (PKG / "lumitron_manager.qml").read_text(encoding="utf-8")
         self.assertIn('"Starting Lumitron…"', mgr)
         self.assertIn('"Panel settings error: "', mgr)
+        setup = (PKG / "qml" / "lumitron" / "PanelSetup.qml").read_text(encoding="utf-8")
+        self.assertIn("dlg.showPw ? TextInput.Normal : TextInput.Password", setup)
+        self.assertIn('"Pair now"', setup)
+        self.assertIn('"Full reset to latest firmware…"', setup)
+        self.assertIn("req.reinstall = true", setup)
 
 
 @unittest.skipUnless(HAVE_PYSIDE, "PySide6 not installed (uv sync --extra ui)")

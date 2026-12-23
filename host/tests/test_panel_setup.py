@@ -232,8 +232,17 @@ class PanelTests(FastSleep):
         self.assertEqual(info["wifi_ssid"], "Home")
         self.assertTrue(info["token_set"])
         self.assertIn("/slot_a", b.sys_path)  # put on sys.path when Ctrl-C landed before boot.py did it
+        self.assertFalse(info["wifi_connected"])
+        self.assertEqual(info["wifi_ip"], "")
         self.assertNotIn(PASSWORD, json.dumps(info))
         self.assertNotIn("t" * 22, json.dumps(info))
+
+    def test_info_reports_wifi_connected_and_ip(self):
+        b = board()
+        b.net.connected = True
+        info = pu.Panel.open("x", b).info()
+        self.assertTrue(info["wifi_connected"])
+        self.assertEqual(info["wifi_ip"], "192.168.1.77")
 
     def test_info_legacy_root_install_and_old_firmware(self):
         b = FakeBoard(files={}, supports_setup=False, legacy_secrets={"WIFI_SSID": "Old", "WIFI_PASS": "x"})
@@ -528,6 +537,30 @@ class FlowTests(FastSleep):
         self.assertEqual(got["board"]["device_id"], DID)
         self.assertEqual(got["networks"][0]["ssid"], "Home")
         self.assertTrue(b.reset_scheduled)
+
+    def test_probe_reports_paired_status_without_leaking_token(self):
+        tok = "T" * 22
+        files = slot_files("0.6.0", dict(DEVICE, wifi={"ssid": "Home", "password": PASSWORD}, control_token=tok))
+        got_yes = ps.probe("x", board(files=dict(files)), scan=False, current_pairing=(DID, tok))
+        self.assertTrue(got_yes["board"]["paired"])
+        self.assertNotIn(tok, json.dumps(got_yes))
+        got_wrong_tok = ps.probe("x", board(files=dict(files)), scan=False, current_pairing=(DID, "X" * 22))
+        self.assertFalse(got_wrong_tok["board"]["paired"])
+        got_other_did = ps.probe("x", board(files=dict(files)), scan=False, current_pairing=("other", tok))
+        self.assertFalse(got_other_did["board"]["paired"])
+
+    def test_pair_only_skips_unchanged_device_json_write(self):
+        tok = "K" * 22
+        files = slot_files("0.6.0", dict(DEVICE, wifi={"ssid": "Home", "password": PASSWORD},
+                                         tz={"offset_hours": -6, "us_dst": True}, control_token=tok))
+        b = board(files=files)
+        before = b.fs["/device.json"]
+        res, saved, steps = self.run_setup(b, ps.SetupRequest("x"))
+        self.assertTrue(res.paired)
+        self.assertEqual(saved, [(DID, tok)])
+        self.assertEqual(b.fs["/device.json"], before)
+        self.assertIn(("wifi", "skipped", ""), steps)
+        self.assertIn(("write", "skipped", "settings unchanged"), steps)
 
     def test_restart_reads_info_then_resets(self):
         b = board()
@@ -889,6 +922,28 @@ class CliTests(unittest.TestCase):
             rc = setup_cmd.run(None, args)
         self.assertEqual(rc, 0)
         self.assertEqual(seen_tz, [(-6.0, True)])
+
+    def test_cli_offers_to_keep_existing_wifi_and_pair(self):
+        from lumitron_host import setup_cmd
+
+        args = build_parser().parse_args(["setup", "--port", "COM5", "--tz-offset", "-6", "--us-dst"])
+        seen = []
+
+        async def fake_run_setup(req, progress, save, find_timeout=None):
+            seen.append((req.ssid, req.password))
+            return ps.SetupResult(DID, "0.6.0", "192.168.1.77", True, "ok")
+
+        info = {"device_id": DID, "version": "0.6.0", "micropython": "1.29.0", "supports_setup": True,
+                "wifi_ssid": "Home", "wifi_connected": True, "wifi_ip": "192.168.1.77"}
+        with mock.patch.object(ps, "probe", return_value={"board": info, "networks": []}), \
+                mock.patch.object(setup_cmd, "_ask", return_value="yes"), \
+                mock.patch("getpass.getpass", side_effect=AssertionError("should not ask for password")), \
+                mock.patch.object(ps, "run_setup", side_effect=fake_run_setup), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                redirect_stdout(io.StringIO()):
+            rc = setup_cmd.run(None, args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [(None, None)])
 
 
 if __name__ == "__main__":

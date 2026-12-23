@@ -318,6 +318,17 @@ class HttpRoutes(PanelCase):
             code, body = await self.http("POST", "/lumitron/ui", {})
             self.assertEqual(code, 404)
 
+    async def test_unpaired_panel_reported_while_offline_and_cleared_on_pairing(self) -> None:
+        from lumitron_host.lumitron_client import Pong
+
+        ctl = self.controller({"presence": "present"}, pc={"device_id": "panel-aaa", "token": "t" * 20})
+        ctl.started = True
+        self.assertIsNone(ctl.get_state()["unpaired_panel"])
+        ctl._on_pong("192.168.1.99", Pong(21, 32, 1, "panel-bbb", 1))
+        self.assertEqual(ctl.get_state()["unpaired_panel"], {"device_id": "panel-bbb", "host": "192.168.1.99"})
+        await ctl.save_pairing("panel-bbb", "n" * 22)
+        self.assertIsNone(ctl.get_state()["unpaired_panel"])
+
 
 if __name__ == "__main__":
     unittest.main()

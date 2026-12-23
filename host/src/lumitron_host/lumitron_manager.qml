@@ -220,7 +220,7 @@ ApplicationWindow {
         }
 
         Rectangle {      // this PC isn't paired with the panel: the only way in is USB setup
-            visible: Store.needsPairing
+            visible: Store.needsPairing || Store.unpairedPanel !== null
             Layout.fillWidth: true
             implicitHeight: 36
             color: "#28F59E0B"
@@ -229,8 +229,16 @@ ApplicationWindow {
                 spacing: 10
                 Text {
                     Layout.fillWidth: true
-                    text: Store.pairing === "refused"
-                        ? "Found Lumitron " + (Store.st.device_id || "") + ", but this PC isn't paired with it. Plug it in over USB to pair."
+                    text: Store.unpairedPanel !== null
+                        ? "Lumitron " + Store.unpairedPanel.device_id + " is connected on the network"
+                          + (Store.usbPort !== "" ? " (and over USB on " + Store.usbPort + ")" : "")
+                          + ", but it needs to be paired with this PC."
+                        : Store.pairing === "refused"
+                        ? (Store.usbPort !== ""
+                           ? "Lumitron " + (Store.st.device_id || "") + " is connected (" + Store.usbPort + "), but it needs to be paired with this PC."
+                           : "Found Lumitron " + (Store.st.device_id || "") + ", but this PC isn't paired with it. Plug it in over USB to pair.")
+                        : Store.usbPort !== ""
+                        ? "A Lumitron panel is connected over USB (" + Store.usbPort + "), but it needs to be paired with this PC."
                         : "This PC isn't paired with a Lumitron panel yet. Plug the panel in over USB to pair."
                     color: Theme.warn
                     font { pixelSize: 12; weight: Font.Medium }
@@ -257,7 +265,7 @@ ApplicationWindow {
                 Text {
                     Layout.fillWidth: true
                     text: Store.restartMessage !== "" ? Store.restartMessage
-                        : "The panel is plugged in over USB but isn't answering on the network. It may be stuck, or its Wi-Fi changed."
+                        : "The panel is plugged in over USB but isn't answering on the network. It may need to be paired, be stuck, or need its Wi-Fi updated."
                     color: Theme.warn
                     font { pixelSize: 12; weight: Font.Medium }
                     elide: Text.ElideRight
@@ -270,7 +278,7 @@ ApplicationWindow {
                     onClicked: Store.restartPanel()
                 }
                 Pill {
-                    text: "Set up Wi-Fi again…"
+                    text: "Pair / Set up…"
                     size: 11; implicitHeight: 24
                     enabled: !Store.restarting
                     onClicked: settingsTab.openSetup()

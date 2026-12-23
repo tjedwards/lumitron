@@ -220,7 +220,8 @@ class SetupRequest:
     test_wifi: bool = True
     hardware: dict[str, Any] | None = None  # None: keep the panel's profile and power settings
     install: bool = False            # a blank board: erase it and install Lumitron first (needs hardware)
-    channel: str = "stable"          # with install: the release channel to install and follow
+    channel: str = "stable"          # with install/reinstall: the release channel to install and follow
+    reinstall: bool = False          # an existing board: full reset to the latest signed firmware (needs hardware)
 
 
 @dataclass
@@ -240,7 +241,8 @@ def hardware_info() -> dict[str, Any]:
     return {"presets": HARDWARE_PRESETS, "profiles": list(PROFILES), "min_usb_ma": {p: min_usb_ma(p) for p in PROFILES}}
 
 
-def probe(port: str, transport: Any = None, scan: bool = True) -> dict[str, Any]:
+def probe(port: str, transport: Any = None, scan: bool = True,
+          current_pairing: tuple[str | None, str] | None = None) -> dict[str, Any]:
     """Board info (+ the networks it sees), then reset it so it isn't left halted. Blocking.
     A blank board (no MicroPython yet) isn't opened: ``board`` is ``{"blank": true, ...}``."""
     usb = pi.port_info(port)
@@ -251,6 +253,16 @@ def probe(port: str, transport: Any = None, scan: bool = True) -> dict[str, Any]
     panel = Panel.open(port, transport)
     try:
         info = panel.info()
+        if current_pairing is not None:
+            pc_did, pc_tok = current_pairing
+            paired = False
+            if pc_did and pc_tok and info.get("device_id") == pc_did:
+                try:
+                    dev = panel.read_device_json()
+                except PanelUsbError:
+                    dev = None
+                paired = bool(dev and dev.get("control_token") == pc_tok)
+            info["paired"] = paired
         nets = panel.scan_wifi() if scan else []
     finally:
         panel.reset()
@@ -335,6 +347,86 @@ def install_phase(req: SetupRequest, progress: Progress, transport: Any = None) 
         raise SetupError(str(e)) from e
 
 
+def reinstall_phase(req: SetupRequest, progress: Progress, transport: Any = None) -> str:
+    """Blocking: full reset of an existing board to the latest signed release (panel_install.py).
+    If MicroPython already matches the release, wipes flash storage and reinstalls over the raw REPL;
+    otherwise enters the ROM bootloader, flashes MicroPython, then installs. If the board is already
+    blank (ROM bootloader), delegates to install_phase."""
+    usb = pi.port_info(req.port)
+    if usb is not None and pi.is_blank(usb):
+        return install_phase(req, progress, transport)
+    try:
+        progress("release", "running", req.channel)
+        rel = pi.fetch_release(req.channel, progress=_percent(progress, "release", "downloading"))
+        progress("release", "done", f"Lumitron {rel.version} ({rel.channel})")
+        m = rel.manifest
+        mp = m["micropython"]
+        try:
+            panel = Panel.open(req.port, transport)
+        except PanelUsbError as e:
+            raise SetupError(str(e)) from e
+        try:
+            rt = pi.board_runtime(panel)
+            have = (rt.get("mpy"), rt.get("version"), rt.get("build"))
+            want = (m["mpy"], mp["version"], mp["build"])
+            if have == want:
+                progress("image", "skipped", f"MicroPython {mp['version']} already installed")
+                progress("flash", "running", "wiping the board's storage")
+                pi.wipe_filesystem(panel)
+                progress("flash", "done", "board storage wiped")
+                progress("install", "running", f"Lumitron {rel.version}")
+                pi.install_release(panel, rel, progress=_percent(progress, "install", f"Lumitron {rel.version}"))
+                panel.close()
+                progress("install", "done", f"Lumitron {rel.version} ({rel.channel})")
+                return req.port
+        except PanelUsbError as e:
+            panel.reset()
+            raise SetupError(f"resetting Lumitron failed: {e}") from e
+        except BaseException:
+            panel.close()
+            raise
+        # MicroPython build/version differs: download the pinned image, enter bootloader, flash and install
+        progress("image", "running", f"MicroPython {mp['version']}")
+        try:
+            image = pi.fetch_micropython(rel, progress=_percent(progress, "image", f"MicroPython {mp['version']}"))
+        except BaseException:
+            panel.reset()
+            raise
+        progress("image", "done", f"MicroPython {mp['version']} ({mp['build']}), verified")
+        progress("flash", "running", "switching the board to flashing mode")
+        try:
+            panel.enter_bootloader()
+        except PanelUsbError as e:
+            raise SetupError("could not switch the board to flashing mode automatically: unplug it, hold its "
+                             "BOOT button while plugging it back in, then run setup again") from e
+        boot_port = pi.wait_for_bootloader()
+        if boot_port is None:
+            raise SetupError("the board did not enter flashing mode: unplug it, hold its BOOT button while "
+                             "plugging it back in, then run setup again")
+        progress("flash", "running", "erasing and writing the board (about a minute)")
+        pi.flash(boot_port, image)
+        port = pi.wait_for_micropython()
+        if port is None:
+            raise SetupError("the board did not come back after the flash: unplug it, plug it back in, then run the "
+                             "setup again")
+        progress("flash", "done", f"MicroPython {mp['version']} on {port}")
+        progress("install", "running", f"Lumitron {rel.version}")
+        try:
+            panel2 = Panel.open(port, transport)
+        except PanelUsbError as e:
+            raise SetupError(str(e)) from e
+        try:
+            pi.install_release(panel2, rel, progress=_percent(progress, "install", f"Lumitron {rel.version}"))
+        except PanelUsbError as e:
+            raise SetupError(f"installing Lumitron failed: {e}") from e
+        finally:
+            panel2.close()
+        progress("install", "done", f"Lumitron {rel.version} ({rel.channel})")
+        return port
+    except pi.InstallError as e:
+        raise SetupError(str(e)) from e
+
+
 def usb_phase(req: SetupRequest, progress: Progress,
               transport: Any = None) -> tuple[Panel, dict[str, Any], str, str | None]:
     """Blocking USB part: connect, check, test Wi-Fi, write device.json. Returns (panel, info, token, test ip)
@@ -373,10 +465,13 @@ def usb_phase(req: SetupRequest, progress: Progress,
             if hw is None:
                 raise SetupError(why)
         new, token = merge_device_json(existing, req.ssid, req.password, req.tz, hardware=hw)
-        if req.install:   # follow the channel it was installed from
+        if req.install or req.reinstall:   # follow the channel it was installed from
             new["channel"] = req.channel
-        panel.write_device_json(new)
-        progress("write", "done", "device.json saved and verified")
+        if existing is not None and new == existing:
+            progress("write", "skipped", "settings unchanged")
+        else:
+            panel.write_device_json(new)
+            progress("write", "done", "device.json saved and verified")
         return panel, info, token, test_ip
     except BaseException as e:
         panel.reset()
@@ -465,12 +560,15 @@ async def _run_setup(req: SetupRequest, progress: Progress, save_pairing: Callab
         why = check_tz(*req.tz)
         if why:
             raise SetupError(why)
-    if req.install:
+    if req.install or req.reinstall:
         if req.hardware is None:
             raise SetupError("a new board needs its panel size and power settings")
         if req.channel not in ("stable", "beta"):
             raise SetupError('channel must be "stable" or "beta"')
-        req.port = await asyncio.to_thread(install_phase, req, progress, transport)
+        if req.reinstall:
+            req.port = await asyncio.to_thread(reinstall_phase, req, progress, transport)
+        else:
+            req.port = await asyncio.to_thread(install_phase, req, progress, transport)
     panel, info, token, test_ip = await asyncio.to_thread(usb_phase, req, progress, transport)
     device_id = str(info.get("device_id") or "")
     try:
@@ -617,7 +715,9 @@ class SetupService:
                 return 400, {"error": 'POST {"port": "..."}'}
             async with self._usb:
                 try:
-                    return 200, await asyncio.to_thread(probe, port, self._transport(port), bool(data.get("scan", True)))
+                    return 200, await asyncio.to_thread(
+                        probe, port, self._transport(port), bool(data.get("scan", True)), self.current_pairing()
+                    )
                 except PanelUsbError as e:
                     return 502, {"error": str(e)}
         if path == "/lumitron/setup/restart":
@@ -683,15 +783,20 @@ class SetupService:
             if why:
                 return None, why
         install = data.get("install", False)
+        reinstall = data.get("reinstall", False)
         channel = data.get("channel", "stable")
         if not isinstance(install, bool):
             return None, "install must be true or false"
-        if install and hw is None:
+        if not isinstance(reinstall, bool):
+            return None, "reinstall must be true or false"
+        if (install or reinstall) and hw is None:
             return None, "a new board needs hardware (panel size and power)"
+        if reinstall and ssid is None:
+            return None, "a full reset needs a Wi-Fi network"
         if channel not in ("stable", "beta"):
             return None, 'channel must be "stable" or "beta"'
         return SetupRequest(port, ssid, password if ssid is not None else None, tz,  # type: ignore[arg-type]
-                            bool(data.get("test_wifi", True)), hw, install, channel), ""
+                            bool(data.get("test_wifi", True)), hw, install, channel, reinstall), ""
 
     def _start(self, coro: Awaitable[None]) -> None:
         self.state, self.steps, self.result, self.error = "running", {}, None, ""

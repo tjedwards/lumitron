@@ -335,6 +335,13 @@ import machine
 machine.Timer(0).init(mode=machine.Timer.ONE_SHOT, period=300, callback=lambda t: machine.reset())
 """
 
+BOOTLOADER_CODE = """
+import machine
+if not hasattr(machine, 'bootloader'):
+    raise RuntimeError('no machine.bootloader')
+machine.Timer(0).init(mode=machine.Timer.ONE_SHOT, period=300, callback=lambda t: machine.bootloader())
+"""
+
 # "Roll back panel" over USB: what the BOOT button does at power-on (slotboot.boot, protocol/OTA.md section 5),
 # without opening the box: previous slot active, never on trial, automatic installs held until a manual update.
 ROLLBACK_CODE = r"""
@@ -420,12 +427,23 @@ try:   # live Molex sense reading (the app is stopped, so the pin is free): the 
              'configured': bool(pw and pw.get('sense_pin') is not None)}
 except Exception:
     pass
+wc = False
+wip = ''
+try:
+    import network
+    _w = network.WLAN(network.STA_IF)
+    if _w.active() and _w.isconnected():
+        wc = True
+        wip = _w.ifconfig()[0]
+except Exception:
+    pass
 s = os.statvfs('/')
 print(json.dumps({'device_id': did, 'micropython': '.'.join(str(x) for x in sys.implementation.version[:3]),
     'build': getattr(sys.implementation, '_build', None), 'mpy': getattr(sys.implementation, '_mpy', None),
     'slot': slot, 'version': ver or ('dev' if not slot else None), 'supports_setup': sup,
     'name': d.get('name'), 'profile': d.get('profile'), 'wifi_ssid': ssid if isinstance(ssid, str) else '',
-    'wifi_in_device_json': bool(w), 'wifi_networks': nets, 'legacy_secrets': ls is not None,
+    'wifi_in_device_json': bool(w), 'wifi_networks': nets, 'wifi_connected': wc, 'wifi_ip': wip,
+    'legacy_secrets': ls is not None,
     'token_set': bool(d.get('control_token') or getattr(ls, 'CONTROL_TOKEN', '')),
     'tz': d.get('tz'), 'channel': d.get('channel'), 'auto_update': d.get('auto_update'),
     'reset_cause': rc, 'uptime_ms': up, 'power': pw, 'sense': sense,
@@ -625,6 +643,14 @@ class Panel:
 
     def reset(self) -> None:
         self.repl.reset()
+
+    def enter_bootloader(self) -> None:
+        """Schedule machine.bootloader() so the chip re-enumerates in ROM download mode, then close the port."""
+        try:
+            self.repl.exec(BOOTLOADER_CODE, "bootloader", timeout=3)
+        finally:
+            self.repl.in_raw = False
+            self.repl.close()
 
     def close(self) -> None:
         self.repl.close()

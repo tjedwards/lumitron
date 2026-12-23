@@ -305,6 +305,19 @@ class InstallTests(FastSleep):
         with self.assertRaisesRegex(pi.InstallError, "update the app"):
             pi.install_release(pu.Panel.open("x", fresh_board()), rel)
 
+    def test_wipe_filesystem_removes_everything_except_boot_py(self):
+        b = fresh_board()
+        b.fs["/slot_a/old.mpy"] = b"1"
+        b.fs["/slot_b/old.mpy"] = b"2"
+        b.fs["/lumitron.json"] = b"{}"
+        b.fs["/device.json"] = b"{}"
+        b.fs["/ota_key.json"] = b"{}"
+        b.fs["/main.py"] = b"x"
+        panel = pu.Panel.open("x", b)
+        pi.wipe_filesystem(panel)
+        self.assertEqual(set(b.fs), {"/boot.py"})
+        self.assertEqual(b.dirs, {"/"})
+
 
 BLANK = pu.PortInfo("/dev/ttyACM0", "USB JTAG/serial debug unit", 0x303A, 0x1001, None)
 PANEL = pu.PortInfo("/dev/ttyACM0", "Board in FS mode", 0x303A, 0x4001, None)
@@ -392,6 +405,66 @@ class FlowTests(FastSleep):
         self.assertIn("presets", got["hardware"])
         self.assertEqual(self.board.execs, [])
 
+    def test_reinstall_matching_micropython_wipes_and_installs_without_esptool(self):
+        self.ports = [PANEL]
+        self.board.fs["/slot_b/stale.mpy"] = b"stale"
+        self.board.fs["/lumitron.json"] = b'{"selection":{"scene":"fire"}}'
+        self.board.fs["/device.json"] = b'{"control_token":"oldtoken123456789012","name":"old"}'
+        req = ps.SetupRequest("/dev/ttyACM0", "Home", PASSWORD, (-6, True), hardware=HW, reinstall=True,
+                              channel="stable")
+        res, steps, saved = self.run_setup(req)
+        self.assertTrue(res.paired, res.message)
+        self.assertEqual(self.flashed, [])
+        self.assertIn(("image", "skipped", "MicroPython 1.29.0 already installed"), steps)
+        self.assertIn(("flash", "done", "board storage wiped"), steps)
+        self.assertNotIn("/slot_b/stale.mpy", self.board.fs)
+        self.assertNotIn("/lumitron.json", self.board.fs)
+        self.assertIn("/slot_a/lumitron_coord.mpy", self.board.fs)
+        dev = json.loads(self.board.fs["/device.json"])
+        self.assertNotEqual(dev["control_token"], "oldtoken123456789012")
+        self.assertEqual(dev["channel"], "stable")
+        self.assertEqual(dev["wifi"], {"ssid": "Home", "password": PASSWORD})
+        self.assertEqual(saved[0][1], dev["control_token"])
+
+    def test_reinstall_mismatched_micropython_enters_bootloader_and_flashes(self):
+        self.ports = [PANEL]
+        old_board = ReopenableBoard(files={"/boot.py": b""}, mpy=6, mp_version=(1, 24, 0, ""))
+        self.board = old_board
+        new_board = fresh_board()
+
+        def fake_flash(port, image, run=None):
+            self.flashed.append((port, image))
+            self.board = new_board
+
+        req = ps.SetupRequest("/dev/ttyACM0", "Home", PASSWORD, (-6, True), hardware=HW, reinstall=True,
+                              channel="stable")
+        steps, saved = [], []
+
+        async def save(device_id, token):
+            saved.append((device_id, token))
+
+        with mock.patch.object(pi, "wait_for_bootloader", lambda *a, **kw: "/dev/ttyACM0"), \
+                mock.patch.object(pi, "flash", fake_flash):
+            # Panel.open uses the transport we pass: swap via a small proxy
+            class SwapTransport:
+                def __getattr__(_, name):
+                    return getattr(self.board, name)
+
+            res = asyncio.run(ps.run_setup(req, lambda s, st, d: steps.append((s, st, d)), save, SwapTransport(), 5.0,
+                                           client_factory()))
+        self.assertTrue(res.paired, res.message)
+        self.assertTrue(old_board.bootloader_scheduled)
+        self.assertEqual(len(self.flashed), 1)
+        self.assertIn("/slot_a/lumitron_coord.mpy", new_board.fs)
+
+    def test_reinstall_bootloader_failure_explains_boot_button(self):
+        self.ports = [PANEL]
+        self.board = ReopenableBoard(files={"/boot.py": b""}, mpy=6, mp_version=(1, 24, 0, ""), has_bootloader=False)
+        req = ps.SetupRequest("/dev/ttyACM0", "Home", PASSWORD, (-6, True), hardware=HW, reinstall=True)
+        with self.assertRaisesRegex(ps.SetupError, "BOOT button"):
+            self.run_setup(req)
+        self.assertEqual(self.flashed, [])
+
 
 class ServiceTests(unittest.TestCase):
     def test_request_validation(self):
@@ -407,7 +480,18 @@ class ServiceTests(unittest.TestCase):
         req, why = ps.SetupService._request(dict(base, install=True, hardware=HW, channel="beta"))
         self.assertEqual((req.install, req.channel, why), (True, "beta", ""))
         req, _ = ps.SetupService._request(base)
-        self.assertEqual((req.install, req.channel), (False, "stable"))
+        self.assertEqual((req.install, req.channel, req.reinstall), (False, "stable", False))
+        # reinstall validation
+        req, why = ps.SetupService._request(dict(base, reinstall=True))
+        self.assertIsNone(req)
+        self.assertIn("hardware", why)
+        req, why = ps.SetupService._request({"port": "/dev/ttyACM0", "reinstall": True, "hardware": HW})
+        self.assertIsNone(req)
+        self.assertIn("Wi-Fi", why)
+        req, why = ps.SetupService._request(dict(base, reinstall="yes", hardware=HW))
+        self.assertIsNone(req)
+        req, why = ps.SetupService._request(dict(base, reinstall=True, hardware=HW, channel="beta"))
+        self.assertEqual((req.reinstall, req.channel, why), (True, "beta", ""))
 
 
 class CliTests(unittest.TestCase):
@@ -450,6 +534,47 @@ class CliTests(unittest.TestCase):
         self.assertTrue(req.install)
         self.assertEqual(req.hardware, {"profile": "21x32", "power": {"sense_pin": 4, "usb_total_ma": 650}})
         self.assertEqual(req.channel, "stable")
+
+    def test_cli_reset_flag_and_confirmation(self):
+        from lumitron_host import setup_cmd
+
+        a = build_parser().parse_args(["setup", "--reset", "--yes", "--channel", "beta"])
+        self.assertEqual((a.reset, a.yes, a.channel), (True, True, "beta"))
+        board_info = {"board": {"blank": False, "device_id": "a1b2", "version": "0.5.0", "micropython": "1.29.0",
+                                "supports_setup": False, "profile": "21x32", "power": HW["power"]},
+                      "networks": [], "hardware": ps.hardware_info()}
+        # Declined confirmation changes nothing
+        args_no = build_parser().parse_args(["setup", "--port", "/dev/ttyACM0", "--ssid", "Home", "--reset"])
+        with mock.patch.object(ps, "probe", return_value=board_info), \
+                mock.patch.object(setup_cmd, "_ask", return_value="no"), \
+                mock.patch.object(ps, "run_setup") as run, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(setup_cmd.run(None, args_no), 1)
+        run.assert_not_called()
+        self.assertIn("WIPE", out.getvalue())
+
+        # --reset --keep-wifi refused
+        args_bad = build_parser().parse_args(["setup", "--port", "/dev/ttyACM0", "--reset", "--keep-wifi", "--yes"])
+        with mock.patch.object(ps, "probe", return_value=board_info), \
+                mock.patch.object(ps, "run_setup") as run, redirect_stdout(io.StringIO()):
+            self.assertEqual(setup_cmd.run(None, args_bad), 1)
+        run.assert_not_called()
+
+        # --reset --yes builds reinstall=True request
+        args_yes = build_parser().parse_args(["setup", "--port", "/dev/ttyACM0", "--ssid", "Home", "--reset",
+                                              "--yes", "--tz-offset", "-6", "--no-us-dst"])
+        got = {}
+
+        async def fake_run(req, progress, save, find_timeout=None):
+            got["req"] = SimpleNamespace(**vars(req))
+            return ps.SetupResult("a1b2", "0.6.0", "192.168.1.77", True, "ok")
+
+        with mock.patch.object(ps, "probe", return_value=board_info), \
+                mock.patch("getpass.getpass", return_value=PASSWORD), \
+                mock.patch.object(ps, "run_setup", fake_run), redirect_stdout(io.StringIO()):
+            self.assertEqual(setup_cmd.run(None, args_yes), 0)
+        self.assertTrue(got["req"].reinstall)
+        self.assertFalse(got["req"].install)
+        self.assertEqual(got["req"].hardware, HW)
 
 
 if __name__ == "__main__":

@@ -82,6 +82,9 @@ QtObject {
     readonly property string pairing: String(st.pairing || "")
     readonly property bool needsPairing: apiUp && st.enabled === true
         && (pairing === "refused" || (pairing === "none" && !panelOnline))
+    // Another Lumitron answering on the LAN while our paired panel is offline: { device_id, host } or null
+    readonly property var unpairedPanel: apiUp && st.enabled === true && !st.suspended && !panelOnline
+        && st.unpaired_panel && st.unpaired_panel.device_id ? st.unpaired_panel : null
     // "Seen on USB, not on the network": an in-PC panel always hangs off USB, so this only counts once the panel has
     // been silent on the LAN for USB_GRACE_MS (a reboot or an update takes less), and never mid-update.
     readonly property int usbGraceMs: 60000
@@ -90,8 +93,8 @@ QtObject {
     property double nowMs: 0
     property bool restarting: false
     property string restartMessage: ""
-    readonly property bool usbOnly: apiUp && st.enabled === true && !st.suspended && !needsPairing && !panelOnline
-        && !updateBusy && usbPort !== "" && offlineSince > 0 && nowMs - offlineSince >= usbGraceMs
+    readonly property bool usbOnly: apiUp && st.enabled === true && !st.suspended && !needsPairing && !unpairedPanel
+        && !panelOnline && !updateBusy && usbPort !== "" && offlineSince > 0 && nowMs - offlineSince >= usbGraceMs
     onPanelOnlineChanged: {
         offlineSince = panelOnline ? 0 : Date.now();
         if (panelOnline) { usbPort = ""; restartMessage = ""; }
@@ -135,7 +138,9 @@ QtObject {
         : !apiUp ? "Lumitron offline"
         : !st.enabled ? "Panel control disabled"
         : st.suspended ? "Suspended"
-        : needsPairing ? (pairing === "refused" ? "Not paired with this panel" : "Not paired yet")
+        : needsPairing ? (usbPort !== "" ? "Connected over USB · needs pairing"
+                          : pairing === "refused" ? "Not paired with this panel" : "Not paired yet")
+        : unpairedPanel ? "Panel found · needs pairing"
         : usbOnly ? "Seen on USB, not on the network"
         : !panelOnline ? "Searching for panel…"
         : switching.status === "switching" ? "Switching…"

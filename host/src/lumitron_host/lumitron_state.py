@@ -414,6 +414,15 @@ class LumitronApiMixin:
             return "none"  # a panel with a token refuses us too: still a new install, not a lost pairing
         return "refused" if self.last_error == "bad token" else "ok"
 
+    def unpaired_panel_view(self) -> dict[str, str] | None:
+        """Another Lumitron answering BPONG on the LAN while our paired panel is offline."""
+        if self.panel:
+            return None
+        up = getattr(self, "_unpaired_panel", None)
+        if not up or time.monotonic() - up[2] > 90.0 or up[0] == self.pc.device_id:
+            return None
+        return {"device_id": up[0], "host": up[1]}
+
     def get_health(self) -> dict[str, Any]:
         """GET /lumitron/health (lumitron_state.health_view)."""
         dev = self._device() if self.panel or self.pong else None
@@ -442,6 +451,7 @@ class LumitronApiMixin:
             "leases": {k: v[0] for k, v in self.keeper.sent.items()},
             "error": self.last_error,
             "pairing": self.pairing_state(),
+            "unpaired_panel": self.unpaired_panel_view(),
             "reported": {**{k: p.get(k) for k in REPORTED_KEYS}, "online": bool(p)},
             "desired": {"selection": sel, "settings": self.file.settings},
             "switching": self.switch.view(),
@@ -614,6 +624,7 @@ class LumitronApiMixin:
             if new != cfg:
                 self._commit(new, debounce=False)
         self._next_poll = 0.0
+        self._unpaired_panel = None
         if getattr(self, "_next_probe", None) is not None:
             self._next_probe = 0.0
         if getattr(self, "_next_sweep", None) is not None:
