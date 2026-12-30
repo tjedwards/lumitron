@@ -67,7 +67,7 @@ import scenes
 from lumitron_net import Net
 from lumitron_out import Output
 from lumitron_power import Power
-from lumitron_run import IS_MICROPYTHON, Ctx, asyncio, frame_hash, sleep_ms, ticks_add, ticks_diff, ticks_ms
+from lumitron_run import IS_MICROPYTHON, Ctx, asyncio, frame_hash, sleep_ms, ticks_add, ticks_diff, ticks_ms, wait_event
 
 if IS_MICROPYTHON:
     import machine
@@ -115,7 +115,10 @@ KEEP_MODULES = (
 # play used that heap up within an hour or two of "random" and forced a reset (LOW_EXEC_KB). Kept, their code is
 # compiled once; their module-level data is fixed tables, and each run() builds its own state.
 # tools/check_runtime.py checks every bundled module with such functions is here or in KEEP_MODULES.
-KEEP_NATIVE = ("lumitron_parallax", "demo_fire", "demo_matrix", "demo_mouse", "demo_marquee")
+KEEP_NATIVE = (
+    "lumitron_parallax", "demo_fire", "demo_matrix", "demo_mouse", "demo_marquee",
+    "demo_skycolor", "demo_spin",
+)
 WDT_FEED_MS = 1000           # feed the frozen layer's trial watchdog (slotboot, 60 s timeout) this often
 BUTTON_PIN = 0               # BOOT button (GPIO0, active low): a short press skips to the next "random" pick
 BUTTON_DEBOUNCE_MS = 30      # a level must hold this long to count
@@ -264,27 +267,33 @@ def _selectable(name):
 
 
 # --- Resume state in RTC memory (survives reset, no flash wear; shares RTC JSON with slotboot) ---
+_RTC_CACHE = None
+
+
 def load_resume():
+    global _RTC_CACHE
     if not IS_MICROPYTHON:
         return {}
-    try:
-        raw = machine.RTC().memory()
-        if raw:
-            obj = json.loads(raw)
+    if _RTC_CACHE is None:
+        _RTC_CACHE = {}
+        try:
+            raw = machine.RTC().memory()
+            obj = json.loads(raw) if raw else None
             if isinstance(obj, dict):
-                return obj
-    except Exception:
-        pass
-    return {}
+                _RTC_CACHE = obj
+        except Exception:
+            pass
+    return dict(_RTC_CACHE)
 
 
 def save_resume(state):
     if not IS_MICROPYTHON:
         return
     try:
-        cur = load_resume()
-        cur.update(state)
-        machine.RTC().memory(json.dumps(cur).encode())
+        if _RTC_CACHE is None:
+            load_resume()
+        _RTC_CACHE.update(state)
+        machine.RTC().memory(json.dumps(_RTC_CACHE).encode())
     except Exception as e:
         print("[coord] RTC memory write failed: %s" % e)
 
@@ -382,6 +391,8 @@ class Coordinator:
         self._wdt_t = 0
         self.button = Button()
         self._skip_t = None        # last button skip (ticks)
+        self._wake = asyncio.Event()
+        self._hk_wake = asyncio.Event()
         self.ota = None
         if config is not None:
             self._apply_config(config)
@@ -709,6 +720,7 @@ class Coordinator:
                     e["leased"] = True
                     self.pending = e
             self.switch_to = "orient"
+            self._wake.set()
         return True
 
     def set_preview(self, invert_x=None, invert_y=None, show_orientation=True, for_s=None):
@@ -763,6 +775,7 @@ class Coordinator:
         if (self.selection != prev_sel and self.current is not None
                 and not (self.current_entry is not None and self.current_entry.get("leased"))):
             self.switch_to = self.selection
+            self._wake.set()
 
     def read_config_doc(self):
         """Return (config_dict, config_hash) for the persisted lumitron.json (or {} if absent)."""
@@ -909,30 +922,20 @@ class Coordinator:
         conf = self.config.get("overlays")
         return conf if isinstance(conf, dict) else {}
 
-    def _clock_options(self, scene=None):
-        """Effective clock options for `scene` (default: the running scene, else the selection):
-        its own scenes.<scene>.clock object replaces the global selection.overlays.clock options
-        (no key merge). Whether the clock shows at all is global (_overlay_conf)."""
+    def _ov_options(self, key, scene=None):
+        """Effective overlay options (`clock` or `marquee`) for `scene`: scenes.<scene>.<key>
+        replaces selection.overlays.<key> (no key merge). Visibility stays global."""
         sc = scene if scene is not None else (self.current or self.selection)
         sc_cfg = self.config.get("scenes")
         own = sc_cfg.get(sc) if isinstance(sc_cfg, dict) else None
-        own = own.get("clock") if isinstance(own, dict) else None
+        own = own.get(key) if isinstance(own, dict) else None
         if isinstance(own, dict):
             return own
-        glob = self._overlay_conf().get("clock")
+        glob = self._overlay_conf().get(key)
         return glob if isinstance(glob, dict) else {}
 
-    def _marquee_options(self, scene=None):
-        """Effective marquee overlay options for `scene`: scenes.<scene>.marquee replaces
-        selection.overlays.marquee (global switch)."""
-        sc = scene if scene is not None else (self.current or self.selection)
-        sc_cfg = self.config.get("scenes")
-        own = sc_cfg.get(sc) if isinstance(sc_cfg, dict) else None
-        own = own.get("marquee") if isinstance(own, dict) else None
-        if isinstance(own, dict):
-            return own
-        glob = self._overlay_conf().get("marquee")
-        return glob if isinstance(glob, dict) else {}
+    def _clock_options(self, scene=None):
+        return self._ov_options("clock", scene)
 
     def _ensure_marquee_link(self, want):
         if want:
@@ -972,7 +975,7 @@ class Coordinator:
         if marquee is not None and marquee is not False:
             import ov_marquee
             if ov_marquee.supported(self.cfg):
-                settings = self._marquee_options()
+                settings = self._ov_options("marquee")
                 if prev_mq is not None:
                     prev_mq.link = prev_mq.sc.link = self._ensure_marquee_link(True)
                     prev_mq.update(settings)
@@ -998,7 +1001,7 @@ class Coordinator:
                 ovs[ovs.index(ov)] = new
         mq = self._find_overlay("marquee")
         if mq is not None and getattr(mq, "src", None) is not None:
-            want = self._marquee_options(scene)
+            want = self._ov_options("marquee", scene)
             if want != mq.src:
                 mq.update(want)
                 mq.src = want
@@ -1159,7 +1162,7 @@ class Coordinator:
                 if entry is None:
                     # Nothing playable (selected scene failing): stay dark until retry or command
                     self.out.blank()
-                    await sleep_ms(1000)
+                    await wait_event(self._wake, 1000)
                     continue
                 await self.play(entry)
                 await self._check_heap()
@@ -1246,9 +1249,11 @@ class Coordinator:
         end = 0
         self._fading_out = False
         self._t0 = ticks_ms()
+        self._wake.clear()
         try:
             while not task.done():
-                el = ticks_diff(ticks_ms(), self._t0)
+                now = ticks_ms()
+                el = ticks_diff(now, self._t0)
                 if not self._fading_out:
                     early = self.switch_to is not None or self._stopping() or self.maintenance is not None
                     dur = self._dur
@@ -1274,7 +1279,14 @@ class Coordinator:
                 elif fade_in > 0 and el < fade_in:
                     lv = el / fade_in
                 else:
-                    lv = 1.0
+                    self.out.level = 1.0
+                    wait = 1000
+                    if self._dur is not None:
+                        wait = min(wait, self._dur - out_len - el)
+                    if self.stop_at is not None:
+                        wait = min(wait, ticks_diff(self.stop_at, now))
+                    await wait_event(self._wake, wait)
+                    continue
                 self.out.level = 0.0 if lv < 0.0 else (1.0 if lv > 1.0 else lv)
                 await sleep_ms(TICK_MS)
         finally:
@@ -1319,6 +1331,8 @@ class Coordinator:
             print_exc(e)
             failed[0] = True
             failed[1] = e
+        finally:
+            self._wake.set()
 
     def _fail(self, name):
         self.failed_until[name] = ticks_add(ticks_ms(), SKIP_FAILED_S * 1000)
@@ -1364,6 +1378,7 @@ class Coordinator:
         self._dim_to = level
         self._dim_t0 = ticks_ms()
         self._dim_ms = max(0, int(fade_ms))
+        self._hk_wake.set()
 
     def _wanted_dim(self):
         if self._dim_lease is not None:
@@ -1400,7 +1415,10 @@ class Coordinator:
             except Exception as e:  # housekeeping must never die
                 print("[coord] housekeeping error:")
                 print_exc(e)
-            await sleep_ms(TICK_MS)
+            if self.out.dim != self._dim_to or self.button._raw != self.button._down:
+                await sleep_ms(TICK_MS)
+            else:
+                await wait_event(self._hk_wake, 150)
 
     # --- status LED ---------------------------------------------------------------------
     def led_states(self, now):
@@ -1463,6 +1481,7 @@ class Coordinator:
         if self.current_entry is not None and self.current_entry.get("leased"):
             self.switch_to = "release"
             self._recovering_error = False
+            self._wake.set()
             had_lease = True
         elif had_lease:
             self.switch_to = "reload" if self._reload else None
@@ -1484,6 +1503,7 @@ class Coordinator:
             return False
         self._skip_t = now
         self.switch_to = scenes.RANDOM_SCENE  # play() fades out, _next_entry() picks another pool scene
+        self._wake.set()
         return True
 
     def request_maintenance(self, job):
@@ -1491,6 +1511,7 @@ class Coordinator:
         if self.maintenance is not None:
             raise ValueError("busy")
         self.maintenance = job
+        self._wake.set()
 
     async def _maintain(self):
         job = self.maintenance
@@ -1533,6 +1554,7 @@ class Coordinator:
             entry["leased"] = True
             self.pending = entry
             self.switch_to = name
+            self._wake.set()
             return None
         self.selection = name
         if (self.current == name and not params
@@ -1547,6 +1569,7 @@ class Coordinator:
             return None
         self.pending = make_entry(name, None, merged_params) if params else None
         self.switch_to = name
+        self._wake.set()
         return None
 
     def set_dim(self, level, fade_ms=800, for_s=None, mode=None):
@@ -1588,7 +1611,7 @@ class Coordinator:
                 import ov_marquee
                 if not ov_marquee.supported(self.cfg):
                     return False
-                ov = self._new_marquee(self._marquee_options())
+                ov = self._new_marquee(self._ov_options("marquee"))
             self.out.overlays.append(ov)
         if ov is not None:
             ov.visible = bool(show)
@@ -1610,7 +1633,7 @@ class Coordinator:
             if want is not None and want is not False:
                 import ov_marquee
                 if ov_marquee.supported(self.cfg):
-                    self.out.overlays.append(self._new_marquee(self._marquee_options()))
+                    self.out.overlays.append(self._new_marquee(self._ov_options("marquee")))
             else:
                 self._ensure_marquee_link(False)
 

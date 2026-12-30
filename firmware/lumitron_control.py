@@ -107,7 +107,7 @@ import socket
 
 import lumitron_picture
 import scenes
-from lumitron_run import IS_MICROPYTHON, asyncio, frame_hash, sleep_ms, ticks_diff, ticks_ms
+from lumitron_run import IS_MICROPYTHON, asyncio, frame_hash, sleep_ms, ticks_diff, ticks_ms, wait_readable
 
 PROTO = 1
 UDP_PORT = 5007
@@ -161,6 +161,7 @@ class Control:
         self.tcp_port = tcp_port
         self.boot_id = random.getrandbits(30)
         self.sock = None
+        self._udp_task = None
         self.server = None
         self.presence = None
         self.away = None
@@ -173,6 +174,7 @@ class Control:
         self._up_t = ticks_ms()
         self._hashed_names = None
         self._names_hash = None
+        self._scenes_overflow_hash = None
         cfg = coord.cfg
         self.pong = ("BPONG C %d %d %d %s %d\n" % (cfg["cols"], cfg["rows"], self.boot_id,
                                                   cfg.get("device_id") or "desktop", PROTO)).encode()
@@ -188,7 +190,7 @@ class Control:
             s.bind(("0.0.0.0", self.udp_port))
             s.setblocking(False)
             self.sock = s
-            asyncio.create_task(self._udp_loop())
+            self._udp_task = asyncio.create_task(self._udp_loop())
         except Exception as e:
             print("[control] UDP :%d unavailable: %s" % (self.udp_port, e))
         try:
@@ -199,6 +201,9 @@ class Control:
               % (self.udp_port, self.tcp_port, self.boot_id, ", token" if TOKEN else ""))
 
     def close(self):
+        if self._udp_task is not None:
+            self._udp_task.cancel()
+            self._udp_task = None
         if self.sock is not None:
             try:
                 self.sock.close()
@@ -215,27 +220,36 @@ class Control:
     # --- UDP ---------------------------------------------------------------------------
     async def _udp_loop(self):
         while self.sock is not None:
-            got = False
-            for _ in range(MAX_DATAGRAMS_PER_TICK):
-                try:
-                    data, addr = self.sock.recvfrom(1500)
-                except OSError:
-                    break
-                except AttributeError:
-                    return  # closed
-                got = True
-                self._handle(data, addr)
             # uptime without ticks wraparound (ticks_diff is only safe for ~6 days)
             now = ticks_ms()
             d = ticks_diff(now, self._up_t)
             if d >= 1000:
                 self.uptime_s += d // 1000
                 self._up_t = now - (d % 1000)
-            await sleep_ms(5 if got else POLL_MS)
+            n = 0
+            while n < MAX_DATAGRAMS_PER_TICK:
+                try:
+                    data, addr = self.sock.recvfrom(1500)
+                except OSError:
+                    break
+                except AttributeError:
+                    return  # closed
+                n += 1
+                self._handle(data, addr)
+            if self.sock is None:
+                return
+            if n >= MAX_DATAGRAMS_PER_TICK:
+                await sleep_ms(0)
+            else:
+                await wait_readable(self.sock, 1000)
 
     def _send(self, obj, addr):
+        had_scenes = "scenes" in obj
+        data = encode_reply(obj)
+        if had_scenes and "scenes" not in obj:
+            self._scenes_overflow_hash = obj.get("scenes_hash")
         try:
-            self.sock.sendto(encode_reply(obj), addr)
+            self.sock.sendto(data, addr)
         except Exception:
             pass
 
@@ -286,14 +300,14 @@ class Control:
             if pending is not None and not (c.pending is not None and c.pending.get("leased")):
                 pending = None
         names = c.scene_names()
+        sh = self.scenes_hash(names)
         st = {
             "scene": scene,
             "scene_seq": c.scene_seq,
             "pending": pending,
             "scene_error": c.scene_error,
             "selection": {"scene": c.selection},
-            "scenes": names,  # legacy: dropped when the reply would not fit (encode_reply)
-            "scenes_hash": self.scenes_hash(names),
+            "scenes_hash": sh,
             "rail": out.power.rail,
             "budget_ma": int(out.power.led_budget_ma()),
             "est_ma": int(out.est_ma),
@@ -311,6 +325,8 @@ class Control:
             "manual_dim": _r3(c.manual_dim),
             "picture": lumitron_picture.state(),
         }
+        if sh != self._scenes_overflow_hash:
+            st["scenes"] = names  # legacy: dropped when the reply would not fit (encode_reply)
         if scene != c.current:
             st["playing"] = c.current  # "random": the scene it is playing now (absent otherwise: UDP reply size)
         ota = c.ota

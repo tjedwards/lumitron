@@ -59,11 +59,20 @@ def is_us_dst(std_t):
     return h < 1
 
 
+_VALID = False
+
+
 def time_valid():
     """False until the RTC has been set (by NTP) on the board."""
+    global _VALID
     if not IS_MICROPYTHON:
         return True
-    return time.gmtime()[0] >= MIN_VALID_YEAR
+    if _VALID:
+        return True
+    if time.gmtime()[0] >= MIN_VALID_YEAR:
+        _VALID = True
+        return True
+    return False
 
 
 def local_time(tz_hours=None, use_dst=None):

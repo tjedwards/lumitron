@@ -9,6 +9,7 @@ try:
 except ImportError:
     from uarray import array
 
+import lumitron_out
 import lumitron_run
 
 TITLE = "TAPESTRY"
@@ -879,8 +880,6 @@ async def run(ctx):
                 cur_p = nxt_p
                 nxt_m = pick_motif()
                 nxt_p = pick_pal(nxt_m, cur_p)
-                if _IS_MP:
-                    gc.collect()
         else:
             chap_cnt += 1
             if chap_cnt >= chap_len:
@@ -1002,6 +1001,7 @@ async def run(ctx):
                 get_qcol(w, sq)
 
     sin = math.sin
+    gamma_c = lumitron_out._curve(LED_GAMMA)
     ticks_diff = lumitron_run.ticks_diff
     last_ms = ctx.now_ms()
 
@@ -1092,11 +1092,23 @@ async def run(ctx):
                             k2 = HDR_PEAK * ((wave - 0.66) / 0.34) * (jw / 255.0)
                             hdr.append((
                                 p,
-                                int(k2 * (fb[i] / 255.0) ** LED_GAMMA),
-                                int(k2 * (fb[i + 1] / 255.0) ** LED_GAMMA),
-                                int(k2 * (fb[i + 2] / 255.0) ** LED_GAMMA),
+                                int(k2 * gamma_c[fb[i]]),
+                                int(k2 * gamma_c[fb[i + 1]]),
+                                int(k2 * gamma_c[fb[i + 2]]),
                             ))
                     j += 3
+
+        # Prewarm 1 upcoming column or substep ahead of icol so scroll transitions don't spike
+        if gen_x <= ic + 3:
+            gen_col(gen_x)
+            gen_x += 1
+        elif substeps > 1:
+            nw = ic + 1
+            base_k = nw * substeps
+            for sq in range(1, substeps):
+                if (base_k + sq) not in q_cache:
+                    get_qcol(nw, sq)
+                    break
 
         ctx.out.hdr = hdr
         await ctx.present()

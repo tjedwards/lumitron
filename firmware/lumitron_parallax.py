@@ -24,7 +24,6 @@ import gc
 import math
 import os
 import random
-import sys
 import time
 
 try:
@@ -129,21 +128,12 @@ if hasattr(os, "environ"):
 ACTIVE_BUDGET_MA = max(200.0, MAX_CURRENT_MA - NUM_LEDS * LED_QUIESCENT_MA)
 MA_PER_LEVEL = LED_CHANNEL_MAX_MA / 255.0
 
-# =============================================================================
-# Dual Runtime: MicroPython Hardware vs Desktop ANSI Terminal Simulator
-# =============================================================================
-try:
-    import machine
-    import neopixel
-    IS_MICROPYTHON = True
-except ImportError:
-    IS_MICROPYTHON = False
-
-
 # One NeoPixel per process, shared with the async runtime / coordinator (lumitron_run);
 # on desktop it is the shared terminal simulator (lumitron_mock, GRB .buf like the board).
 import lumitron_out  # noqa: E402
 import lumitron_run  # noqa: E402
+
+IS_MICROPYTHON = lumitron_run.IS_MICROPYTHON
 
 np = lumitron_run.get_np(CFG, TITLE)
 if hasattr(np, "display_peak"):
@@ -158,6 +148,11 @@ B_OFF = np.ORDER[2]
 IDX_BUF = array("H", [IDX_FLAT[y * COLS + x] * 3 for x in range(COLS) for y in range(ROWS)])
 
 
+ticks_ms = lumitron_run.ticks_ms
+ticks_us = lumitron_run.ticks_us
+ticks_diff = lumitron_run.ticks_diff
+
+
 def sleep_ms(ms):
     if IS_MICROPYTHON:
         time.sleep_ms(ms)
@@ -165,90 +160,40 @@ def sleep_ms(ms):
         time.sleep(ms / 1000.0)
 
 
-def ticks_ms():
-    if IS_MICROPYTHON:
-        return time.ticks_ms()
-    return int(time.time() * 1000.0)
-
-
-def ticks_us():
-    if IS_MICROPYTHON:
-        return time.ticks_us()
-    return int(time.time() * 1000000.0)
-
-
-def ticks_diff(t1, t0):
-    if IS_MICROPYTHON:
-        return time.ticks_diff(t1, t0)
-    return t1 - t0
-
-
 def clear_strip():
-    for i in range(len(NP_BUF)):
-        NP_BUF[i] = 0
+    lumitron_out.CLEARBUF(NP_BUF, len(NP_BUF))
     np.write()
 
 
 # =============================================================================
 # Output Kernel: column-major RGB frame(s) -> brightness LUT(s) -> np.buf
 # Out = lut_a[frame_a] + lut_b[frame_b] (crossfade is folded into the two LUTs).
-# Pure Python bytecode (avoids ESP32-S3 Xtensa native/viper emitter crashes).
 # =============================================================================
 def _flush_py(par, bufs):
-    ro = par[1]
-    go = par[2]
-    bo = par[3]
-    blending = par[4]
-    fa = bufs[0]
-    la = bufs[2]
-    idxb = bufs[4]
-    nb = bufs[5]
+    ro, go, bo, blending = par[1], par[2], par[3], par[4]
+    fa, fb, la, lb, idxb, nb = bufs
     total = 0
     s = 0
     if blending:
-        fb = bufs[1]
-        lb = bufs[3]
-        if ro == 1 and go == 0 and bo == 2:
-            for o in idxb:
-                r = la[fa[s]] + lb[fb[s]]
-                g = la[fa[s + 1]] + lb[fb[s + 1]]
-                b = la[fa[s + 2]] + lb[fb[s + 2]]
-                nb[o] = g
-                nb[o + 1] = r
-                nb[o + 2] = b
-                total += r + g + b
-                s += 3
-        else:
-            for o in idxb:
-                r = la[fa[s]] + lb[fb[s]]
-                g = la[fa[s + 1]] + lb[fb[s + 1]]
-                b = la[fa[s + 2]] + lb[fb[s + 2]]
-                nb[o + ro] = r
-                nb[o + go] = g
-                nb[o + bo] = b
-                total += r + g + b
-                s += 3
+        for o in idxb:
+            r = la[fa[s]] + lb[fb[s]]
+            g = la[fa[s + 1]] + lb[fb[s + 1]]
+            b = la[fa[s + 2]] + lb[fb[s + 2]]
+            nb[o + ro] = r
+            nb[o + go] = g
+            nb[o + bo] = b
+            total += r + g + b
+            s += 3
     else:
-        if ro == 1 and go == 0 and bo == 2:
-            for o in idxb:
-                r = la[fa[s]]
-                g = la[fa[s + 1]]
-                b = la[fa[s + 2]]
-                nb[o] = g
-                nb[o + 1] = r
-                nb[o + 2] = b
-                total += r + g + b
-                s += 3
-        else:
-            for o in idxb:
-                r = la[fa[s]]
-                g = la[fa[s + 1]]
-                b = la[fa[s + 2]]
-                nb[o + ro] = r
-                nb[o + go] = g
-                nb[o + bo] = b
-                total += r + g + b
-                s += 3
+        for o in idxb:
+            r = la[fa[s]]
+            g = la[fa[s + 1]]
+            b = la[fa[s + 2]]
+            nb[o + ro] = r
+            nb[o + go] = g
+            nb[o + bo] = b
+            total += r + g + b
+            s += 3
     return total
 
 
@@ -402,40 +347,8 @@ def blend_tables(g):
     return t
 
 
-def lift_zone_hi(scale):
-    """First sRGB level that lights a channel by itself (without the shadow lift) at LUT scale."""
-    peak = 255.0 * scale
-    inv = 1.0 / (255 - BLACK_POINT)
-    for v in range(BLACK_POINT + 1, 256):
-        if int(peak * ((v - BLACK_POINT) * inv) ** LED_GAMMA + 0.5) >= 1:
-            return v
-    return 256
-
-
-def hue_guard(data, hi):
-    """In place on a column-major RGB bytearray: stop the per-channel shadow lift from lighting
-    weak channels of dark pixels (which shifts dark reds/browns toward grey/purple)."""
-    lo = SHADOW_LIFT_MIN
-    if hi <= lo:
-        return data
-    ratio = HUE_GUARD_RATIO
-    for o in range(0, len(data), 3):
-        r = data[o]
-        g = data[o + 1]
-        b = data[o + 2]
-        if not (lo <= r < hi or lo <= g < hi or lo <= b < hi):
-            continue
-        m = r if r > g else g
-        if b > m:
-            m = b
-        lim = m * ratio
-        if lo <= r < hi and r < lim:
-            data[o] = lo - 1
-        if lo <= g < hi and g < lim:
-            data[o + 1] = lo - 1
-        if lo <= b < hi and b < lim:
-            data[o + 2] = lo - 1
-    return data
+lift_zone_hi = lumitron_out.lift_zone_hi
+hue_guard = lumitron_out.hue_guard
 
 
 def _luma(r, g, b):
@@ -1459,6 +1372,7 @@ class Scene:
 
     def _draw_particles(self, fb):
         t = self.t
+        gc = lumitron_out._curve(LED_GAMMA)
         for pt in self.parts:
             k = pt[7]
             x = int(pt[0] + 0.5)
@@ -1486,9 +1400,9 @@ class Scene:
                 if pt[4] > 1.4 and tw > 0.6:    # a few bright stars get a tiny HDR glint
                     k2 = HDR_STAR * (tw - 0.6) / 0.4
                     self.hdr.append((x * ROWS + y,
-                                     int(k2 * (c[0] / 255.0) ** LED_GAMMA),
-                                     int(k2 * (c[1] / 255.0) ** LED_GAMMA),
-                                     int(k2 * (c[2] / 255.0) ** LED_GAMMA)))
+                                     int(k2 * gc[c[0]]),
+                                     int(k2 * gc[c[1]]),
+                                     int(k2 * gc[c[2]])))
             elif k == "bird":
                 flap = math.sin(t * 0.45 * pt[4] + pt[3] * 3.0) > BIRD_FLAP
                 if flap:                        # wings beat up / down
@@ -1512,9 +1426,9 @@ class Scene:
                 if b2 > 0.3:
                     k2 = HDR_PEAK * (b2 - 0.3) / 0.7
                     self.hdr.append((x * ROWS + y,
-                                     int(k2 * (c[0] / 255.0) ** LED_GAMMA),
-                                     int(k2 * (c[1] / 255.0) ** LED_GAMMA),
-                                     int(k2 * (c[2] / 255.0) ** LED_GAMMA)))
+                                     int(k2 * gc[c[0]]),
+                                     int(k2 * gc[c[1]]),
+                                     int(k2 * gc[c[2]])))
                 ha = a >> 2
                 if ha > 8:
                     if x > 0:
@@ -1579,6 +1493,7 @@ class Scene:
                             st[1] = -0.3        # wink: one eye only
 
     def _draw_glints(self, fb):
+        gc = lumitron_out._curve(LED_GAMMA)
         for ly in self.layers:
             for g in ly.glints:
                 st = g[4]
@@ -1599,9 +1514,9 @@ class Scene:
                     _blend(fb, i, c, int(250 * a))
                     k2 = HDR_EYES * a
                     self.hdr.append((ex * ROWS + y,
-                                     int(k2 * (c[0] / 255.0) ** LED_GAMMA),
-                                     int(k2 * (c[1] / 255.0) ** LED_GAMMA),
-                                     int(k2 * (c[2] / 255.0) ** LED_GAMMA)))
+                                     int(k2 * gc[c[0]]),
+                                     int(k2 * gc[c[1]]),
+                                     int(k2 * gc[c[2]])))
 
     # --- light shafts ----------------------------------------------------
     def _shaft_points(self, sh):
@@ -1665,6 +1580,25 @@ class Scene:
             if budget <= 0:
                 return False
         return True
+
+    def prewarm_ahead(self):
+        """Amortize ahead-of-edge generation: build at most 1 upcoming column or column_q."""
+        layers = self.layers
+        for c_off, q_off in ((COLS, COLS - 1), (COLS + 1, COLS)):
+            for ly in layers:
+                ic = ly.icol
+                if ly.gen_x <= ic + c_off:
+                    ly._gen(ly.gen_x)
+                    ly.gen_x += 1
+                    return
+                if SUBSTEPS > 1:
+                    wx = ic + q_off
+                    qc = ly.qcols
+                    base_k = wx * SUBSTEPS
+                    for sq in range(1, SUBSTEPS):
+                        if (base_k + sq) not in qc:
+                            ly.column_q(wx, sq)
+                            return
 
     def render(self, fb):
         """Sky + layers + overlays into fb (column-major).
@@ -1767,6 +1701,7 @@ class Scene:
         cy3 = int(sy + 0.5)
         # stars keep at least one dark pixel of gap from the disc
         self.keepout.append((cx3, cy3, (1 if disc3 else int(r + 0.5)) + 2))
+        gcurve = lumitron_out._curve(LED_GAMMA)
         cols = []
         for x in range(COLS):
             col = bytearray(self.sky_cols[x])
@@ -1793,17 +1728,17 @@ class Scene:
                         if hdr:
                             k = hdr * (0.18 if corner else (1.0 if ix == 0 and iy == 0 else 0.7))
                             self.sun_px.append((x * ROWS + y, c,
-                                                (int(k * (c[0] / 255.0) ** LED_GAMMA),
-                                                 int(k * (c[1] / 255.0) ** LED_GAMMA),
-                                                 int(k * (c[2] / 255.0) ** LED_GAMMA))))
+                                                (int(k * gcurve[c[0]]),
+                                                 int(k * gcurve[c[1]]),
+                                                 int(k * gcurve[c[2]]))))
                 elif dd <= r:
                     c = core if dd <= r - 0.8 else rim
                     if hdr:
                         k = hdr * (1.0 if dd <= r - 0.8 else 0.4)
                         self.sun_px.append((x * ROWS + y, c,
-                                            (int(k * (c[0] / 255.0) ** LED_GAMMA),
-                                             int(k * (c[1] / 255.0) ** LED_GAMMA),
-                                             int(k * (c[2] / 255.0) ** LED_GAMMA))))
+                                            (int(k * gcurve[c[0]]),
+                                             int(k * gcurve[c[1]]),
+                                             int(k * gcurve[c[2]]))))
                 col[o] = c[0]
                 col[o + 1] = c[1]
                 col[o + 2] = c[2]
@@ -1965,6 +1900,7 @@ async def run_scene(ctx, themes, title, fixed_theme=None, env_var=None, speed=1.
 
             cur.update(dt, walk)
             cur.render(fa)
+            cur.prewarm_ahead()
             mix = 0.0
             if nxt is not None and scene_t >= fade_start:
                 nxt.update(dt, walk)
@@ -2018,8 +1954,6 @@ async def run_scene(ctx, themes, title, fixed_theme=None, env_var=None, speed=1.
                 cur = nxt
                 nxt = None
                 scene_t = 0.0
-                if IS_MICROPYTHON:
-                    gc.collect()
 
             cpu_us = ticks_diff(ticks_us(), cpu_t0)
             st = cpu_x if mq else cpu_s         # [sum, n, max] for crossfade vs steady frames
@@ -2029,7 +1963,6 @@ async def run_scene(ctx, themes, title, fixed_theme=None, env_var=None, speed=1.
                 st[2] = cpu_us
             part_sum += cur.npart + (nxt.npart if (mq and nxt is not None) else 0)
             if REPORT_S and IS_MICROPYTHON and ticks_diff(frame_start, rep_t) >= REPORT_S * 1000:
-                gc.collect()
                 n_all = max(1, cpu_s[1] + cpu_x[1])
                 msg = "[%s] %.1f FPS | python ms steady %.1f avg %.1f max" % (
                     cur.name, fps, cpu_s[0] / 1000.0 / max(1, cpu_s[1]), cpu_s[2] / 1000.0)

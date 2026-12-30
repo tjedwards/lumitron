@@ -1,6 +1,5 @@
 """demo_burning_paper.py -- Holes Burning Through Paper (coordinator scene)."""
 
-import gc
 import math
 import random
 
@@ -528,7 +527,6 @@ async def run(ctx):
             m = mode_opt
         else:
             m = "normal"
-        gc.collect()
         return _spawn_sheet(m, cols, rows, size_scale)
 
     holes, void_mask = next_sheet(cur_mode)

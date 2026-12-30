@@ -45,7 +45,7 @@ import socket
 
 import lumitron_net
 import lumitron_run
-from lumitron_run import sleep_ms, ticks_diff, ticks_ms
+from lumitron_run import ticks_diff, ticks_ms
 
 TITLE = "SCREEN MIRROR"
 BRIGHTNESS = 0.22        # peak for screen white (255) after the LED gamma curve
@@ -244,7 +244,15 @@ async def run(ctx):
                 last_present = now
 
             if not got:
-                await sleep_ms(POLL_SLEEP_MS)
+                if not have_image:
+                    wait_ms = IDLE_FRAME_MS - ticks_diff(ticks_ms(), last_idle)
+                elif ctx.needs_refresh():
+                    wait_ms = REFRESH_MS - ticks_diff(ticks_ms(), last_present)
+                else:
+                    wait_ms = REFRESH_MS
+                if wait_ms < 5:
+                    wait_ms = 5
+                await lumitron_run.wait_readable(receiver.sock, wait_ms)
     finally:
         receiver.close()
 

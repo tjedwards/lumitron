@@ -1,6 +1,5 @@
 """demo_geometric.py -- Ambient Geometric Flows & Morphing Patterns (coordinator scene)."""
 
-import gc
 import math
 import random
 
@@ -568,7 +567,6 @@ async def run(ctx):
                 next_state = None
                 in_trans = False
                 hold_t = 0.0
-                gc.collect()
             else:
                 s = trans_t / TRANSITION_DURATION_S
                 mix = s * s * (3.0 - 2.0 * s)

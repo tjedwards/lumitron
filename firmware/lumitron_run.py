@@ -32,6 +32,7 @@ Environment (desktop):
   LUMITRON_RAIL=usb        preview the USB power budget
 """
 
+from array import array
 import gc
 import os
 import random
@@ -55,8 +56,11 @@ except ImportError:
     IS_MICROPYTHON = False
 
 CPU_HZ = 240000000     # ESP32-S3 rated clock; firmware boots at 160 MHz
-REPORT_S = 30          # MicroPython: print FPS / CPU ms / mA / heap this often (0 = off)
+REPORT_S = 30          # MicroPython: print FPS / frame stutter / CPU / mA / heap this often (0 = off)
 HOLD_STEP_MS = 100     # re-present cadence while holding a still frame
+HIST_BUCKETS = 64      # 2 ms per bucket up to 126 ms; bucket 63 = >= 126 ms
+OVERRUN_SLACK_MS = 3   # ft_ms > step_ms + 3 counts as a pacing overrun
+HITCH_MS = 60          # ft_ms >= 60 counts as a visible stutter / GC pause
 
 # --- tick helpers (MicroPython names, CPython fallbacks) --------------------------
 if hasattr(time, "ticks_ms"):
@@ -87,24 +91,117 @@ else:
 
 
 ASYNC_TICK_MS = 10 if IS_MICROPYTHON else 1   # asyncio sleeps wake on this granularity (ESP32: 10 ms)
+_PACE_MARGIN_MS = ASYNC_TICK_MS + 2           # max blocking tail (< 12 ms on ESP32, < 3 ms on desktop)
+
+_IO_QUEUE = None
+if IS_MICROPYTHON:
+    try:
+        from asyncio import core as _ac
+        _IO_QUEUE = getattr(_ac, "_io_queue", None)
+    except Exception:
+        pass
 
 
-async def pace_until(deadline):
-    """Wait until ticks_ms() reaches `deadline` without overshooting: the coarse part through
-    asyncio (other tasks keep running), the last < 2 ticks with a precise blocking sleep.
-    On the ESP32 asyncio.sleep_ms(5) really sleeps 10 ms, which cost ~3 ms per frame."""
-    left = ticks_diff(deadline, ticks_ms())
-    coarse = left - 2 * ASYNC_TICK_MS
+def _mp_read(sock):
+    yield _IO_QUEUE.queue_read(sock)
+
+
+async def wait_readable(sock, timeout_ms=None):
+    """Yield until `sock` is readable or `timeout_ms` elapses. Returns True if readable, False on timeout/fallback."""
+    if timeout_ms is not None and timeout_ms <= 0:
+        await sleep_ms(0)
+        return False
+    if _IO_QUEUE is not None:
+        try:
+            if timeout_ms is None:
+                await _mp_read(sock)
+            else:
+                await asyncio.wait_for_ms(_mp_read(sock), int(timeout_ms))
+            return True
+        except asyncio.TimeoutError:
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+    else:
+        try:
+            fd = sock.fileno()
+            if fd < 0:
+                raise OSError("closed")
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+
+            def _on_read():
+                if not fut.done():
+                    fut.set_result(True)
+
+            loop.add_reader(fd, _on_read)
+            try:
+                if timeout_ms is None:
+                    await fut
+                else:
+                    await asyncio.wait_for(fut, timeout_ms / 1000.0)
+                return True
+            except asyncio.TimeoutError:
+                return False
+            finally:
+                try:
+                    loop.remove_reader(fd)
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+    await sleep_ms(10 if timeout_ms is None else min(25, max(0, int(timeout_ms))))
+    return False
+
+
+async def wait_event(ev, timeout_ms):
+    """Wait up to `timeout_ms` for asyncio.Event `ev` to fire, clearing it if set."""
+    if timeout_ms <= 0:
+        await sleep_ms(0)
+        if ev.is_set():
+            ev.clear()
+            return True
+        return False
+    if ev.is_set():
+        ev.clear()
+        await sleep_ms(0)
+        return True
+    try:
+        if hasattr(asyncio, "wait_for_ms"):
+            await asyncio.wait_for_ms(ev.wait(), int(timeout_ms))
+        else:
+            await asyncio.wait_for(ev.wait(), timeout_ms / 1000.0)
+        ev.clear()
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+async def pace_until_us(deadline_us):
+    """Wait until ticks_us() reaches `deadline_us` without overshooting: the coarse part through
+    asyncio (other tasks keep running), the last < 1 tick + 2 ms with a precise blocking sleep."""
+    left_us = ticks_diff(deadline_us, ticks_us())
+    coarse = (left_us // 1000) - _PACE_MARGIN_MS
     if coarse > 0:
         await sleep_ms(coarse)
     else:
         await sleep_ms(0)
-    left = ticks_diff(deadline, ticks_ms())
-    if left > 0:
-        if hasattr(time, "sleep_ms"):
-            time.sleep_ms(left)
+    left_us = ticks_diff(deadline_us, ticks_us())
+    if left_us > 0:
+        if hasattr(time, "sleep_us"):
+            time.sleep_us(left_us)
         else:
-            time.sleep(left / 1000.0)
+            time.sleep(left_us / 1000000.0)
+
+
+async def pace_until(deadline):
+    """Wait until ticks_ms() reaches `deadline` without overshooting (ms wrapper around pace_until_us)."""
+    left_ms = ticks_diff(deadline, ticks_ms())
+    await pace_until_us(ticks_add(ticks_us(), left_ms * 1000))
 
 
 def _env(name, default=None):
@@ -115,6 +212,111 @@ def _env(name, default=None):
 
 class StopRun(Exception):
     """Raised by present() when LUMITRON_FRAMES is reached."""
+
+
+class FrameStats:
+    """Zero-per-frame-allocation frame-time, scene CPU, output, and stutter tracker."""
+
+    def __init__(self):
+        self.cpu = [0, 0, 0]       # [sum_us, frames, max_us] (scene work, excluding write/sleep)
+        self.out = [0, 0, 0]       # [sum_us, frames, max_us] (out.present: flush + overlays + ACL + write)
+        self.hist = array("H", [0] * HIST_BUCKETS)
+        self.ft_n = 0
+        self.max_ft_ms = 0
+        self.overruns = 0
+        self.hitches = 0
+        self.last_ms = None
+
+    def record(self, cpu_us, out_us, now_ms, step_ms=0):
+        if cpu_us < 0:
+            cpu_us = 0
+        if out_us < 0:
+            out_us = 0
+        c = self.cpu
+        c[0] += cpu_us
+        c[1] += 1
+        if cpu_us > c[2]:
+            c[2] = cpu_us
+        o = self.out
+        o[0] += out_us
+        o[1] += 1
+        if out_us > o[2]:
+            o[2] = out_us
+        if step_ms > 0:
+            prev = self.last_ms
+            self.last_ms = now_ms
+            if prev is not None:
+                ft = ticks_diff(now_ms, prev)
+                if ft < 0:
+                    ft = 0
+                b = ft >> 1
+                if b >= HIST_BUCKETS:
+                    b = HIST_BUCKETS - 1
+                h = self.hist
+                if h[b] < 65535:
+                    h[b] += 1
+                self.ft_n += 1
+                if ft > self.max_ft_ms:
+                    self.max_ft_ms = ft
+                if ft > step_ms + OVERRUN_SLACK_MS:
+                    self.overruns += 1
+                if ft >= HITCH_MS:
+                    self.hitches += 1
+        else:
+            self.last_ms = None
+
+    def pct_ms(self, pct):
+        n = self.ft_n
+        if not n:
+            return 0
+        need = (n * pct + 99) // 100
+        acc = 0
+        last = 0
+        h = self.hist
+        for i in range(HIST_BUCKETS):
+            v = h[i]
+            if v:
+                last = i
+                acc += v
+                if acc >= need:
+                    return i << 1
+        return last << 1
+
+    def reset(self):
+        c = self.cpu
+        c[0] = 0
+        c[1] = 0
+        c[2] = 0
+        o = self.out
+        o[0] = 0
+        o[1] = 0
+        o[2] = 0
+        h = self.hist
+        for i in range(HIST_BUCKETS):
+            h[i] = 0
+        self.ft_n = 0
+        self.max_ft_ms = 0
+        self.overruns = 0
+        self.hitches = 0
+
+    def snapshot(self, fps=0.0):
+        c = self.cpu
+        o = self.out
+        cn = c[1] if c[1] else 1
+        on = o[1] if o[1] else 1
+        return {
+            "n": self.ft_n,
+            "fps": fps,
+            "p50_ms": self.pct_ms(50),
+            "p95_ms": self.pct_ms(95),
+            "max_ms": self.max_ft_ms,
+            "overruns": self.overruns,
+            "hitches": self.hitches,
+            "scene_avg_ms": c[0] / 1000.0 / cn,
+            "scene_max_ms": c[2] / 1000.0,
+            "out_avg_ms": o[0] / 1000.0 / on,
+            "out_max_ms": o[2] / 1000.0,
+        }
 
 
 class Ctx:
@@ -139,10 +341,12 @@ class Ctx:
         self.status_text = ""
         self.fps = 0.0
         self._frame_start = ticks_ms()
+        self._deadline_us = None
         self._fps_t = self._frame_start
         self._fps_n = 0
         self._rep_t = self._frame_start
-        self._cpu = [0, 0, 0]  # sum us, frames, max us (scene work, excluding write/sleep)
+        self._perf = FrameStats()
+        self._cpu = self._perf.cpu  # sum us, frames, max us (scene work, excluding write/sleep)
         self._cpu_t0 = ticks_us()
 
     # --- time -------------------------------------------------------------------
@@ -194,23 +398,34 @@ class Ctx:
                 "%s | %4.1f FPS | ~%4d mA (%s, acl %.2f) | %s"
                 % (self.status_text, self.fps, int(out.est_ma), out.power.rail, out.acl, out.kernel)
             )
+        t_out = ticks_us()
         out.present(raw)
+        out_us = ticks_diff(ticks_us(), t_out)
         self.frame_no += 1
         if self._on_first_frame is not None:
             cb = self._on_first_frame
             self._on_first_frame = None
             cb()
         self._virt_ms += self.frame_ms
-        self._stats(cpu_us)
+        paced = (not self.virtual_clock) and pace
+        ov_ms = out.overlay_frame_ms() if paced else None
+        step_ms = ov_ms if (ov_ms is not None and ov_ms < self.frame_ms) else self.frame_ms
+        self._stats(cpu_us, out_us, step_ms if paced else 0)
         if self.max_frames and self.frame_no >= self.max_frames:
             raise StopRun()
 
-        if self.virtual_clock or not pace:
+        if not paced:
+            self._deadline_us = None
             await sleep_ms(0)
         else:
-            ov_ms = out.overlay_frame_ms()
-            step_ms = ov_ms if (ov_ms is not None and ov_ms < self.frame_ms) else self.frame_ms
-            await pace_until(ticks_add(self._frame_start, step_ms))
+            step_us = step_ms * 1000
+            now_us = ticks_us()
+            dl = self._deadline_us
+            dl = ticks_add(self._cpu_t0, step_us) if dl is None else ticks_add(dl, step_us)
+            if ticks_diff(now_us, dl) > step_us:
+                dl = now_us
+            self._deadline_us = dl
+            await pace_until_us(dl)
         self._frame_start = ticks_ms()
         self._cpu_t0 = ticks_us()
 
@@ -240,17 +455,19 @@ class Ctx:
             extra = (cadence if left > cadence else left) - step_ms
             if extra > 0:
                 await sleep_ms(extra)
+                self._perf.last_ms = None
+                self._deadline_us = None
             # the hold's sleep is not scene work: restart the pacing / CPU clocks
             self._frame_start = ticks_ms()
             self._cpu_t0 = ticks_us()
 
-    def _stats(self, cpu_us):
-        c = self._cpu
-        c[0] += cpu_us
-        c[1] += 1
-        if cpu_us > c[2]:
-            c[2] = cpu_us
+    def perf_snapshot(self):
+        return self._perf.snapshot(self.fps)
+
+    def _stats(self, cpu_us, out_us=0, step_ms=0):
         now = ticks_ms()
+        p = self._perf
+        p.record(cpu_us, out_us, now, step_ms)
         self._fps_n += 1
         dt = ticks_diff(now, self._fps_t)
         if dt >= 1000:
@@ -259,13 +476,20 @@ class Ctx:
             self._fps_n = 0
         if REPORT_S and IS_MICROPYTHON and ticks_diff(now, self._rep_t) >= REPORT_S * 1000:
             out = self.out
+            c = p.cpu
+            o = p.out
+            cn = c[1] if c[1] else 1
+            on = o[1] if o[1] else 1
             print(
-                "[%s] %.1f FPS | scene ms %.1f avg %.1f max | ~%d mA (%s, acl %.2f, trips %d) | %s | heap %d"
-                % (self.title, self.fps, c[0] / 1000.0 / max(1, c[1]), c[2] / 1000.0,
+                "[%s] %.1f FPS | frame ms %d/%d/%d (over %d, >=60ms %d) | scene %.1f/%.1f | out %.1f/%.1f | ~%d mA (%s, acl %.2f, trips %d) | %s | heap %d"
+                % (self.title, self.fps, p.pct_ms(50), p.pct_ms(95), p.max_ft_ms,
+                   p.overruns, p.hitches,
+                   c[0] / 1000.0 / cn, c[2] / 1000.0,
+                   o[0] / 1000.0 / on, o[2] / 1000.0,
                    int(out.est_ma), out.power.rail, out.acl, out.acl_trips, out.kernel, gc.mem_free())
             )
             self._rep_t = now
-            self._cpu = [0, 0, 0]
+            p.reset()
 
 
 # =============================================================================

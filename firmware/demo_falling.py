@@ -1,7 +1,9 @@
 """demo_falling.py -- Falling Sand Cellular Automaton (coordinator scene)."""
 
 import random
+from array import array
 
+import lumitron_out
 import lumitron_run
 
 TITLE = "FALLING SAND"
@@ -706,6 +708,11 @@ async def run(ctx):
     sim.step_physics()
     hdr = sim.render_to_buf(sim.curr_buf)
 
+    lerpbuf = lumitron_out.LERPBUF
+    lerp_par = array("i", [n3, 0, 0])
+    lerp_bufs = (sim.prev_buf, sim.curr_buf, fb)
+    lerp_bufs_alt = (sim.curr_buf, sim.prev_buf, fb)
+
     phys_accum = 0.0
     last_ms = ctx.now_ms()
 
@@ -795,6 +802,7 @@ async def run(ctx):
             if steps > 3:
                 steps = 3
             sim.prev_buf, sim.curr_buf = sim.curr_buf, sim.prev_buf
+            lerp_bufs, lerp_bufs_alt = lerp_bufs_alt, lerp_bufs
             for _ in range(steps):
                 sim.step_physics()
                 if sim.state == 1:
@@ -802,18 +810,14 @@ async def run(ctx):
             hdr = sim.render_to_buf(sim.curr_buf)
 
         w1 = int(phys_accum * 256.0)
-        prev_b = sim.prev_buf
-        curr_b = sim.curr_buf
         if w1 <= 0:
-            fb[:] = prev_b
+            fb[:] = sim.prev_buf
         elif w1 >= 256:
-            fb[:] = curr_b
+            fb[:] = sim.curr_buf
         else:
-            w0 = 256 - w1
-            for o in range(n3):
-                pv = prev_b[o]
-                cv = curr_b[o]
-                fb[o] = pv if pv == cv else ((pv * w0 + cv * w1) >> 8)
+            lerp_par[1] = 256 - w1
+            lerp_par[2] = w1
+            lerpbuf(lerp_par, lerp_bufs)
 
         ctx.out.hdr = hdr if hdr else None
         await ctx.present()

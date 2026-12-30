@@ -13,7 +13,7 @@ unavailable (e.g. restricted sandbox or port 5353 already owned by the OS).
 import socket
 import struct
 
-from lumitron_run import IS_MICROPYTHON, asyncio, sleep_ms
+from lumitron_run import IS_MICROPYTHON, asyncio, sleep_ms, wait_readable
 
 MDNS_ADDR = "224.0.0.251"
 MDNS_PORT = 5353
@@ -176,13 +176,15 @@ class MdnsResponder:
 
     async def _loop(self):
         while self.sock is not None:
-            for _ in range(4):
+            n = 0
+            while n < 4:
                 try:
                     data, addr = self.sock.recvfrom(512)
                 except OSError:
                     break
                 except AttributeError:
                     return
+                n += 1
                 ok, unicast = match_query(data, self.fqdn)
                 if ok:
                     ip = getattr(self.net, "ip", "") or ""
@@ -193,4 +195,9 @@ class MdnsResponder:
                             self.sock.sendto(pkt, dest)
                         except Exception:
                             pass
-            await sleep_ms(POLL_MS)
+            if self.sock is None:
+                return
+            if n >= 4:
+                await sleep_ms(0)
+            else:
+                await wait_readable(self.sock, 1000)

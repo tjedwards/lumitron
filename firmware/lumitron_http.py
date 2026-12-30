@@ -56,6 +56,11 @@ def _const_eq(a, b):
     return diff == 0
 
 
+def _dget(d, k):
+    v = d.get(k)
+    return dict(v) if isinstance(v, dict) else {}
+
+
 def _merge_patch(dst, src):
     """Recursive dict merge (RFC 7396-like): dicts merge recursively, None deletes keys (except
     brightness/hdr/clock inside scenes.<name> where None means 'use global default'), scalars replace."""
@@ -255,26 +260,25 @@ class HttpServer:
         )
 
     async def _serve_ui(self, writer, headers):
-        if self._ui_etag is not None and headers.get("if-none-match") == self._ui_etag:
-            await self._send(writer, 304, b"", "text/html; charset=utf-8",
-                             ("ETag: " + self._ui_etag, "Cache-Control: no-cache"))
+        ct = "text/html; charset=utf-8"
+        cc = "Cache-Control: no-cache"
+        inm = headers.get("if-none-match")
+        if self._ui_etag is not None and inm == self._ui_etag:
+            await self._send(writer, 304, b"", ct, ("ETag: " + self._ui_etag, cc))
             return
         data = None
         try:
             import lumitron_web_ui
             tag = getattr(lumitron_web_ui, "HTML_TAG", self._version())
             self._ui_etag = '"%s-%s"' % (self._version(), tag)
-            if headers.get("if-none-match") == self._ui_etag:
+            et = "ETag: " + self._ui_etag
+            if inm == self._ui_etag:
                 sys.modules.pop("lumitron_web_ui", None)
-                await self._send(writer, 304, b"", "text/html; charset=utf-8",
-                                 ("ETag: " + self._ui_etag, "Cache-Control: no-cache"))
+                await self._send(writer, 304, b"", ct, (et, cc))
                 return
             data = lumitron_web_ui.HTML_GZ
             sys.modules.pop("lumitron_web_ui", None)
-            await self._send(
-                writer, 200, data, "text/html; charset=utf-8",
-                ("Content-Encoding: gzip", "ETag: " + self._ui_etag, "Cache-Control: no-cache"),
-            )
+            await self._send(writer, 200, data, ct, ("Content-Encoding: gzip", et, cc))
         finally:
             data = None
             sys.modules.pop("lumitron_web_ui", None)
@@ -319,13 +323,13 @@ class HttpServer:
     def _persist_selection(self, scene, params=None):
         doc, _ = self.coord.read_config_doc()
         doc = dict(doc)
-        sel = dict(doc.get("selection")) if isinstance(doc.get("selection"), dict) else {}
+        sel = _dget(doc, "selection")
         sel["scene"] = scene
         doc["selection"] = sel
         if isinstance(params, dict) and params:
-            sc_map = dict(doc.get("scenes")) if isinstance(doc.get("scenes"), dict) else {}
-            sc_ent = dict(sc_map.get(scene)) if isinstance(sc_map.get(scene), dict) else {}
-            sc_p = dict(sc_ent.get("params")) if isinstance(sc_ent.get("params"), dict) else {}
+            sc_map = _dget(doc, "scenes")
+            sc_ent = _dget(sc_map, scene)
+            sc_p = _dget(sc_ent, "params")
             sc_p.update(params)
             sc_ent["params"] = sc_p
             sc_map[scene] = sc_ent
@@ -335,8 +339,8 @@ class HttpServer:
     def _persist_overlay(self, name, show, cfg):
         doc, _ = self.coord.read_config_doc()
         doc = dict(doc)
-        sel = dict(doc.get("selection")) if isinstance(doc.get("selection"), dict) else {}
-        ovs = dict(sel.get("overlays")) if isinstance(sel.get("overlays"), dict) else {}
+        sel = _dget(doc, "selection")
+        ovs = _dget(sel, "overlays")
         cur = ovs.get(name)
         if show is False:
             ovs[name] = False

@@ -50,21 +50,25 @@ PULSE_PERIOD_MS = 3000         # one intermittent state per period
 BASE_ORDER = ("updating", "error", "ok_pc", "ok")
 PULSE_ORDER = ("rolled_back", "abi", "wifi", "time", "usb", "boot")
 
-DEFAULT_STATES = {
-    "error":  {"color": (255, 0, 0)},             # red, solid
-    "ok_pc":  {"color": (0, 255, 220)},           # aqua, solid
-    "ok":     {"color": (0, 255, 0)},             # green, solid
-    "wifi":   {"color": (255, 96, 0), "n": 2},    # orange x2
-    "time":   {"color": (255, 220, 0), "n": 1},   # yellow x1
-    "usb":    {"color": (255, 150, 0), "n": 3},   # amber x3
-    "boot":   {"color": (255, 255, 255), "n": 1}, # white x1
-    "updating":    {"color": (0, 64, 255)},            # blue, solid: OTA check/install, LEDs blank
-    "rolled_back": {"color": (255, 0, 160), "n": 2},  # magenta x2: an update failed its trial
-    "abi":         {"color": (150, 0, 255), "n": 3},  # violet x3: an update needs another MicroPython
-    "cmd":    {"color": (255, 255, 255)},         # white, one-shot single flash
-    "config": {"color": (255, 255, 255)},         # white, one-shot config flash
-    "repl":   {"color": (255, 255, 255)},         # white, steady: stopped at the REPL (Ctrl-C / USB tools)
-}
+_W = (255, 255, 255)
+_Z = b"\x00\x00\x00"
+DEFAULT_STATES = {}
+for _k, _c, _n in (
+    ("error", (255, 0, 0), 0),
+    ("ok_pc", (0, 255, 220), 0),
+    ("ok", (0, 255, 0), 0),
+    ("wifi", (255, 96, 0), 2),
+    ("time", (255, 220, 0), 1),
+    ("usb", (255, 150, 0), 3),
+    ("boot", _W, 1),
+    ("updating", (0, 64, 255), 0),
+    ("rolled_back", (255, 0, 160), 2),
+    ("abi", (150, 0, 255), 3),
+    ("cmd", _W, 0),
+    ("config", _W, 0),
+    ("repl", _W, 0),
+):
+    DEFAULT_STATES[_k] = {"color": _c, "n": _n} if _n else {"color": _c}
 FLASH_MS = {"cmd": 120, "config": 250}
 PC_PATTERNS = ("solid", "blink", "breathe", "flash")
 
@@ -90,7 +94,11 @@ def pick_base(active):
 
 def pick_pulses(active):
     """Active intermittent states in priority order (wifi > time > usb > boot)."""
-    return tuple(name for name in PULSE_ORDER if name in active)
+    out = []
+    for name in PULSE_ORDER:
+        if name in active:
+            out.append(name)
+    return tuple(out)
 
 
 def pulse_rgb(base_color, p_color, n, phase_ms):
@@ -112,9 +120,7 @@ def encode(rgb, k, order=DEFAULT_ORDER):
             if c > 0:
                 x = int(c * k + 0.5)
                 v[i] = 1 if x < 1 else (255 if x > 255 else x)
-    if order == "grb":
-        return bytes((v[1], v[0], v[2]))
-    return bytes(v)
+    return bytes((v[1], v[0], v[2]) if order == "grb" else v)
 
 
 def make_pattern(name, period_ms=None):
@@ -127,12 +133,10 @@ def make_pattern(name, period_ms=None):
             raise ValueError("period_ms must be 50..60000")
     if name == "blink":
         p = period_ms or 1000
-        return ("blink", p // 2, p)
-    if name == "breathe":
-        return ("breathe", period_ms or 3000)
-    if name == "flash":
-        return ("flash", period_ms or 300)
-    return ("solid",)
+        return (name, p // 2, p)
+    if name == "solid":
+        return (name,)
+    return (name, period_ms or (3000 if name == "breathe" else 300))
 
 
 def test_order(cfg, ms=1500):
@@ -142,13 +146,11 @@ def test_order(cfg, ms=1500):
 
 class StatusLed:
     def __init__(self, cfg):
-        conf = cfg.get("status_led", {}) if "status_led" in cfg else {}
+        conf = cfg.get("status_led", {})
         self.enabled = conf is not None
         conf = conf or {}
         self.order = conf.get("order", DEFAULT_ORDER)
         self.level = DEFAULT_LEVEL  # config scale (0 = off)
-        self.colors = {}
-        self.counts = {}
         self.configure(None)
         self.base = None            # current solid base name ("error" | "ok_pc" | "ok")
         self.pulses = ()            # active intermittent state names (priority order)
@@ -168,25 +170,42 @@ class StatusLed:
 
     def configure(self, states_cfg=None):
         """Reset state colors/counts to defaults and apply any config overrides."""
-        self.colors = {k: v["color"] for k, v in DEFAULT_STATES.items()}
-        self.counts = {k: v["n"] for k, v in DEFAULT_STATES.items() if "n" in v}
+        colors = {}
+        counts = {}
+        for k, v in DEFAULT_STATES.items():
+            colors[k] = v["color"]
+            if "n" in v:
+                counts[k] = v["n"]
+        self.colors = colors
+        self.counts = counts
         if not isinstance(states_cfg, dict):
             return
         for name, scfg in states_cfg.items():
-            if name not in DEFAULT_STATES or not isinstance(scfg, dict):
+            if name not in colors or not isinstance(scfg, dict):
                 continue
             col = scfg.get("color")
-            if (isinstance(col, (list, tuple)) and len(col) == 3
-                    and all(isinstance(x, int) and not isinstance(x, bool) for x in col)):
-                self.colors[name] = tuple(0 if x < 0 else (255 if x > 255 else x) for x in col)
+            if isinstance(col, (list, tuple)) and len(col) == 3:
+                ok = True
+                cl = []
+                for x in col:
+                    if type(x) is not int:
+                        ok = False
+                        break
+                    cl.append(0 if x < 0 else (255 if x > 255 else x))
+                if ok:
+                    colors[name] = tuple(cl)
             n = scfg.get("n")
-            if name in PULSE_ORDER and isinstance(n, int) and not isinstance(n, bool) and n >= 0:
-                self.counts[name] = n
+            if name in PULSE_ORDER and type(n) is int and n >= 0:
+                counts[name] = n
 
     # --- inputs --------------------------------------------------------------------
     def set_states(self, active, now):
         base = pick_base(active)
-        pulses = tuple(p for p in pick_pulses(active) if self.counts.get(p, 0) > 0)
+        pl = []
+        for p in pick_pulses(active):
+            if self.counts.get(p, 0) > 0:
+                pl.append(p)
+        pulses = tuple(pl)
         if base != self.base or pulses != self.pulses:
             if pulses != self.pulses:
                 self._pulse_t0 = now
@@ -197,9 +216,7 @@ class StatusLed:
 
     def flash(self, name):
         if self.enabled:  # (disabled: nothing would ever expire it)
-            rgb = self.colors.get(name, (255, 255, 255))
-            ms = FLASH_MS.get(name, 120)
-            self._flash = [rgb, ms, None]
+            self._flash = [self.colors.get(name, _W), FLASH_MS.get(name, 120), None]
 
     def set_override(self, rgb, pattern=("solid",), for_s=OVERRIDE_DEFAULT_S, now=None):
         """PC override: rgb None clears it; a ("flash", ms) pattern is a one-shot flash."""
@@ -230,39 +247,33 @@ class StatusLed:
     # --- output --------------------------------------------------------------------
     def output(self, now):
         f = self._flash
+        k = self.level
         if f is not None:
             if f[2] is None:
                 f[2] = ticks_add(now, f[1])  # the flash's time starts when it is first shown
             if ticks_diff(now, f[2]) < 0:
-                return encode(f[0], self.level, self.order)
+                return encode(f[0], k, self.order)
             self._flash = None
         o = self._override
         if o is not None:
             if ticks_diff(now, o[2]) < 0:
-                return encode(o[0], self.level * pattern_level(o[1], ticks_diff(now, o[3])), self.order)
+                return encode(o[0], k * pattern_level(o[1], ticks_diff(now, o[3])), self.order)
             self._override = None
-        if self.base is None:
-            return b"\x00\x00\x00"
-        base_col = self.colors[self.base]
+        if not self.base:
+            return _Z
+        rgb = self.colors[self.base]
         pulses = self.pulses
         if pulses:
-            dt = ticks_diff(now, self._pulse_t0)
-            if dt < 0:
-                dt = 0
-            idx = (dt // PULSE_PERIOD_MS) % len(pulses)
-            ph = dt % PULSE_PERIOD_MS
-            pname = pulses[idx]
-            rgb = pulse_rgb(base_col, self.colors[pname], self.counts.get(pname, 0), ph)
-            return encode(rgb, self.level, self.order)
-        return encode(base_col, self.level, self.order)
+            dt = max(0, ticks_diff(now, self._pulse_t0))
+            pname = pulses[(dt // PULSE_PERIOD_MS) % len(pulses)]
+            rgb = pulse_rgb(rgb, self.colors[pname], self.counts.get(pname, 0), dt % PULSE_PERIOD_MS)
+        return encode(rgb, k, self.order)
 
     def animating(self):
         """True while the output can change between state evaluations (pulses, flash, blink)."""
-        if self._flash is not None:
-            return True
-        if self._override is not None:
-            return self._override[1][0] != "solid"
-        return bool(self.pulses)
+        return (self._flash is not None
+                or (self._override is not None and self._override[1][0] != "solid")
+                or bool(self.pulses))
 
     def show(self, now=None):
         b = self.output(ticks_ms() if now is None else now)
@@ -277,14 +288,14 @@ class StatusLed:
 
     def off(self):
         try:
-            self._write(b"\x00\x00\x00")
+            self._write(_Z)
         except Exception:
             pass
 
     def repl(self):
         """Steady dim white: the coordinator was stopped and the board sits at the REPL (dev/USB mode)."""
         try:
-            self._write(encode(self.colors.get("repl", DEFAULT_STATES["repl"]["color"]), self.level, self.order))
+            self._write(encode(self.colors.get("repl", _W), self.level, self.order))
         except Exception:
             pass
 

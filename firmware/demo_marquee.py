@@ -423,6 +423,9 @@ class Marquee:
         self.tag = bytearray(n)
         self.atr = bytearray(n)
         self.touched = []
+        self._sh_mark = bytearray(n)
+        self._sh_gen = 0
+        self._ov_cache = {}
         self._nb = None
         self._nb_key = None
         self._drum = None
@@ -886,20 +889,24 @@ class Marquee:
         eff_blk = "box" if alert and blocking == "none" else blocking
         if eff_blk != "none" and box_q8 < 256:
             k = 256 - ((256 - box_q8) * alpha_q8 >> 8)
+            ov_dim = out.ov_dim
             if eff_blk == "box":
-                if self.style in ("ticker", "wave", "diagonal", "drum"):
-                    if self.style == "drum":
+                st = self.style
+                if st in ("ticker", "wave", "diagonal", "drum"):
+                    if st == "drum":
                         _, ya, yb, _ = self._drum_geo()
                     else:
-                        ya = self.lane_y - self.amp - self.reserve - 1
-                        yb = self.lane_y + self.font.cell + self.amp + self.reserve + 1
-                    ya = 0 if ya < 0 else ya
-                    yb = vh if yb > vh else yb
+                        d = self.amp + self.reserve + 1
+                        ya = self.lane_y - d
+                        yb = self.lane_y + self.font.cell + d
+                    ya = max(0, ya)
+                    yb = min(vh, yb)
                     xa, xb = self.cx0, self.cx1
                 else:
                     xa, xb, ya, yb = vw, -1, vh, -1
                     for i in tou:
-                        vy, vx = divmod(i, vw)
+                        vy = i // vw
+                        vx = i - vy * vw
                         if vx < xa:
                             xa = vx
                         if vx > xb:
@@ -914,20 +921,35 @@ class Marquee:
                     yb = min(vh, yb + 2)
                 for vy in range(ya, yb):
                     row = vy * vw
-                    for vx in range(xa, xb):
-                        ii = row + vx
+                    for ii in range(row + xa, row + xb):
                         if cov[ii] < 256:
-                            out.ov_dim(pmap[ii], k)
+                            ov_dim(pmap[ii], k)
             elif eff_blk == "shadow":
-                seen = set()
+                mark = self._sh_mark
+                last = vw * vh
+                gen = self._sh_gen + 1
+                if gen > 255:
+                    for j in range(last):
+                        mark[j] = 0
+                    gen = 1
+                self._sh_gen = gen
+                vw1 = vw - 1
                 for i in tou:
-                    vy, vx = divmod(i, vw)
-                    for ny, nx in ((vy - 1, vx), (vy + 1, vx), (vy, vx - 1), (vy, vx + 1)):
-                        if 0 <= ny < vh and 0 <= nx < vw:
-                            nn = ny * vw + nx
-                            if cov[nn] == 0 and nn not in seen:
-                                seen.add(nn)
-                                out.ov_dim(pmap[nn], k)
+                    nn = i - vw
+                    if nn >= 0 and not cov[nn] and mark[nn] != gen:
+                        mark[nn] = gen
+                        ov_dim(pmap[nn], k)
+                    nn = i + vw
+                    if nn < last and not cov[nn] and mark[nn] != gen:
+                        mark[nn] = gen
+                        ov_dim(pmap[nn], k)
+                    vx = i % vw
+                    if vx and not cov[i - 1] and mark[i - 1] != gen:
+                        mark[i - 1] = gen
+                        ov_dim(pmap[i - 1], k)
+                    if vx < vw1 and not cov[i + 1] and mark[i + 1] != gen:
+                        mark[i + 1] = gen
+                        ov_dim(pmap[i + 1], k)
 
         sc = scale * alpha_q8 / 256.0
         mode = 0 if alert else self.cmode
@@ -937,9 +959,11 @@ class Marquee:
         tag, atr = self.tag, self.atr
         rgb = glyphs.ICON_RGB
         ov_rgb = out.ov_rgb
+        ov_set = out.ov_set
+        ov_blend = out.ov_blend
         p0 = ov_rgb(fc, sc)
         p1 = p0 if fc2 == fc else ov_rgb(fc2, sc)
-        cache = {}
+        cache = None
         for i in tou:
             v = cov[i]
             cov[i] = 0
@@ -948,6 +972,9 @@ class Marquee:
             if mode == 0 and not tn:
                 rr, gg, bb = p1 if (at & 0x40) else p0
             else:
+                if cache is None:
+                    cache = self._ov_cache
+                    cache.clear()
                 if mode == 0:
                     r, g, b = fc2 if (at & 0x40) else fc
                 elif mode == 1:
@@ -968,9 +995,9 @@ class Marquee:
                 rr, gg, bb = c_pwm
             px = pmap[i]
             if v >= 256:
-                out.ov_set(px, rr, gg, bb)
+                ov_set(px, rr, gg, bb)
             else:
-                out.ov_blend(px, rr, gg, bb, v)
+                ov_blend(px, rr, gg, bb, v)
         del tou[:]
 
     # ---- item preparation ----------------------------------------------------------------------------------------

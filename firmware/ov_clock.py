@@ -43,17 +43,17 @@ flash must never break the panel); validate_settings() strictly checks types and
 for config pushes / check_config. The clock hides itself until time_valid() is True.
 """
 
+from array import array
 import math
+import time as _t
 
 import lumitron_font
 import lumitron_time
-from lumitron_out import Overlay
+from lumitron_out import IS_MICROPYTHON, Overlay
 
 try:
     from time import ticks_diff, ticks_ms
 except ImportError:
-    import time as _t
-
     def ticks_ms():
         return int(_t.time() * 1000)
 
@@ -330,24 +330,35 @@ class ClockOverlay(Overlay):
         self._time_key = None       # (hh, mm) static sprite was built for
         self._sec_key = None        # (sec_or_-1, sep_on) dynamic cache was built for
         self._eff_sec = self.seconds
-        self._hours = []
-        self._mins = []
-        self._sep = []
-        self._secs = []
-        self._block = []
+        self._hours = array("H")
+        self._mins = array("H")
+        self._sep = array("H")
+        self._secs = array("H")
+        self._block = array("H")
         self._bar = []
         self._perim = []
         self._ss_x = 0
         self._ss_y = 0
-        self._box_no_sep = []
-        self._box_with_sep = []
+        self._box_no_sep = array("H")
+        self._box_with_sep = array("H")
         self._hm_set = set()
         self._hms_set = set()
-        self._shadow_no_sep = []
-        self._shadow_with_sep = []
+        self._shadow_no_sep = array("H")
+        self._shadow_with_sep = array("H")
         self._last_alpha = -1
         self._last_tick = None
         self._last_throb = -1
+        self._lt_sec = -1
+        self._lt_val = None
+
+    def _local_time(self):
+        if not IS_MICROPYTHON:
+            return lumitron_time.local_time()
+        s = int(_t.time())
+        if s != self._lt_sec or self._lt_val is None:
+            self._lt_sec = s
+            self._lt_val = lumitron_time.local_time()
+        return self._lt_val
 
     # --- timing ----------------------------------------------------------------
     def _alpha(self, now):
@@ -386,7 +397,7 @@ class ClockOverlay(Overlay):
         if self.has_sep and self.sep == "throb":
             if int(self._throb_level(now) * 32) != self._last_throb:
                 return True
-        return self._tick(lumitron_time.local_time()) != self._last_tick
+        return self._tick(self._local_time()) != self._last_tick
 
     # --- sprite cache ----------------------------------------------------------
     def _build_time(self, hh, mm):
@@ -483,9 +494,9 @@ class ClockOverlay(Overlay):
             mins = lumitron_font.text_pixels(font, mm, x0 + w - wm, y_top - fh - 1, cols, rows)
             sep = []
 
-        self._hours = hours
-        self._mins = mins
-        self._sep = sep
+        self._hours = array("H", hours)
+        self._mins = array("H", mins)
+        self._sep = array("H", sep)
 
         # the bar, the dot and the box span the digits that are lit (a font's blank columns
         # included in a glyph's advance are left out)
@@ -537,10 +548,10 @@ class ClockOverlay(Overlay):
         hms_set.update(sep)
         self._hm_set = hm_set
         self._hms_set = hms_set
-        self._box_no_sep = []
-        self._box_with_sep = []
-        self._shadow_no_sep = []
-        self._shadow_with_sep = []
+        self._box_no_sep = array("H")
+        self._box_with_sep = array("H")
+        self._shadow_no_sep = array("H")
+        self._shadow_with_sep = array("H")
         if self.blocking == "box":
             bl, br = vx0, vx1      # the box hugs the lit digits too (plus seconds digits below)
             if eff_sec == "below":
@@ -553,11 +564,12 @@ class ClockOverlay(Overlay):
                     for xx in range(bl - 1, br + 2):
                         if 0 <= xx < cols:
                             rect.append(row_off + xx)
-            self._box_no_sep = [p for p in rect if p not in hm_set]
-            self._box_with_sep = [p for p in self._box_no_sep if p not in hms_set]
+            bno = [p for p in rect if p not in hm_set]
+            self._box_no_sep = array("H", bno)
+            self._box_with_sep = array("H", [p for p in bno if p not in hms_set])
         elif self.blocking == "shadow":
-            self._shadow_no_sep = _shadow_pixels(hm_set, hm_set, cols, rows)
-            self._shadow_with_sep = _shadow_pixels(hms_set, hms_set, cols, rows)
+            self._shadow_no_sep = array("H", _shadow_pixels(hm_set, hm_set, cols, rows))
+            self._shadow_with_sep = array("H", _shadow_pixels(hms_set, hms_set, cols, rows))
         self._sec_key = None
 
     def _update_sec(self, sec, sep_on):
@@ -584,15 +596,15 @@ class ClockOverlay(Overlay):
             secs = [p] if p >= 0 else []
         else:
             secs = []
-        self._secs = secs
+        self._secs = array("H", secs)
 
         if self.blocking == "none":
-            self._block = []
+            self._block = array("H")
         elif self.blocking == "box":
             base = self._box_with_sep if sep_on else self._box_no_sep
             if secs:
                 sset = set(secs)
-                self._block = [p for p in base if p not in sset]
+                self._block = array("H", [p for p in base if p not in sset])
             else:
                 self._block = base
         elif self.blocking == "shadow":
@@ -602,7 +614,7 @@ class ClockOverlay(Overlay):
                 sh = set(base_sh)
                 sh.difference_update(secs)
                 sh.update(_shadow_pixels(secs, lit, cols, rows))
-                self._block = list(sh)
+                self._block = array("H", sh)
             else:
                 self._block = base_sh
 
@@ -616,7 +628,7 @@ class ClockOverlay(Overlay):
         self._last_alpha = a
         if a <= 0:
             return
-        t = lumitron_time.local_time()
+        t = self._local_time()
         self._last_tick = self._tick(t)
         hh, mm, _ = lumitron_time.hhmm(t, self.use_12h)
         sec = t[5]
@@ -633,20 +645,17 @@ class ClockOverlay(Overlay):
 
         if self._block and self.box_q8 < 256:   # opacity 0: nothing to darken
             k = 256 - ((256 - self.box_q8) * a >> 8)
-            for p in self._block:
-                out.ov_dim(p, k)
+            out.ov_dim_px(self._block, k)
 
         sc = self.scale * a / 256.0
         rh, gh, bh = out.ov_rgb(self.col_hours, sc)
-        for p in self._hours:
-            out.ov_set(p, rh, gh, bh)
+        out.ov_set_px(self._hours, rh, gh, bh)
 
         if self.col_mins == self.col_hours:
             rm, gm, bm = rh, gh, bh
         else:
             rm, gm, bm = out.ov_rgb(self.col_mins, sc)
-        for p in self._mins:
-            out.ov_set(p, rm, gm, bm)
+        out.ov_set_px(self._mins, rm, gm, bm)
 
         if sep_on and self._sep:
             if self.sep == "throb":
@@ -657,13 +666,11 @@ class ClockOverlay(Overlay):
                 rs, gs, bs = rh, gh, bh
             else:
                 rs, gs, bs = out.ov_rgb(self.col_sep, sc)
-            for p in self._sep:
-                out.ov_set(p, rs, gs, bs)
+            out.ov_set_px(self._sep, rs, gs, bs)
 
         if self._secs:
             if self.col_secs == self.col_hours:
                 rc, gc, bc = rh, gh, bh
             else:
                 rc, gc, bc = out.ov_rgb(self.col_secs, sc)
-            for p in self._secs:
-                out.ov_set(p, rc, gc, bc)
+            out.ov_set_px(self._secs, rc, gc, bc)

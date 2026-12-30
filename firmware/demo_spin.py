@@ -1,6 +1,5 @@
 """demo_spin.py -- Hypnotic Spinning Pixels & Chromatic Vortex (coordinator scene)."""
 
-import gc
 import math
 import random
 
@@ -14,6 +13,7 @@ import lumitron_run
 TITLE = "SPIN"
 BRIGHTNESS = 0.10
 FRAME_MS = 25
+IS_MICROPYTHON = lumitron_run.IS_MICROPYTHON
 
 _TWO_PI = 2.0 * math.pi
 _INV_TWO_PI = 1.0 / _TWO_PI
@@ -326,7 +326,21 @@ def _eval_engine(params, geom, out_int, out_col):
             p += 1
 
 
-def _composite(n, phase_off, mix_q8, int1, col1, r1, g1, b1, int2, col2, r2, g2, b2, fb):
+def _composite_py(par, bufs):
+    n = par[0]
+    phase_off = par[1]
+    mix_q8 = par[2]
+    int1 = bufs[0]
+    col1 = bufs[1]
+    r1 = bufs[2]
+    g1 = bufs[3]
+    b1 = bufs[4]
+    int2 = bufs[5]
+    col2 = bufs[6]
+    r2 = bufs[7]
+    g2 = bufs[8]
+    b2 = bufs[9]
+    fb = bufs[10]
     o = 0
     p = 0
     if mix_q8 == 0:
@@ -353,6 +367,89 @@ def _composite(n, phase_off, mix_q8, int1, col1, r1, g1, b1, int2, col2, r2, g2,
             fb[o + 2] = 255 if bv > 255 else bv
             o += 3
             p += 1
+
+
+def _build_composite():
+    if not IS_MICROPYTHON:
+        return _composite_py, "python"
+    try:
+        import micropython
+
+        @micropython.viper
+        def _composite_viper(par_o, bufs):
+            par = ptr32(par_o)  # noqa: F821
+            n = int(par[0])
+            phase_off = int(par[1])
+            mix_q8 = int(par[2])
+            int1 = ptr8(bufs[0])  # noqa: F821
+            col1 = ptr8(bufs[1])  # noqa: F821
+            r1 = ptr8(bufs[2])  # noqa: F821
+            g1 = ptr8(bufs[3])  # noqa: F821
+            b1 = ptr8(bufs[4])  # noqa: F821
+            int2 = ptr8(bufs[5])  # noqa: F821
+            col2 = ptr8(bufs[6])  # noqa: F821
+            r2 = ptr8(bufs[7])  # noqa: F821
+            g2 = ptr8(bufs[8])  # noqa: F821
+            b2 = ptr8(bufs[9])  # noqa: F821
+            fb = ptr8(bufs[10])  # noqa: F821
+            o = 0
+            p = 0
+            if mix_q8 == 0:
+                while p < n:
+                    iv = int(int1[p])
+                    li = (int(col1[p]) + phase_off) & 127
+                    fb[o] = (int(r1[li]) * iv + 128) >> 8
+                    fb[o + 1] = (int(g1[li]) * iv + 128) >> 8
+                    fb[o + 2] = (int(b1[li]) * iv + 128) >> 8
+                    o += 3
+                    p += 1
+            else:
+                inv_m = 256 - mix_q8
+                while p < n:
+                    iv1 = int(int1[p])
+                    li1 = (int(col1[p]) + phase_off) & 127
+                    iv2 = int(int2[p])
+                    li2 = (int(col2[p]) + phase_off) & 127
+                    rv = (((int(r1[li1]) * iv1) >> 8) * inv_m + ((int(r2[li2]) * iv2) >> 8) * mix_q8 + 128) >> 8
+                    gv = (((int(g1[li1]) * iv1) >> 8) * inv_m + ((int(g2[li2]) * iv2) >> 8) * mix_q8 + 128) >> 8
+                    bv = (((int(b1[li1]) * iv1) >> 8) * inv_m + ((int(b2[li2]) * iv2) >> 8) * mix_q8 + 128) >> 8
+                    if rv > 255:
+                        rv = 255
+                    if gv > 255:
+                        gv = 255
+                    if bv > 255:
+                        bv = 255
+                    fb[o] = rv
+                    fb[o + 1] = gv
+                    fb[o + 2] = bv
+                    o += 3
+                    p += 1
+
+        tn = 8
+        ti1 = bytearray([(i * 37 + 13) & 255 for i in range(tn)])
+        tc1 = bytearray([(i * 19 + 5) & 127 for i in range(tn)])
+        ti2 = bytearray([(i * 53 + 29) & 255 for i in range(tn)])
+        tc2 = bytearray([(i * 23 + 11) & 127 for i in range(tn)])
+        tr1 = bytearray([(i * 3) & 255 for i in range(128)])
+        tg1 = bytearray([(i * 5 + 17) & 255 for i in range(128)])
+        tb1 = bytearray([(i * 7 + 31) & 255 for i in range(128)])
+        tr2 = bytearray([(i * 11 + 7) & 255 for i in range(128)])
+        tg2 = bytearray([(i * 13 + 3) & 255 for i in range(128)])
+        tb2 = bytearray([(i * 2 + 99) & 255 for i in range(128)])
+        for mq in (0, 137):
+            tp = array("i", [tn, 29, mq])
+            fv, fp = bytearray(tn * 3), bytearray(tn * 3)
+            _composite_viper(tp, (ti1, tc1, tr1, tg1, tb1, ti2, tc2, tr2, tg2, tb2, fv))
+            _composite_py(tp, (ti1, tc1, tr1, tg1, tb1, ti2, tc2, tr2, tg2, tb2, fp))
+            if fv != fp:
+                raise ValueError("spin composite self-test mismatch")
+        return _composite_viper, "viper"
+    except Exception as e:
+        print("[demo_spin] viper composite unavailable (%s); using Python" % e)
+        return _composite_py, "python"
+
+
+_composite, KERNEL_NAME = _build_composite()
 
 
 def _init_engine(eid, n, is_double):
@@ -596,6 +693,10 @@ async def run(ctx):
     r2 = bytearray(_LUT_SIZE)
     g2 = bytearray(_LUT_SIZE)
     b2 = bytearray(_LUT_SIZE)
+    comp_par = array("i", [n, 0, 0])
+    comp_bufs = (int1, col1, r1, g1, b1, int2, col2, r2, g2, b2, fb)
+    comp_bufs_alt = (int1, col1, r2, g2, b2, int2, col2, r1, g1, b1, fb)
+    composite = _composite
 
     last_mode = ctx.param("mode", "cycle")
     last_pal = ctx.param("palette", "auto")
@@ -687,12 +788,12 @@ async def run(ctx):
                     r1, r2 = r2, r1
                     g1, g2 = g2, g1
                     b1, b2 = b2, b1
+                    comp_bufs, comp_bufs_alt = comp_bufs_alt, comp_bufs
                     cached_p2 = -1
                 next_par = None
                 next_cfg = None
                 in_trans = False
                 hold_t = 0.0
-                gc.collect()
             else:
                 s = trans_t / _TRANS_S
                 mix = s * s * (3.0 - 2.0 * s)
@@ -715,7 +816,9 @@ async def run(ctx):
         if mix_q8 > 0:
             _step_engine(next_eid, next_par, next_cfg, spin_angle, sim_t, geom, int2, col2)
 
-        _composite(n, phase_off, mix_q8, int1, col1, r1, g1, b1, int2, col2, r2, g2, b2, fb)
+        comp_par[1] = phase_off
+        comp_par[2] = mix_q8
+        composite(comp_par, comp_bufs)
 
         if core_pulse:
             pulse = 0.70 + 0.30 * math.sin(sim_t * 4.0)

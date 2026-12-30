@@ -4872,7 +4872,7 @@ def check_marquee():
                 except Exception as e:
                     ov_bad.append((st, an, blk, repr(e)))
                 # Output restored cleanly after present() (no ghosts in raw scene buffer)
-                if out_m._ov_offs:
+                if out_m._ov_len:
                     ov_bad.append((st, an, blk, "unrestored"))
     check(not ov_bad, "ov_marquee: 7 styles x 3 anchors x 3 blockings composite cleanly over live scene %s" % (ov_bad[:3],))
 
@@ -5304,7 +5304,830 @@ def check_phone_remote():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_frame_stats():
+    """Zero-allocation frame-time/stutter tracker (FrameStats + Ctx.perf_snapshot + 30s report reset)."""
+    import gc
+    import io
+
+    # 1. Steady paced frames: first frame skipped for ft_ms, subsequent intervals bucketed cleanly
+    fs = lumitron_run.FrameStats()
+    t = 1000
+    fs.record(4000, 18000, t, step_ms=40)
+    snap0 = fs.snapshot()
+    expected_keys = {
+        "n", "fps", "p50_ms", "p95_ms", "max_ms", "overruns", "hitches",
+        "scene_avg_ms", "scene_max_ms", "out_avg_ms", "out_max_ms",
+    }
+    check(set(snap0.keys()) == expected_keys, "perf_snapshot keys match contract (%r)" % (sorted(snap0.keys()),))
+    check(snap0["n"] == 0 and snap0["p50_ms"] == 0 and snap0["p95_ms"] == 0 and snap0["max_ms"] == 0
+          and abs(snap0["scene_avg_ms"] - 4.0) < 1e-6 and abs(snap0["out_avg_ms"] - 18.0) < 1e-6,
+          "frame stats skips first frame for ft_ms while recording scene/out time")
+
+    for i in range(20):
+        t += 40
+        fs.record(3000 + (i % 3) * 1000, 20000 + (i % 2) * 2000, t, step_ms=40)
+    snap = fs.snapshot(fps=25.0)
+    check(snap["n"] == 20 and snap["fps"] == 25.0
+          and snap["p50_ms"] == 40 and snap["p95_ms"] == 40 and snap["max_ms"] == 40
+          and snap["overruns"] == 0 and snap["hitches"] == 0,
+          "steady 40ms frames: n=20, p50=p95=max=40ms, 0 overruns/hitches (%r)" % (snap,))
+    check(abs(snap["scene_max_ms"] - 5.0) < 1e-6 and abs(snap["out_max_ms"] - 22.0) < 1e-6,
+          "steady frames track scene/out max ms (scene %.1f, out %.1f)"
+          % (snap["scene_max_ms"], snap["out_max_ms"]))
+
+    # 2. Spikes, overrun threshold (> step_ms + 3), hitch threshold (>= 60 ms), overflow bucket (>= 126 ms)
+    fs2 = lumitron_run.FrameStats()
+    t = 5000
+    fs2.record(2000, 15000, t, step_ms=40)  # baseline frame
+    intervals = [40] * 18 + [43, 44, 60, 185]
+    for dt in intervals:
+        t += dt
+        fs2.record(2000, 15000, t, step_ms=40)
+    s2 = fs2.snapshot()
+    check(s2["n"] == 22 and s2["p50_ms"] == 40 and s2["p95_ms"] == 60 and s2["max_ms"] == 185
+          and s2["overruns"] == 3 and s2["hitches"] == 2 and fs2.hist[63] == 1,
+          "injected spikes: n=22, p50=40, p95=60, max=185, overruns=3, hitches=2, bucket63=1 (%r)" % (s2,))
+
+    # Overflow bucket p95 clamp (126 ms) while max_ms stays exact (200 ms)
+    fs3 = lumitron_run.FrameStats()
+    t = 0
+    fs3.record(1000, 1000, t, step_ms=25)
+    for dt in [25] * 8 + [150, 200]:
+        t += dt
+        fs3.record(1000, 1000, t, step_ms=25)
+    s3 = fs3.snapshot()
+    check(s3["n"] == 10 and s3["p50_ms"] == 24 and s3["p95_ms"] == 126 and s3["max_ms"] == 200
+          and s3["overruns"] == 2 and s3["hitches"] == 2 and fs3.hist[63] == 2,
+          "overflow bucket >=126ms reports p95=126ms and exact max=200ms (%r)" % (s3,))
+
+    # 3. End-to-end Ctx.present(): virtual_clock & pace=False skipped; paced frames tracked; 30s report resets in-place
+    saved_env = {k: os.environ.get(k) for k in MOUSE_ENV}
+    orig_ms = lumitron_run.ticks_ms
+    orig_us = lumitron_run.ticks_us
+    orig_pace = lumitron_run.pace_until_us
+    orig_mp = lumitron_run.IS_MICROPYTHON
+    orig_collect = gc.collect
+    had_mem_free = hasattr(gc, "mem_free")
+    orig_mem_free = getattr(gc, "mem_free", None)
+    orig_stdout = sys.stdout
+    try:
+        os.environ["LUMITRON_RAIL"] = "main"
+        os.environ.pop("LUMITRON_SEED", None)
+        os.environ.pop("LUMITRON_FRAMES", None)
+        lumitron_run._NP = None
+        cfg = devices.get_device_config("11x16")
+
+        now_us = [1000000]  # 1000 ms
+
+        def fake_ms():
+            return now_us[0] // 1000
+
+        def fake_us():
+            return now_us[0]
+
+        async def fake_pace(deadline_us):
+            left = lumitron_run.ticks_diff(deadline_us, fake_us())
+            if left > 0:
+                now_us[0] += left
+
+        lumitron_run.ticks_ms = fake_ms
+        lumitron_run.ticks_us = fake_us
+        lumitron_run.pace_until_us = fake_pace
+
+        ctx = lumitron_run.make_ctx("perf_test", 0.2, 40, cfg=cfg, power=Power(cfg))
+        orig_out_present = ctx.out.present
+        out_cost_us = [16000]
+
+        def timed_out_present(raw=False):
+            r = orig_out_present(raw)
+            now_us[0] += out_cost_us[0]
+            return r
+
+        ctx.out.present = timed_out_present
+
+        async def drive():
+            # Virtual clock frames: skipped for ft_ms, still counted for scene/out
+            ctx.virtual_clock = True
+            for _ in range(3):
+                now_us[0] += 5000
+                await ctx.present()
+            sv = ctx.perf_snapshot()
+            check(sv["n"] == 0 and sv["max_ms"] == 0 and ctx.frame_no == 3
+                  and abs(sv["scene_avg_ms"] - 5.0) < 1e-3 and abs(sv["out_avg_ms"] - 16.0) < 1e-3,
+                  "virtual_clock frames skip ft_ms histogram while tracking scene/out (%r)" % (sv,))
+
+            # Unpaced frames (pace=False): skipped for ft_ms and clear last_ms
+            ctx.virtual_clock = False
+            ctx._perf.reset()
+            for _ in range(3):
+                now_us[0] += 4000
+                await ctx.present(pace=False)
+                now_us[0] += 120000  # long idle gap between unpaced frames
+            su = ctx.perf_snapshot()
+            check(su["n"] == 0 and su["hitches"] == 0 and ctx._perf.last_ms is None,
+                  "unpaced (pace=False) frames skip ft_ms and clear last_ms (%r)" % (su,))
+
+            # Paced frames: 1 baseline + 10 steady (40 ms) + 1 injected hitch
+            # Frame 10 finishes out.present() at +22ms, paces 18ms to +40ms; frame 11 takes 79ms scene + 16ms out -> 113ms ft
+            ctx._perf.reset()
+            ctx._frame_start = fake_ms()
+            ctx._cpu_t0 = fake_us()
+            for i in range(12):
+                if i == 11:
+                    now_us[0] += 79000  # 18ms prior pace + 79ms scene + 16ms out = 113ms frame-to-frame
+                else:
+                    now_us[0] += 6000   # 6ms scene + 16ms out = 22ms < 40ms step
+                await ctx.present(pace=True)
+
+            sp = ctx.perf_snapshot()
+            check(sp["n"] == 11 and sp["p50_ms"] == 40 and sp["p95_ms"] == 112 and sp["max_ms"] == 113
+                  and sp["overruns"] == 1 and sp["hitches"] == 1
+                  and abs(sp["scene_max_ms"] - 79.0) < 1e-3 and abs(sp["out_avg_ms"] - 16.0) < 1e-3
+                  and ctx._cpu[1] == 12 and ctx._cpu[2] == 79000,
+                  "Ctx.present() paced tracking captures steady 40ms + 113ms hitch and keeps ctx._cpu intact (%r)"
+                  % (sp,))
+
+            # 30-second MicroPython report + in-place reset (no reallocations, no gc.collect)
+            hist_id = id(ctx._perf.hist)
+            cpu_id = id(ctx._cpu)
+            out_id = id(ctx._perf.out)
+            collect_calls = [0]
+
+            def spy_collect(*a, **kw):
+                collect_calls[0] += 1
+                return orig_collect(*a, **kw)
+
+            gc.collect = spy_collect
+            gc.mem_free = lambda: 123456
+            lumitron_run.IS_MICROPYTHON = True
+            buf = io.StringIO()
+            sys.stdout = buf
+            try:
+                now_us[0] += lumitron_run.REPORT_S * 1000 * 1000
+                ctx._stats(3000, 16000, step_ms=40)
+            finally:
+                sys.stdout = orig_stdout
+                lumitron_run.IS_MICROPYTHON = orig_mp
+            line = buf.getvalue().strip()
+            check("frame ms" in line and "over " in line and ">=60ms " in line
+                  and "scene " in line and "out " in line and "heap 123456" in line,
+                  "30s MicroPython report prints stutter, scene, out, and heap (%s)" % line)
+            check(collect_calls[0] == 0, "30s report path does not call gc.collect() (%d calls)" % collect_calls[0])
+            sr = ctx.perf_snapshot()
+            check(id(ctx._perf.hist) == hist_id and id(ctx._cpu) == cpu_id and id(ctx._perf.out) == out_id
+                  and sum(ctx._perf.hist) == 0 and ctx._cpu == [0, 0, 0] and ctx._perf.out == [0, 0, 0]
+                  and sr["n"] == 0 and sr["p50_ms"] == 0 and sr["p95_ms"] == 0 and sr["max_ms"] == 0
+                  and sr["overruns"] == 0 and sr["hitches"] == 0
+                  and sr["scene_avg_ms"] == 0.0 and sr["out_avg_ms"] == 0.0,
+                  "30s report resets histogram and accumulators in-place with zero reallocation")
+
+        asyncio.run(drive())
+    finally:
+        lumitron_run.ticks_ms = orig_ms
+        lumitron_run.ticks_us = orig_us
+        lumitron_run.pace_until_us = orig_pace
+        lumitron_run.IS_MICROPYTHON = orig_mp
+        gc.collect = orig_collect
+        if had_mem_free:
+            gc.mem_free = orig_mem_free
+        elif hasattr(gc, "mem_free"):
+            delattr(gc, "mem_free")
+        sys.stdout = orig_stdout
+        restore_env(saved_env)
+
+
+def check_out_primitives():
+    """Step 2: lumitron_out shared primitives, zero-alloc undo/mark/HDR skip, and ov_clock batch rendering."""
+    from array import array
+    import lumitron_mock
+    import lumitron_out
+    import ov_clock
+
+    # 1. CLEARBUF & SCALEBUF
+    b = bytearray([10, 20, 30, 40, 50, 99])
+    lumitron_out.CLEARBUF(b, 5)
+    check(b == bytearray([0, 0, 0, 0, 0, 99]), "lumitron_out.CLEARBUF zeroes prefix and leaves tail untouched")
+
+    s = bytearray([0, 1, 77, 128, 255, 200])
+    lumitron_out.SCALEBUF(s, 5, 173)
+    exp_s = bytearray([(v * 173) >> 8 for v in (0, 1, 77, 128, 255)] + [200])
+    check(s == exp_s, "lumitron_out.SCALEBUF scales in-place by k_q8 >> 8")
+
+    # 2. LERPBUF & COMPOSE_LUT2
+    la = bytearray([0, 100, 255, 42])
+    lb = bytearray([255, 200, 10, 99])
+    ldst = bytearray(4)
+    lumitron_out.LERPBUF(array("i", [4, 100, 156]), (la, lb, ldst))
+    check(ldst == bytearray([(la[i] * 100 + lb[i] * 156) >> 8 for i in range(4)]),
+          "lumitron_out.LERPBUF matches (a*w0 + b*w1) >> 8")
+
+    amb = bytearray([10, 200, 250, 0])
+    l0 = bytearray([100, 200, 100, 50])
+    l1 = bytearray([50, 100, 200, 255])
+    lut = bytearray([(v * 3 + 7) & 255 for v in range(256)])
+    cdst = bytearray(4)
+    lumitron_out.COMPOSE_LUT2(array("i", [4, 180, 76]), (amb, l0, l1, lut, cdst))
+    exp_c = bytearray([lut[min(255, amb[i] + ((l0[i] * 180 + l1[i] * 76) >> 8))] for i in range(4)])
+    check(cdst == exp_c, "lumitron_out.COMPOSE_LUT2 blends, clamps at 255, and maps through lut")
+
+    # 3. RESTORE_OV (newest-first with duplicate offsets)
+    rnb = bytearray([9, 9, 9, 9, 9, 9])
+    lumitron_out.RESTORE_OV(rnb, array("H", [1, 4, 1]), bytearray([20, 30, 50]), 3)
+    check(rnb == bytearray([9, 20, 9, 9, 30, 9]),
+          "lumitron_out.RESTORE_OV restores newest-first so earliest value wins")
+
+    # 4. Output ov_dim_px / ov_set_px (array('H') and list), undo cursor reuse, _ov_grow, owner-mark HDR skip
+    cfg = devices.get_device_config("21x31")
+    idx = devices.build_index_table(cfg)
+    np1 = lumitron_mock.MockNeoPixel(None, cfg["num_leds"], cfg=cfg, title="P1")
+    np2 = lumitron_mock.MockNeoPixel(None, cfg["num_leds"], cfg=cfg, title="P2")
+    pw1, pw2 = Power(cfg), Power(cfg)
+    pw1.set_rail("main", "test")
+    pw2.set_rail("main", "test")
+    o1 = lumitron_out.Output(cfg, idx, np1, pw1, brightness=0.10)
+    o2 = lumitron_out.Output(cfg, idx, np2, pw2, brightness=0.10)
+    for i in range(len(o1.fb)):
+        v = (i * 37 + 19) & 255
+        o1.fb[i] = v
+        o2.fb[i] = v
+
+    px_dim_arr = array("H", [0, 5, 17, 100, 650])
+    px_set_arr = array("H", [1, 6, 18, 101, 649])
+    px_list = [2, 7, 19]
+
+    class BatchOv(lumitron_out.Overlay):
+        def draw(self, o):
+            o.ov_dim_px(px_dim_arr, 128)
+            o.ov_set_px(px_set_arr, 30, 60, 90)
+            o.ov_dim_px(px_list, 64)
+            o.ov_set_px([3, 8], 10, 20, 30)
+
+    class ScalarOv(lumitron_out.Overlay):
+        def draw(self, o):
+            for p in px_dim_arr:
+                o.ov_dim(p, 128)
+            for p in px_set_arr:
+                o.ov_set(p, 30, 60, 90)
+            for p in px_list:
+                o.ov_dim(p, 64)
+            for p in (3, 8):
+                o.ov_set(p, 10, 20, 30)
+
+    o1.overlays.append(BatchOv())
+    o2.overlays.append(ScalarOv())
+    cap1, cap2 = [], []
+    w1, w2 = np1.write, np2.write
+    np1.write = lambda: (cap1.append(bytes(o1.nb)), w1())
+    np2.write = lambda: (cap2.append(bytes(o2.nb)), w2())
+
+    offs_id = id(o1._ov_offs)
+    old_id = id(o1._ov_old)
+    mark_id = id(o1._ov_mark)
+    # Include HDR pixels: pixel 5 (dimmed by overlay -> skipped), pixel 6 (set by overlay -> skipped),
+    # pixel 10 (not touched by overlay -> raised!)
+    o1.hdr = [(5, 220, 220, 220), (6, 220, 220, 220), (10, 220, 220, 220)]
+    o2.hdr = [(5, 220, 220, 220), (6, 220, 220, 220), (10, 220, 220, 220)]
+    e1 = o1.present()
+    e2 = o2.present()
+    p10 = o1.idxb[10]
+    p5 = o1.idxb[5]
+    p6 = o1.idxb[6]
+    check(cap1[0] == cap2[0] and abs(e1 - e2) < 1e-9,
+          "Output ov_dim_px/ov_set_px match scalar ov_dim/ov_set bit-for-bit with identical current estimate")
+    check(cap1[0][p10 + o1.ro] > o1.lut[255] and cap1[0][p5 + o1.ro] <= o1.lut[255]
+          and (cap1[0][p6 + o1.ro], cap1[0][p6 + o1.go], cap1[0][p6 + o1.bo]) == (30, 60, 90),
+          "Output owner-mark HDR skip protects overlay pixels and raises non-overlay pixels")
+    check(o1._ov_len == 0 and id(o1._ov_offs) == offs_id and id(o1._ov_old) == old_id and id(o1._ov_mark) == mark_id,
+          "Output undo cursor resets to 0 and reuses preallocated buffers with zero reallocation")
+
+    # Generation wrap past 255 clears _ov_mark cleanly and keeps HDR skip accurate
+    o1._ov_gen = 255
+    o1.hdr = [(5, 220, 220, 220), (6, 220, 220, 220), (10, 220, 220, 220)]
+    o1.present()
+    check(o1._ov_gen == 1 and cap1[-1] == cap1[0] and o1._ov_len == 0,
+          "Output _ov_gen wrap past 255 resets mark cleanly without leaking ownership")
+
+    # _ov_grow handles overlapping multi-overlay writes exceeding initial n * 3 capacity safely
+    o1.overlays.clear()
+    all_px = array("H", range(o1.n))
+    o1.ov_dim_px(all_px, 200)
+    o1.ov_set_px(all_px, 5, 6, 7)
+    check(o1._ov_len == o1.n * 6 and o1._ov_cap >= o1.n * 6,
+          "Output _ov_grow safely expands undo buffers when stacked overlays exceed n*3 entries")
+    o1._restore_overlays()
+    check(o1._ov_len == 0, "Output _restore_overlays resets cursor after grown batch")
+
+    # _ov_signature distinguishes overlay visibility permutations and ov_master
+    sigs = set()
+    ov_a = lumitron_out.Overlay()
+    ov_b = lumitron_out.Overlay()
+    o1.overlays = [ov_a, ov_b]
+    for va in (False, True):
+        for vb in (False, True):
+            for om in (0.0, 0.5, 1.0):
+                ov_a.visible = va
+                ov_b.visible = vb
+                o1.ov_master = om
+                sigs.add(o1._ov_signature())
+    check(len(sigs) == 12, "Output _ov_signature uniquely encodes visibility bitmask and ov_master")
+
+    # 5. ov_clock batch rendering & MicroPython 1-second local_time cache
+    saved_v, saved_l, saved_mp, saved_t = (
+        lumitron_time.time_valid, lumitron_time.local_time, ov_clock.IS_MICROPYTHON, ov_clock._t
+    )
+    try:
+        lumitron_time.time_valid = lambda: True
+        calls = [0]
+        fake_sec = [1000]
+
+        def fake_lt(tz_hours=None, use_dst=None):
+            calls[0] += 1
+            return (2026, 12, 4, 12, 34, fake_sec[0] % 60, 4, 338, False)
+
+        lumitron_time.local_time = fake_lt
+        ov_clock.IS_MICROPYTHON = True
+        ov_clock._t = types.SimpleNamespace(time=lambda: fake_sec[0])
+        clk = ov_clock.ClockOverlay(cfg, {"layout": "large", "anchor": "center", "blocking": "shadow", "seconds": "below"})
+        o2.overlays = [clk]
+        o2.present()
+        o2.present()
+        clk.changed()
+        c_same = calls[0]
+        fake_sec[0] = 1001
+        clk.changed()
+        o2.present()
+        c_next = calls[0]
+        check(all(isinstance(a, array) for a in (clk._hours, clk._mins, clk._sep, clk._secs, clk._block)),
+              "ov_clock stores _hours/_mins/_sep/_secs/_block as array('H')")
+        check(c_same == 1 and c_next == 2,
+              "ov_clock MicroPython cache invokes local_time() at most once per whole second (%d -> %d)" % (c_same, c_next))
+    finally:
+        lumitron_time.time_valid = saved_v
+        lumitron_time.local_time = saved_l
+        ov_clock.IS_MICROPYTHON = saved_mp
+        ov_clock._t = saved_t
+
+
+def check_step3_pacing_and_events():
+    """Step 3: phase-locked microsecond pacing, wait_readable, single-serialize Control,
+    event-driven Coordinator.play() / _housekeeping(), time_valid latch, and RTC cache."""
+    import json
+    import socket
+    import lumitron_control
+    import lumitron_coord
+    import lumitron_diag
+
+    # 1. Phase-locked microsecond pacing: zero cumulative drift + resync on stall + pace_until compat
+    saved_env = {k: os.environ.get(k) for k in MOUSE_ENV}
+    orig_ms = lumitron_run.ticks_ms
+    orig_us = lumitron_run.ticks_us
+    orig_pace_us = lumitron_run.pace_until_us
+    try:
+        os.environ["LUMITRON_RAIL"] = "main"
+        os.environ.pop("LUMITRON_SEED", None)
+        os.environ.pop("LUMITRON_FRAMES", None)
+        lumitron_run._NP = None
+        cfg = devices.get_device_config("11x16")
+        now_us = [1000000]
+        deadlines = []
+        jitters = [0, 1300, 900, 0, 0]
+
+        def fake_ms():
+            return now_us[0] // 1000
+
+        def fake_us():
+            return now_us[0]
+
+        async def spy_pace_us(deadline_us):
+            deadlines.append(deadline_us)
+            left = lumitron_run.ticks_diff(deadline_us, fake_us())
+            if left > 0:
+                now_us[0] += left
+            if len(deadlines) <= len(jitters):
+                now_us[0] += jitters[len(deadlines) - 1]
+
+        lumitron_run.ticks_ms = fake_ms
+        lumitron_run.ticks_us = fake_us
+        lumitron_run.pace_until_us = spy_pace_us
+
+        ctx = lumitron_run.make_ctx("phase_test", 0.2, 40, cfg=cfg, power=Power(cfg))
+
+        async def run_pacing():
+            # 5 steady frames with jitter on frames 2 & 3 -> deadlines lock to 1040k, 1080k, 1120k, 1160k, 1200k
+            for _ in range(5):
+                now_us[0] += 15000
+                await ctx.present(pace=True)
+            # Frame 6: huge 110ms stall (> step_us=40ms) -> resyncs deadline to now_us (no burst catch-up)
+            now_us[0] += 110000
+            await ctx.present(pace=True)
+            stall_dl = deadlines[-1]
+            stall_now = now_us[0]
+            # Frame 7: resumes cleanly +40ms from resynced deadline
+            now_us[0] += 10000
+            await ctx.present(pace=True)
+            after_stall_dl = deadlines[-1]
+            # Unpaced frame resets _deadline_us
+            await ctx.present(pace=False)
+            cleared = ctx._deadline_us is None
+            # Backwards-compatible ms pace_until wrapper still calls pace_until_us
+            n_before = len(deadlines)
+            await lumitron_run.pace_until(fake_ms() + 25)
+            ms_compat = len(deadlines) == n_before + 1 and deadlines[-1] == fake_us()
+            return stall_dl, stall_now, after_stall_dl, cleared, ms_compat
+
+        stall_dl, stall_now, after_stall_dl, cleared, ms_compat = asyncio.run(run_pacing())
+        check(deadlines[:5] == [1040000, 1080000, 1120000, 1160000, 1200000],
+              "phase-locked pacing holds exact 40ms deadlines despite wakeup jitter (%r)" % (deadlines[:5],))
+        check(stall_dl == stall_now and after_stall_dl == stall_dl + 40000,
+              "phase-locked pacing resyncs after a big stall without burst catch-up (%d -> %d)"
+              % (stall_dl, after_stall_dl))
+        check(cleared and ms_compat, "unpaced frame clears _deadline_us and pace_until(ms) stays compatible")
+    finally:
+        lumitron_run.ticks_ms = orig_ms
+        lumitron_run.ticks_us = orig_us
+        lumitron_run.pace_until_us = orig_pace_us
+        restore_env(saved_env)
+
+    # 2. wait_readable on a real local UDP socket (timeout when idle, immediate wake on datagram, fallback on fake)
+    async def test_wait_readable():
+        srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.setblocking(False)
+        port = srv.getsockname()[1]
+        cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            t0 = time.monotonic()
+            idle = await lumitron_run.wait_readable(srv, 30)
+            idle_ms = (time.monotonic() - t0) * 1000.0
+
+            async def send_soon():
+                await asyncio.sleep(0.015)
+                cli.sendto(b"ping", ("127.0.0.1", port))
+
+            sender = asyncio.create_task(send_soon())
+            t1 = time.monotonic()
+            ready = await lumitron_run.wait_readable(srv, 1000)
+            wake_ms = (time.monotonic() - t1) * 1000.0
+            await sender
+            pkt, _ = srv.recvfrom(64) if ready else (b"", None)
+
+            # Fallback on fake socket without fileno()
+            fb = await lumitron_run.wait_readable(object(), 5)
+            return idle, idle_ms, ready, wake_ms, pkt, fb
+        finally:
+            cli.close()
+            srv.close()
+
+    idle, idle_ms, ready, wake_ms, pkt, fb = asyncio.run(test_wait_readable())
+    check((not idle) and idle_ms >= 20.0, "wait_readable times out cleanly when idle (%.1f ms)" % idle_ms)
+    check(ready and pkt == b"ping" and wake_ms < 250.0,
+          "wait_readable wakes promptly on UDP datagram (%.1f ms, %r)" % (wake_ms, pkt))
+    check(fb is False, "wait_readable falls back safely on sockets without fileno()")
+
+    # 3. Control single-serialize optimization when scenes overflows UDP_REPLY_MAX
+    c = _coord_1a({"selection": {"scene": "fire"}})
+    ctl = lumitron_control.Control(c)
+    sent = []
+
+    class FakeSock:
+        def sendto(self, data, addr):
+            sent.append(data)
+
+    ctl.sock = FakeSock()
+    dumps_calls = [0]
+    orig_dumps = lumitron_control.json.dumps
+
+    def counting_dumps(*a, **kw):
+        dumps_calls[0] += 1
+        return orig_dumps(*a, **kw)
+
+    orig_names = c.scene_names
+    try:
+        lumitron_control.json.dumps = counting_dumps
+        # Small scene list: included in reply, serialized once, no overflow cached
+        c.scene_names = lambda: ["fire", "blank"]
+        dumps_calls[0] = 0
+        ctl._handle(b'{"id":1,"cmd":"state"}', ("127.0.0.1", 9999))
+        r_small = json.loads(sent[-1])
+        small_calls = dumps_calls[0]
+
+        # Huge scene list (> 1400 B): 1st reply drops scenes (2 dumps) & caches hash; 2nd reply omits upfront (1 dump)
+        huge = ["scene_%03d" % i for i in range(180)]
+        c.scene_names = lambda: huge
+        dumps_calls[0] = 0
+        ctl._handle(b'{"id":2,"cmd":"state"}', ("127.0.0.1", 9999))
+        r_over1 = json.loads(sent[-1])
+        over1_calls = dumps_calls[0]
+
+        dumps_calls[0] = 0
+        ctl._handle(b'{"id":3,"cmd":"state"}', ("127.0.0.1", 9999))
+        r_over2 = json.loads(sent[-1])
+        over2_calls = dumps_calls[0]
+
+        # Back to small list (different scenes_hash): scenes re-included in 1 dump
+        c.scene_names = lambda: ["fire", "blank", "clock"]
+        dumps_calls[0] = 0
+        ctl._handle(b'{"id":4,"cmd":"state"}', ("127.0.0.1", 9999))
+        r_small2 = json.loads(sent[-1])
+        small2_calls = dumps_calls[0]
+    finally:
+        lumitron_control.json.dumps = orig_dumps
+        c.scene_names = orig_names
+        ctl.close()
+
+    check(small_calls == 1 and r_small.get("scenes") == ["fire", "blank"],
+          "Control small scene list stays included in 1 json.dumps call (%d)" % small_calls)
+    check(over1_calls == 2 and "scenes" not in r_over1 and over2_calls == 1 and "scenes" not in r_over2
+          and r_over2.get("scenes_hash") == r_over1.get("scenes_hash"),
+          "Control overflowing scenes drops once (2 dumps) then skips upfront (1 dump) (%d -> %d)"
+          % (over1_calls, over2_calls))
+    check(small2_calls == 1 and r_small2.get("scenes") == ["fire", "blank", "clock"],
+          "Control re-includes scenes when scenes_hash changes to a smaller list (%d dumps)" % small2_calls)
+
+    # 4. Event-driven Coordinator.play() & _housekeeping(): instant switch, crash, and dim wake
+    import scenes
+
+    async def slow_scene(ctx):
+        await ctx.present(pace=False)
+        while True:
+            await asyncio.sleep(10)
+
+    crash_flag = [False]
+
+    async def crash_scene(ctx):
+        await ctx.present(pace=False)
+        while not crash_flag[0]:
+            await asyncio.sleep(0.01)
+        raise RuntimeError("boom")
+
+    m_slow = types.ModuleType("_test_ev_slow")
+    m_slow.run = slow_scene
+    m_crash = types.ModuleType("_test_ev_crash")
+    m_crash.run = crash_scene
+    sys.modules["_test_ev_slow"] = m_slow
+    sys.modules["_test_ev_crash"] = m_crash
+    scenes.SCENES["_ev_slow"] = {"module": "_test_ev_slow", "title": "Slow", "kind": "ambient"}
+    scenes.SCENES["_ev_crash"] = {"module": "_test_ev_crash", "title": "Crash", "kind": "ambient"}
+    try:
+        async def run_coord_events():
+            cc = _coord_1a({"selection": {"scene": "_ev_slow"}, "fade_ms": 0})
+            task = asyncio.create_task(cc.run())
+            try:
+                # Wait until _ev_slow presents and play() settles into steady wait_event(..., 1000)
+                for _ in range(100):
+                    if cc.current == "_ev_slow" and cc.scene_seq >= 1:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.03)  # let play() and _housekeeping() enter idle waits
+
+                # (a) Dim change wakes _housekeeping() promptly (< 80 ms, vs 150 ms idle sleep)
+                t0 = time.monotonic()
+                cc.set_dim(0.35, fade_ms=0)
+                while abs(cc.out.dim - 0.35) > 1e-6 and (time.monotonic() - t0) < 0.5:
+                    await asyncio.sleep(0.005)
+                dim_ms = (time.monotonic() - t0) * 1000.0
+
+                # (b) Scene switch wakes play() promptly (< 150 ms, vs 1000 ms steady wait)
+                t1 = time.monotonic()
+                cc.request_scene("_ev_crash")
+                while cc.current != "_ev_crash" and (time.monotonic() - t1) < 0.8:
+                    await asyncio.sleep(0.005)
+                switch_ms = (time.monotonic() - t1) * 1000.0
+                for _ in range(50):
+                    if cc.scene_seq >= 2:
+                        break
+                    await asyncio.sleep(0.005)
+                await asyncio.sleep(0.03)
+
+                # (c) Scene crash wakes play() promptly via _guard finally (< 150 ms)
+                t2 = time.monotonic()
+                crash_flag[0] = True
+                while cc.scene_error is None and (time.monotonic() - t2) < 0.8:
+                    await asyncio.sleep(0.005)
+                crash_ms = (time.monotonic() - t2) * 1000.0
+                err = cc.scene_error
+                return dim_ms, switch_ms, crash_ms, err
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        real_out = sys.stdout
+        sys.stdout = open(os.devnull, "w")
+        try:
+            dim_ms, switch_ms, crash_ms, err = asyncio.run(run_coord_events())
+        finally:
+            sys.stdout.close()
+            sys.stdout = real_out
+        check(dim_ms < 80.0, "Coordinator _housekeeping() wakes immediately on dim change (%.1f ms)" % dim_ms)
+        check(switch_ms < 200.0, "Coordinator play() wakes immediately on scene switch (%.1f ms)" % switch_ms)
+        check(crash_ms < 200.0 and err is not None and err["scene"] == "_ev_crash",
+              "Coordinator play() wakes immediately on scene crash (%.1f ms, %r)" % (crash_ms, err))
+    finally:
+        scenes.SCENES.pop("_ev_slow", None)
+        scenes.SCENES.pop("_ev_crash", None)
+        sys.modules.pop("_test_ev_slow", None)
+        sys.modules.pop("_test_ev_crash", None)
+
+    # 5. time_valid() latch on MicroPython & diag SAVE_MS + RTC cache
+    bt = lumitron_time
+    saved_t = (bt.IS_MICROPYTHON, bt.time, bt._VALID)
+    try:
+        bt.IS_MICROPYTHON = True
+        bt._VALID = False
+        gm_calls = [0]
+        yr = [2000]
+
+        def fake_gm():
+            gm_calls[0] += 1
+            return (yr[0], 1, 1, 0, 0, 0, 0, 1)
+
+        bt.time = types.SimpleNamespace(gmtime=fake_gm)
+        v0 = bt.time_valid()
+        yr[0] = 2026
+        v1 = bt.time_valid()
+        v2 = bt.time_valid()
+        v3 = bt.time_valid()
+        check((not v0) and v1 and v2 and v3 and gm_calls[0] == 2,
+              "lumitron_time.time_valid() latches once valid (%d gmtime calls)" % gm_calls[0])
+    finally:
+        bt.IS_MICROPYTHON, bt.time, bt._VALID = saved_t
+
+    check(lumitron_diag.SAVE_MS == 120000, "lumitron_diag.SAVE_MS bumped to 120000 ms")
+
+    saved_rtc = (lumitron_coord.IS_MICROPYTHON, getattr(lumitron_coord, "machine", None), lumitron_coord._RTC_CACHE)
+    try:
+        rtc_reads = [0]
+        rtc_writes = [0]
+        rtc_buf = [b'{"resets":2,"crash":1}']
+
+        class FakeRTC:
+            def memory(self, data=None):
+                if data is None:
+                    rtc_reads[0] += 1
+                    return rtc_buf[0]
+                rtc_writes[0] += 1
+                rtc_buf[0] = bytes(data)
+
+        lumitron_coord.IS_MICROPYTHON = True
+        lumitron_coord.machine = types.SimpleNamespace(RTC=FakeRTC)
+        lumitron_coord._RTC_CACHE = None
+        r1 = lumitron_coord.load_resume()
+        lumitron_coord.save_resume({"a": 1})
+        lumitron_coord.save_resume({"b": 2})
+        r2 = lumitron_coord.load_resume()
+        check(rtc_reads[0] == 1 and rtc_writes[0] == 2 and r1["resets"] == 2
+              and r2["a"] == 1 and r2["b"] == 2 and json.loads(rtc_buf[0])["b"] == 2,
+              "lumitron_coord RTC resume cache reads once and avoids re-parse on save (%d reads, %d writes)"
+              % (rtc_reads[0], rtc_writes[0]))
+    finally:
+        lumitron_coord.IS_MICROPYTHON = saved_rtc[0]
+        if saved_rtc[1] is None:
+            if hasattr(lumitron_coord, "machine"):
+                delattr(lumitron_coord, "machine")
+        else:
+            lumitron_coord.machine = saved_rtc[1]
+        lumitron_coord._RTC_CACHE = saved_rtc[2]
+
+
+def check_step4_scene_optimizations():
+    import demo_aquarium
+    import demo_falling
+    import demo_matrix
+    import demo_skycolor
+    import demo_spin
+    import demo_tapestry
+    import demo_torch
+    import demo_zigzag
+    import lumitron_coord
+    import lumitron_parallax as P
+    import demo_forests
+    from array import array
+
+    check("demo_skycolor" in lumitron_coord.KEEP_NATIVE and "demo_spin" in lumitron_coord.KEEP_NATIVE,
+          "step4: demo_skycolor and demo_spin registered in KEEP_NATIVE")
+
+    # 1. demo_skycolor: locked phase skips sky recompute; auto phase amortizes 4 rows/frame
+    cfg = devices.get_device_config("21x32")
+    orig_render_sky = demo_skycolor._render_sky_base
+    orig_phase = demo_skycolor._compute_phase_state
+    sky_calls = []
+    phase_calls = [0]
+
+    def spy_phase(*a, **kw):
+        phase_calls[0] += 1
+        return orig_phase(*a, **kw)
+
+    def spy_sky(*a, **kw):
+        y0 = a[15] if len(a) > 15 else kw.get("y_start", 0)
+        y1 = a[16] if len(a) > 16 else kw.get("y_end", a[8])
+        sky_calls.append((y0, y1))
+        return orig_render_sky(*a, **kw)
+
+    demo_skycolor._compute_phase_state = spy_phase
+    demo_skycolor._render_sky_base = spy_sky
+    try:
+        os.environ["LUMITRON_SEED"] = "7"
+        lumitron_run._NP = None
+        ctx = lumitron_run.make_ctx("chk", demo_skycolor.BRIGHTNESS, demo_skycolor.FRAME_MS,
+                                    params={"phase": "sunset"}, cfg=cfg, power=Power(cfg))
+        ctx.max_frames = 30
+        try:
+            asyncio.run(demo_skycolor.run(ctx))
+        except lumitron_run.StopRun:
+            pass
+        check(phase_calls[0] == 1 and len(sky_calls) == 1 and any(ctx.out.nb),
+              "step4: demo_skycolor locked phase computes sky once over 30 frames (%d phase, %d sky)"
+              % (phase_calls[0], len(sky_calls)))
+
+        sky_calls.clear()
+        phase_calls[0] = 0
+        lumitron_run._NP = None
+        ctx = lumitron_run.make_ctx("chk", demo_skycolor.BRIGHTNESS, demo_skycolor.FRAME_MS,
+                                    params={"phase": "auto"}, cfg=cfg, power=Power(cfg))
+        ctx.max_frames = 30
+        try:
+            asyncio.run(demo_skycolor.run(ctx))
+        except lumitron_run.StopRun:
+            pass
+        inc_rows = [y1 - y0 for (y0, y1) in sky_calls[1:]]
+        check(len(inc_rows) >= 4 and max(inc_rows) <= 4 and any(ctx.out.nb),
+              "step4: demo_skycolor auto mode amortizes sky refresh to <=4 rows/frame (%r)" % (inc_rows[:6],))
+    finally:
+        demo_skycolor._compute_phase_state = orig_phase
+        demo_skycolor._render_sky_base = orig_render_sky
+
+    # 2. demo_spin: _composite_py steady + crossfade parity
+    ti1 = bytearray([200, 100])
+    tc1 = bytearray([1, 2])
+    ti2 = bytearray([50, 250])
+    tc2 = bytearray([3, 4])
+    tr1 = bytearray([i * 2 & 255 for i in range(128)])
+    tg1 = bytearray([i * 3 & 255 for i in range(128)])
+    tb1 = bytearray([i * 5 & 255 for i in range(128)])
+    tr2 = bytearray([i * 4 & 255 for i in range(128)])
+    tg2 = bytearray([i * 6 & 255 for i in range(128)])
+    tb2 = bytearray([i * 7 & 255 for i in range(128)])
+    fb_s = bytearray(6)
+    demo_spin._composite_py(array("i", [2, 10, 0]), (ti1, tc1, tr1, tg1, tb1, ti2, tc2, tr2, tg2, tb2, fb_s))
+    exp_r0 = (tr1[11] * 200 + 128) >> 8
+    fb_x = bytearray(6)
+    demo_spin._composite_py(array("i", [2, 10, 128]), (ti1, tc1, tr1, tg1, tb1, ti2, tc2, tr2, tg2, tb2, fb_x))
+    exp_xr0 = (((tr1[11] * 200) >> 8) * 128 + ((tr2[13] * 50) >> 8) * 128 + 128) >> 8
+    check(fb_s[0] == exp_r0 and fb_x[0] == exp_xr0,
+          "step4: demo_spin _composite_py steady and crossfade values exact (%d, %d)" % (fb_s[0], fb_x[0]))
+
+    # 3. demo_matrix: Drop.update(dt_scale) scales fall speed proportionally
+    g = demo_matrix.Geometry(21, 32)
+    d = demo_matrix.Drop(g, head_y=20.0)
+    spd = d.speed
+    d.update(1.0)
+    y1 = d.head_y
+    d.update(2.0)
+    y2 = d.head_y
+    d.update(0.5)
+    y3 = d.head_y
+    check(abs((20.0 - y1) - spd) < 1e-6 and abs((y1 - y2) - 2.0 * spd) < 1e-6 and abs((y2 - y3) - 0.5 * spd) < 1e-6,
+          "step4: demo_matrix Drop.update scales by dt_scale cleanly")
+
+    # 4. lumitron_parallax prewarm_ahead caches upcoming column before icol advances
+    sc = P.Scene(demo_forests.THEMES[0])
+    sc.prewarm(100000)
+    gen_before = [ly.gen_x for ly in sc.layers]
+    sc.prewarm_ahead()
+    gen_after = [ly.gen_x for ly in sc.layers]
+    check(sum(gen_after) == sum(gen_before) + 1,
+          "step4: lumitron_parallax Scene.prewarm_ahead generates 1 upcoming column per step")
+
+    # 5. All optimized scenes render cleanly & lit
+    for name, mod, params, frames in (
+        ("falling", demo_falling, None, 25),
+        ("torch", demo_torch, None, 25),
+        ("aquarium", demo_aquarium, None, 25),
+        ("spin", demo_spin, None, 25),
+        ("tapestry", demo_tapestry, None, 25),
+        ("zigzag_burn", demo_zigzag, {"transition": "burning_paper"}, 90),
+        ("zigzag_shatter", demo_zigzag, {"transition": "shatter_drop"}, 90),
+        ("matrix", demo_matrix, None, 25),
+    ):
+        os.environ["LUMITRON_SEED"] = "7"
+        lumitron_run._NP = None
+        ctx = lumitron_run.make_ctx("chk", mod.BRIGHTNESS, mod.FRAME_MS, params=params, cfg=cfg, power=Power(cfg))
+        ctx.max_frames = frames
+        try:
+            asyncio.run(mod.run(ctx))
+        except lumitron_run.StopRun:
+            pass
+        check(any(ctx.out.nb), "step4: %s renders lit cleanly over %d frames" % (name, frames))
+
+
 if __name__ == "__main__":
+    check_frame_stats()
+    check_out_primitives()
+    check_step3_pacing_and_events()
+    check_step4_scene_optimizations()
     check_status_led()
     check_config_validation()
     check_config_fallback()

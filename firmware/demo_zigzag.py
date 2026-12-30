@@ -1,6 +1,5 @@
 """demo_zigzag.py -- Smooth Gradient Zig-Zag & Arc Chasers with Zero-Black Reveals & HDR."""
 
-import gc
 import math
 import random
 
@@ -14,6 +13,10 @@ import lumitron_run
 TITLE = "ZIG-ZAG"
 BRIGHTNESS = 0.09
 FRAME_MS = 25
+
+_COS256 = array("f", [math.cos(i * (6.283185307179586 / 256.0)) for i in range(256)])
+_S5_128 = array("f", [math.sin(5.0 * (-math.pi + i * (6.283185307179586 / 128.0))) for i in range(128)])
+_C5_128 = array("f", [math.cos(5.0 * (-math.pi + i * (6.283185307179586 / 128.0))) for i in range(128)])
 
 # 14 curated 7-stop palettes, packed as 14 * 21 RGB bytes
 _PAL_RGB = (
@@ -298,11 +301,15 @@ def _gen_paths(mode, cols, rows, xs, ys, ss, lead_spd):
     return [(pts, 0)]
 
 
-def _build_tracks(lead_paths, lut_a, lut_b, flow_out, c_style, cols, rows, n, lead_spd, chaser_spd, stagger):
-    """Multi-source BFS track builder returning compact track tuples and layer groups."""
-    sx, sy, stx, sty, spid, sord = [], [], [], [], [], []
+def _build_tracks(lead_paths, lut_a, lut_b, flow_out, c_style, cols, rows, n, lead_spd, chaser_spd, stagger,
+                  px_x, px_y, raster_dst=None):
+    """Multi-source BFS track builder; when raster_dst is set, paints directly without sorting."""
     vis = bytearray(n)
-    near = array("H", [0] * n)
+    use_split = c_style == "split_palette"
+    need_near = raster_dst is None or use_split
+    if need_near:
+        sx, sy, stx, sty, spid, sord = [], [], [], [], [], []
+        near = array("H", [0] * n)
     frontier = []
     vc = 0
 
@@ -310,70 +317,137 @@ def _build_tracks(lead_paths, lut_a, lut_b, flow_out, c_style, cols, rows, n, le
         np_ = len(pts)
         for i in range(np_):
             px, py = pts[i]
-            if i < np_ - 1:
-                tx, ty = pts[i + 1][0] - px, pts[i + 1][1] - py
-            elif i > 0:
-                tx, ty = px - pts[i - 1][0], py - pts[i - 1][1]
-            else:
-                tx, ty = 0, 1
-            si = len(sx)
-            sx.append(px)
-            sy.append(py)
-            stx.append(tx)
-            sty.append(ty)
-            spid.append(pid)
-            sord.append(st * lead_spd + i)
             p = py * cols + px
-            if not vis[p]:
+            if need_near:
+                if i < np_ - 1:
+                    tx, ty = pts[i + 1][0] - px, pts[i + 1][1] - py
+                elif i > 0:
+                    tx, ty = px - pts[i - 1][0], py - pts[i - 1][1]
+                else:
+                    tx, ty = 0, 1
+                si = len(sx)
+                sx.append(px)
+                sy.append(py)
+                stx.append(tx)
+                sty.append(ty)
+                spid.append(pid)
+                sord.append(st * lead_spd + i)
+                if not vis[p]:
+                    vis[p] = 1
+                    near[p] = si
+                    frontier.append(p)
+                    vc += 1
+            elif not vis[p]:
                 vis[p] = 1
-                near[p] = si
                 frontier.append(p)
                 vc += 1
 
     layers = []
+    cmax = cols - 1
+    rmax = rows - 1
     while vc < n:
         nxt = []
-        for p in frontier:
-            x = p % cols
-            y = p // cols
-            ns = near[p]
-            if x > 0 and not vis[p - 1]:
-                vis[p - 1] = 1
-                near[p - 1] = ns
-                nxt.append(p - 1)
-            if x + 1 < cols and not vis[p + 1]:
-                vis[p + 1] = 1
-                near[p + 1] = ns
-                nxt.append(p + 1)
-            if y > 0 and not vis[p - cols]:
-                vis[p - cols] = 1
-                near[p - cols] = ns
-                nxt.append(p - cols)
-            if y + 1 < rows and not vis[p + cols]:
-                vis[p + cols] = 1
-                near[p + cols] = ns
-                nxt.append(p + cols)
+        if need_near:
+            for p in frontier:
+                x = px_x[p]
+                y = px_y[p]
+                ns = near[p]
+                if x > 0 and not vis[p - 1]:
+                    vis[p - 1] = 1
+                    near[p - 1] = ns
+                    nxt.append(p - 1)
+                if x < cmax and not vis[p + 1]:
+                    vis[p + 1] = 1
+                    near[p + 1] = ns
+                    nxt.append(p + 1)
+                if y > 0 and not vis[p - cols]:
+                    vis[p - cols] = 1
+                    near[p - cols] = ns
+                    nxt.append(p - cols)
+                if y < rmax and not vis[p + cols]:
+                    vis[p + cols] = 1
+                    near[p + cols] = ns
+                    nxt.append(p + cols)
+        else:
+            for p in frontier:
+                x = px_x[p]
+                y = px_y[p]
+                if x > 0 and not vis[p - 1]:
+                    vis[p - 1] = 1
+                    nxt.append(p - 1)
+                if x < cmax and not vis[p + 1]:
+                    vis[p + 1] = 1
+                    nxt.append(p + 1)
+                if y > 0 and not vis[p - cols]:
+                    vis[p - cols] = 1
+                    nxt.append(p - cols)
+                if y < rmax and not vis[p + cols]:
+                    vis[p + cols] = 1
+                    nxt.append(p + cols)
         if not nxt:
             for p in range(n):
                 if not vis[p]:
                     vis[p] = 1
-                    near[p] = 0
+                    if need_near:
+                        near[p] = 0
                     nxt.append(p)
         vc += len(nxt)
         layers.append(nxt)
         frontier = nxt
 
     max_lvl = max(1, len(layers))
-    use_split = c_style == "split_palette"
     use_zipper = c_style == "zipper"
     use_stripe = c_style == "contour_stripe"
     dual = len(lead_paths) == 2
+    lead_t = 0.0 if flow_out else 1.0
 
-    # Track list item: [offs, cr, cg, cb, sr, sg, sb, start_tick, speed, level]
+    # Fast direct rasterization path for _seed_buf (skips sorting & track allocations)
+    if raster_dst is not None:
+        dst = raster_dst
+        for pid, (pts, _) in enumerate(lead_paths):
+            if not pts:
+                continue
+            cr, cg, cb = _lut_rgb(lut_b if (use_split and dual and pid == 1) else lut_a, lead_t)
+            for px, py in pts:
+                bo = (py * cols + px) * 3
+                dst[bo] = cr
+                dst[bo + 1] = cg
+                dst[bo + 2] = cb
+        inv_ml = 1.0 / float(max_lvl)
+        for li, cells in enumerate(layers):
+            lvl = li + 1
+            frac = lvl * inv_ml
+            tv = frac if flow_out else (1.0 - frac)
+            dim_q8 = 158 if (use_stripe and (lvl % 3 == 0)) else 256
+            ca = _lut_rgb(lut_a, tv, dim_q8)
+            if not use_split:
+                cr, cg, cb = ca
+                for p in cells:
+                    bo = p * 3
+                    dst[bo] = cr
+                    dst[bo + 1] = cg
+                    dst[bo + 2] = cb
+            else:
+                cb_ = _lut_rgb(lut_b, tv, dim_q8)
+                for p in cells:
+                    ns = near[p]
+                    if dual:
+                        is_alt = spid[ns] == 1
+                    else:
+                        vx = px_x[p] - sx[ns]
+                        vy = px_y[p] - sy[ns]
+                        is_alt = (stx[ns] * vy - sty[ns] * vx) < 0
+                    cr, cg, cb = cb_ if is_alt else ca
+                    bo = p * 3
+                    dst[bo] = cr
+                    dst[bo + 1] = cg
+                    dst[bo + 2] = cb
+        return None, None
+
+    # Track list item: (offs, cr, cg, cb, sr, sg, sb, start_tick, speed, level)
     # Layer group item: (offs, base_t, is_alt, dim_q8)
     tracks = []
     groups = []
-    lead_t = 0.0 if flow_out else 1.0
 
     for pid, (pts, st) in enumerate(lead_paths):
         if not pts:
@@ -388,28 +462,28 @@ def _build_tracks(lead_paths, lut_a, lut_b, flow_out, c_style, cols, rows, n, le
         groups.append((offs, lead_t, is_alt, 256))
 
     stag_acc = stagger
+    inv_ml = 1.0 / float(max_lvl)
     for li, cells in enumerate(layers):
         lvl = li + 1
-        frac = lvl / float(max_lvl)
+        frac = lvl * inv_ml
         tv = frac if flow_out else (1.0 - frac)
         dim_q8 = 158 if (use_stripe and (lvl % 3 == 0)) else 256
         buckets = {}
         for p in cells:
-            x = p % cols
-            y = p // cols
             ns = near[p]
-            vx = x - sx[ns]
-            vy = y - sy[ns]
+            vx = px_x[p] - sx[ns]
+            vy = px_y[p] - sy[ns]
             dsq = vx * vx + vy * vy
             side = 0 if (stx[ns] * vy - sty[ns] * vx) >= 0 else 1
             bp = spid[ns] if dual else 0
             bk = (bp << 1) | side
-            key = (sord[ns] << 12) + (dsq if dsq < 4095 else 4095)
+            # Pack into a 29-bit MicroPython small int for zero-tuple sorting
+            packed = (sord[ns] << 19) | ((dsq if dsq < 511 else 511) << 10) | p
             lst = buckets.get(bk)
             if lst is None:
-                buckets[bk] = [(key, p * 3)]
+                buckets[bk] = [packed]
             else:
-                lst.append((key, p * 3))
+                lst.append(packed)
 
         for bk, items in buckets.items():
             items.sort()
@@ -422,7 +496,7 @@ def _build_tracks(lead_paths, lut_a, lut_b, flow_out, c_style, cols, rows, n, le
             sr = (cr * 141 + 255 * 115) >> 8
             sg = (cg * 141 + 255 * 115) >> 8
             sb = (cb * 141 + 255 * 115) >> 8
-            offs = array("H", [it[1] for it in items])
+            offs = array("H", [(it & 1023) * 3 for it in items])
             tracks.append((offs, cr, cg, cb, sr, sg, sb, stag_acc, chaser_spd, lvl))
             groups.append((offs, tv, is_alt, dim_q8))
         stag_acc += stagger
@@ -591,32 +665,48 @@ def _make_hole(cx, cy, low_o2, delay_s, cols, rows, ss):
         (7, random.uniform(0.03, 0.07), random.uniform(0.0, 6.283)),
     )
     mj = 1.0 + sum(a for _, a, _ in harms)
+    # Precompute 128-entry angular jag LUT using _COS256 (0 trig calls per pixel)
+    cos_l = _COS256
+    rad256 = 256.0 / 6.283185307179586
+    p0 = int((-math.pi * 2.0 + harms[0][2]) * rad256 + 0.5) & 255
+    p1 = int((-math.pi * 3.0 + harms[1][2]) * rad256 + 0.5) & 255
+    p2 = int((-math.pi * 5.0 + harms[2][2]) * rad256 + 0.5) & 255
+    p3 = int((-math.pi * 7.0 + harms[3][2]) * rad256 + 0.5) & 255
+    a0, a1, a2, a3 = harms[0][1], harms[1][1], harms[2][1], harms[3][1]
+    jag_l = array("f", [0.0] * 128)
+    for k in range(128):
+        jag_l[k] = (
+            1.0
+            + a0 * cos_l[(p0 + (k << 2)) & 255]
+            + a1 * cos_l[(p1 + k * 6) & 255]
+            + a2 * cos_l[(p2 + k * 10) & 255]
+            + a3 * cos_l[(p3 + k * 14) & 255]
+        )
     dists = array("f", [0.0] * n)
     jags = array("f", [0.0] * n)
-    s5 = array("f", [0.0] * n)
-    c5 = array("f", [0.0] * n)
+    aidx = bytearray(n)
+    sqrt = math.sqrt
+    atan2 = math.atan2
+    pi = math.pi
+    ang_k = 128.0 / 6.283185307179586
     md = 0.0
     p = 0
     for y in range(rows):
         dy = y - cy
+        dy2 = dy * dy
         for x in range(cols):
             dx = x - cx
-            dist = math.sqrt(dx * dx + dy * dy)
-            ang = math.atan2(dy, dx)
-            jag = 1.0
-            for fq, amp, ph in harms:
-                jag += amp * math.cos(fq * ang + ph)
-            a5 = 5.0 * ang
+            dist = sqrt(dx * dx + dy2)
+            ai = int((atan2(dy, dx) + pi) * ang_k) & 127
             dists[p] = dist
-            jags[p] = jag
-            s5[p] = math.sin(a5)
-            c5[p] = math.cos(a5)
+            jags[p] = jag_l[ai]
+            aidx[p] = ai
             if dist > md:
                 md = dist
             p += 1
     return [
         float(cx), float(cy), low_o2, float(delay_s), 0.0, False,
-        ign, spd, wi, wf, ws, harms, mj, dists, jags, s5, c5,
+        ign, spd, wi, wf, ws, harms, mj, dists, jags, aidx,
         md + 4.2 * ss, 0.0, [],
     ]
 
@@ -640,6 +730,8 @@ async def run(ctx):
 
     base = bytearray(n3)
     bg = bytearray(n3)
+    px_x = bytes(p % cols for p in range(n))
+    px_y = bytes(p // cols for p in range(n))
     last_ms = [ctx.now_ms()]
 
     def _speed():
@@ -691,8 +783,7 @@ async def run(ctx):
         la = _pal_lut(pi)
         lb = _pal_lut(_pick_pal((pi,)), False) if cs == "split_palette" else _pal_lut(pi, True)
         lp = _gen_paths(st, cols, rows, xs, ys, ss, lead_spd)
-        tr, _ = _build_tracks(lp, la, lb, fo, cs, cols, rows, n, lead_spd, chaser_spd, stagger)
-        _rasterize(tr, dst)
+        _build_tracks(lp, la, lb, fo, cs, cols, rows, n, lead_spd, chaser_spd, stagger, px_x, px_y, dst)
         return pi
 
     async def _slash_anim(slash_pts, frames, scar_pts=None):
@@ -909,11 +1000,12 @@ async def run(ctx):
 
     async def _run_burning_paper():
         holes = []
+        pending = []
         if random.random() < 0.55:
             if random.random() < 0.35:
                 holes.append(_make_hole(cols * 0.24, rows * 0.26, True, 0.0, cols, rows, ss))
-                holes.append(_make_hole(cols * 0.76, rows * 0.30, True, random.uniform(0.08, 0.16), cols, rows, ss))
-                holes.append(_make_hole(cols * 0.50, rows * 0.76, False, random.uniform(0.14, 0.24), cols, rows, ss))
+                pending.append([cols * 0.76, rows * 0.30, True, random.uniform(0.08, 0.16)])
+                pending.append([cols * 0.50, rows * 0.76, False, random.uniform(0.14, 0.24)])
             else:
                 if random.random() < 0.5:
                     c1 = (random.uniform(cols * 0.18, cols * 0.38), random.uniform(rows * 0.20, rows * 0.40))
@@ -922,17 +1014,32 @@ async def run(ctx):
                     c1 = (random.uniform(cols * 0.18, cols * 0.38), random.uniform(rows * 0.60, rows * 0.80))
                     c2 = (random.uniform(cols * 0.62, cols * 0.82), random.uniform(rows * 0.20, rows * 0.40))
                 holes.append(_make_hole(c1[0], c1[1], random.random() < 0.65, 0.0, cols, rows, ss))
-                holes.append(_make_hole(c2[0], c2[1], random.random() < 0.5, random.uniform(0.10, 0.22), cols, rows, ss))
+                pending.append([c2[0], c2[1], random.random() < 0.5, random.uniform(0.10, 0.22)])
         else:
             holes.append(_make_hole(random.uniform(cols * 0.25, cols * 0.75), random.uniform(rows * 0.25, rows * 0.75), random.random() < 0.4, 0.0, cols, rows, ss))
 
         vmask = bytearray(n)
         exp = math.exp
+        s5_lut = _S5_128
+        c5_lut = _C5_128
         el = 0.0
         dt = 0.025
         while el < 1.5:
             ahd = []
-            all_fin = True
+            all_fin = not pending
+            if pending:
+                w_p = 0
+                spawned = False
+                for pd in pending:
+                    pd[3] -= dt
+                    if pd[3] <= 0.0 and not spawned:
+                        holes.append(_make_hole(pd[0], pd[1], pd[2], 0.0, cols, rows, ss))
+                        spawned = True
+                    else:
+                        pending[w_p] = pd
+                        w_p += 1
+                if w_p < len(pending):
+                    del pending[w_p:]
             for h in holes:
                 if h[3] > 0.0:
                     h[3] -= dt
@@ -943,43 +1050,43 @@ async def run(ctx):
                 ign = age < idur
                 if ign:
                     fr = age / idur
-                    h[18] = (0.25 + 0.55 * fr) * ss
+                    h[17] = (0.25 + 0.55 * fr) * ss
                     ds = (0.45 + 0.35 * fr) * ss
                     i2s = -0.5 / (ds * ds)
                     isc = 0.35 + 0.65 * fr
                     mr, ct, st_ = ds * 2.5, 1.0, 0.0
                     all_fin = False
                 else:
-                    h[18] = 0.80 * ss + (age - idur) * h[7]
-                    if h[18] > h[17]:
+                    h[17] = 0.80 * ss + (age - idur) * h[7]
+                    if h[17] > h[16]:
                         h[5] = True
                     else:
                         all_fin = False
                     t5 = 5.5 * age
                     ct, st_ = math.cos(t5), math.sin(t5)
                     i2s = isc = 0.0
-                    mr = h[18] * h[12] + h[9] + h[10] + 0.4
-                    spks = h[19]
+                    mr = h[17] * h[12] + h[9] + h[10] + 0.4
+                    spks = h[18]
                     if not h[5] and len(spks) < 5 and random.random() < 0.35:
                         ang = random.uniform(0.0, 6.283)
                         jg = 1.0
                         for fq, amp, ph in h[11]:
                             jg += amp * math.cos(fq * ang + ph)
-                        re = h[18] * jg
+                        re = h[17] * jg
                         spx = h[0] + math.cos(ang) * re
                         spy = h[1] + math.sin(ang) * re
                         if 0.0 <= spx < cols and 0.0 <= spy < rows:
                             spks.append([spx, spy, math.cos(ang) * random.uniform(2.5, 6.0), math.sin(ang) * random.uniform(2.5, 6.0) + random.uniform(1.5, 4.0), 255.0])
-                if h[19]:
+                if h[18]:
                     asp = []
-                    for sp in h[19]:
+                    for sp in h[18]:
                         sp[0] += sp[2] * dt
                         sp[1] += sp[3] * dt
                         sp[4] -= 420.0 * dt
                         if 0.0 <= sp[0] < cols and 0.0 <= sp[1] < rows and sp[4] > 35.0:
                             asp.append(sp)
-                    h[19] = asp
-                ahd.append((h[13], h[14], h[15], h[16], h[18], h[8], h[9], h[2], ign, i2s, isc, ct, st_, mr, 1.0 / h[8], 1.0 / h[9], 1.0 / h[10], h[9] + h[10]))
+                    h[18] = asp
+                ahd.append((h[13], h[14], h[15], h[17], h[8], h[9], h[2], ign, i2s, isc, ct, st_, mr, 1.0 / h[8], 1.0 / h[9], 1.0 / h[10], h[9] + h[10]))
 
             unb = 0
             hdr = []
@@ -1000,7 +1107,7 @@ async def run(ctx):
                 eb = 0.0
                 on_r = False
                 r_lo = False
-                for dists, jags, s5, c5, rad, wi, wf, lo2, ign, i2s, isc, ct, st_, mr, iin, ifl, isc_, wo in ahd:
+                for dists, jags, aidx, rad, wi, wf, lo2, ign, i2s, isc, ct, st_, mr, iin, ifl, isc_, wo in ahd:
                     dist = dists[p]
                     if dist > mr:
                         continue
@@ -1013,7 +1120,8 @@ async def run(ctx):
                             bh = ef
                             fr, fg, fb_ = (255, int(115 * ef), int(25 * ef)) if lo2 else (255, int(235 * ef), int(150 * ef))
                     else:
-                        re = rad * jags[p] + 0.18 * ss * (s5[p] * ct - c5[p] * st_)
+                        ai = aidx[p]
+                        re = rad * jags[p] + 0.18 * ss * (s5_lut[ai] * ct - c5_lut[ai] * st_)
                         dl = dist - re
                         if dl < -wi:
                             is_v = True
@@ -1087,7 +1195,7 @@ async def run(ctx):
                         fb[ebo], fb[ebo + 1], fb[ebo + 2] = 255, 235, 115
                         hdr.append((ep, 235, 200, 75))
             for h in holes:
-                for sp in h[19]:
+                for sp in h[18]:
                     sx_, sy_ = int(sp[0]), int(sp[1])
                     if 0 <= sx_ < cols and 0 <= sy_ < rows:
                         sp_p = sy_ * cols + sx_
@@ -1159,16 +1267,34 @@ async def run(ctx):
                     random.uniform(0.32, 0.48) * ss,
                 ))
         nt = len(ctrs)
+        cx_l = [c[0] for c in ctrs]
+        cy_l = [c[1] for c in ctrs]
+        # Nearest Voronoi center is guaranteed within the 3x3 cell neighborhood (jitter <= 0.22 cell)
+        nbrs = []
+        for ty in range(gy):
+            y0 = 0 if ty == 0 else ty - 1
+            y1 = gy - 1 if ty == gy - 1 else ty + 1
+            for tx in range(gx):
+                x0 = 0 if tx == 0 else tx - 1
+                x1 = gx - 1 if tx == gx - 1 else tx + 1
+                nbrs.append(tuple(ny * gx + nx for ny in range(y0, y1 + 1) for nx in range(x0, x1 + 1)))
+        inv_cw = 1.0 / cw
+        inv_ch = 1.0 / ch
+        col_tx = tuple(min(gx - 1, int(x * inv_cw)) for x in range(cols))
         tmap = bytearray(n)
         for y in range(rows):
             ro = y * cols
+            ty = min(gy - 1, int(y * inv_ch)) * gx
             for x in range(cols):
-                bi, bd = 0, 1e9
-                for i in range(nt):
-                    dx, dy = x - ctrs[i][0], y - ctrs[i][1]
+                bi = 0
+                bd = 1e9
+                for i in nbrs[ty + col_tx[x]]:
+                    dx = x - cx_l[i]
+                    dy = y - cy_l[i]
                     d = dx * dx + dy * dy
                     if d < bd:
-                        bd, bi = d, i
+                        bd = d
+                        bi = i
                 tmap[ro + x] = bi
         tiles = [[] for _ in range(nt)]
         cracks = []
@@ -1322,7 +1448,7 @@ async def run(ctx):
 
         lead_paths = _gen_paths(p_style, cols, rows, xs, ys, ss, lead_spd)
         tracks, groups = _build_tracks(
-            lead_paths, lut_a, lut_b, flow_out, c_style, cols, rows, n, lead_spd, chaser_spd, stagger
+            lead_paths, lut_a, lut_b, flow_out, c_style, cols, rows, n, lead_spd, chaser_spd, stagger, px_x, px_y
         )
 
         # 1. Live Overdraw: Lead Line(s) & Parallel Chasers with HDR white-hot tips
@@ -1366,12 +1492,16 @@ async def run(ctx):
                 break
 
         # 2. Hold Phase: Steady admire OR Breathing Contour Wave
+        # Pre-seed bg during the hold phase so it never stacks with transition setup on one frame
+        bg_pal = None
         if hold_wave:
             wdir = 1.0 if flow_out else -1.0
             dur = 0.70
             el = 0.0
             while el < dur:
                 el += await _step()
+                if bg_pal is None and t_mode != "direct_overdraw":
+                    bg_pal = _seed_buf(bg, (pi, alt_pi), locked)
                 u = min(1.0, el / dur)
                 ph = wdir * 0.75 * 0.5 * (1.0 - math.cos(u * math.pi))
                 for offs, bt, is_alt, dq8 in groups:
@@ -1381,6 +1511,8 @@ async def run(ctx):
         else:
             el = 0.0
             while el < 0.40:
+                if bg_pal is None and t_mode != "direct_overdraw":
+                    bg_pal = _seed_buf(bg, (pi, alt_pi), locked)
                 el += await _step()
 
         base[:] = fb
@@ -1392,7 +1524,8 @@ async def run(ctx):
                 el += await _step()
             vis_pal = pi
         else:
-            bg_pal = _seed_buf(bg, (pi, alt_pi), locked)
+            if bg_pal is None:
+                bg_pal = _seed_buf(bg, (pi, alt_pi), locked)
             if t_mode == "crossfade":
                 await _run_crossfade()
             elif t_mode == "fiery_pull":
@@ -1419,8 +1552,6 @@ async def run(ctx):
             while el < 0.35:
                 el += await _step()
             vis_pal = bg_pal
-
-        gc.collect()
 
 
 if __name__ == "__main__":

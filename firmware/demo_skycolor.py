@@ -13,8 +13,9 @@ FRAME_MS = 25
 HDR_MAX = 1023
 HDR_PEAK_PWM = 92
 DAY_CYCLE_S = 140.0
-SKY_REFRESH_S = 0.08
+SKY_REFRESH_S = 0.16
 SKY_LUT_SIZE = 64
+IS_MICROPYTHON = lumitron_run.IS_MICROPYTHON
 
 SIN_LUT = array("i", [int(round(math.sin(i * 2.0 * math.pi / 256.0) * 256.0)) for i in range(256)])
 
@@ -184,7 +185,7 @@ def _compute_phase_state(phase_pos, sky_r, sky_g, sky_b, cols, sky_rows, center_
 
 def _render_sky_base(st, sky_r, sky_g, sky_b, base_r, base_g, base_b,
                      cols, sky_rows, horizon, center_x, cx_norm_tbl, sky_norm_tbl,
-                     sky_lut_idx_tbl, aspect_x):
+                     sky_lut_idx_tbl, aspect_x, y_start=0, y_end=None):
     sun_x, sun_y, sun_rad, sun_vis, sun_sliced = st[0], st[1], st[2], st[3], st[4]
     sr_c, sg_c, sb_c = st[5]
     hr_c, hg_c, hb_c = st[6]
@@ -204,8 +205,10 @@ def _render_sky_base(st, sky_r, sky_g, sky_b, base_r, base_g, base_b,
     sqrt = math.sqrt
     half_ax = 0.5 * aspect_x
 
-    p = 0
-    for si in range(sky_rows):
+    if y_end is None:
+        y_end = sky_rows
+    p = y_start * cols
+    for si in range(y_start, y_end):
         r_abs = horizon + si
         li = sky_lut_idx_tbl[si]
         br, bg, bb = sky_r[li], sky_g[li], sky_b[li]
@@ -286,29 +289,37 @@ def _render_sky_base(st, sky_r, sky_g, sky_b, base_r, base_g, base_b,
             p += 1
 
 
-def _render_ocean_py(params, row_tbl, col_tbl, sky_r, sky_g, sky_b, fb, hdr):
-    ocean_rows = params[0]
-    ncols = params[1]
-    t_swell = params[2]
-    t_shear1 = params[3]
-    t_shear2 = params[4]
-    t_shimmer = params[5]
-    surf_phase = params[6]
-    center_x_q8 = params[7]
-    deep_r = params[8]
-    deep_g = params[9]
-    deep_b = params[10]
-    glint_r = params[11]
-    glint_g = params[12]
-    glint_b = params[13]
-    glint_str = params[14]
-    foam_r = params[15]
-    foam_g = params[16]
-    foam_b = params[17]
-    horiz_w_q8 = params[18]
+def _render_ocean_py(par, bufs):
+    ocean_rows = par[0]
+    ncols = par[1]
+    t_swell = par[2]
+    t_shear1 = par[3]
+    t_shear2 = par[4]
+    t_shimmer = par[5]
+    surf_phase = par[6]
+    center_x_q8 = par[7]
+    deep_r = par[8]
+    deep_g = par[9]
+    deep_b = par[10]
+    glint_r = par[11]
+    glint_g = par[12]
+    glint_b = par[13]
+    glint_str = par[14]
+    foam_r = par[15]
+    foam_g = par[16]
+    foam_b = par[17]
+    horiz_w_q8 = par[18]
 
-    sin_lut = SIN_LUT
+    row_tbl = bufs[0]
+    col_tbl = bufs[1]
+    sky_r = bufs[2]
+    sky_g = bufs[3]
+    sky_b = bufs[4]
+    sin_lut = bufs[5]
+    fb = bufs[6]
+    hdr_buf = bufs[7]
     hdr_peak = HDR_PEAK_PWM
+    ho = 0
 
     r = 0
     while r < ocean_rows:
@@ -419,7 +430,11 @@ def _render_ocean_py(params, row_tbl, col_tbl, sky_r, sky_g, sky_b, fb, hdr):
                     rg = HDR_MAX
                 if rb_v > HDR_MAX:
                     rb_v = HDR_MAX
-                hdr.append((row_off + c, (rr * hdr_peak) >> 10, (rg * hdr_peak) >> 10, (rb_v * hdr_peak) >> 10))
+                hdr_buf[ho] = row_off + c
+                hdr_buf[ho + 1] = (rr * hdr_peak) >> 10
+                hdr_buf[ho + 2] = (rg * hdr_peak) >> 10
+                hdr_buf[ho + 3] = (rb_v * hdr_peak) >> 10
+                ho += 4
                 fb[o] = 255 if rr > 255 else rr
                 fb[o + 1] = 255 if rg > 255 else rg
                 fb[o + 2] = 255 if rb_v > 255 else rb_v
@@ -430,9 +445,195 @@ def _render_ocean_py(params, row_tbl, col_tbl, sky_r, sky_g, sky_b, fb, hdr):
             o += 3
             c += 1
         r += 1
+    return ho >> 2
 
 
-_render_ocean = _render_ocean_py
+def _build_ocean():
+    if not IS_MICROPYTHON:
+        return _render_ocean_py, "python"
+    try:
+        import micropython
+
+        @micropython.viper
+        def _render_ocean_viper(par_o, bufs) -> int:
+            par = ptr32(par_o)  # noqa: F821
+            ocean_rows = int(par[0])
+            ncols = int(par[1])
+            row_tbl = ptr32(bufs[0])  # noqa: F821
+            col_tbl = ptr32(bufs[1])  # noqa: F821
+            sky_r = ptr8(bufs[2])  # noqa: F821
+            sky_g = ptr8(bufs[3])  # noqa: F821
+            sky_b = ptr8(bufs[4])  # noqa: F821
+            sin_lut = ptr32(bufs[5])  # noqa: F821
+            fb = ptr8(bufs[6])  # noqa: F821
+            hdr_buf = ptr16(bufs[7])  # noqa: F821
+            ho = 0
+            r = 0
+            while r < ocean_rows:
+                rb = r * 8
+                prox_q8 = int(row_tbl[rb])
+                fres_q8 = int(row_tbl[rb + 1])
+                inv_fres = 256 - fres_q8
+                width_q8 = (int(par[18]) * int(row_tbl[rb + 2])) >> 8
+                if width_q8 < 64:
+                    width_q8 = 64
+                ph_a = int(row_tbl[rb + 5])
+                ph_b = int(row_tbl[rb + 6])
+                shore_q8 = int(row_tbl[rb + 7])
+
+                sa = int(sin_lut[(ph_a + int(par[3])) & 255])
+                sb = int(sin_lut[(ph_b - int(par[4])) & 255])
+                row_cx_q8 = int(par[7]) + ((((sa * 165 + sb * 91) >> 8) * int(row_tbl[rb + 4])) >> 8)
+
+                sh_wave = int(sin_lut[(ph_b + int(par[5])) & 255])
+                swell_ph = ((r * 28) + int(par[2])) & 255
+                sw_val = int(sin_lut[swell_ph])
+                trough_depth = (prox_q8 * 245) >> 8
+                mod_raw = 256 - (((256 - sh_wave) * trough_depth) >> 9)
+                row_shim = (mod_raw * (224 + ((sw_val * 32) >> 8))) >> 8
+                if row_shim < 0:
+                    row_shim = 0
+                elif row_shim > 256:
+                    row_shim = 256
+
+                surf_reach = 0
+                if shore_q8 > 0:
+                    sv = int(sin_lut[int(par[6]) & 255])
+                    surf_reach = ((sv + 256) * shore_q8) >> 9
+
+                row_col_str = (((int(par[14]) * int(row_tbl[rb + 3])) >> 8) * row_shim) >> 8
+                row_off = r * ncols
+                o = row_off * 3
+
+                c = 0
+                while c < ncols:
+                    cb = c * 2
+                    a_sw = (swell_ph - int(col_tbl[cb])) & 255
+                    s_sw = int(sin_lut[a_sw])
+                    c_sw = int(sin_lut[(a_sw + 64) & 255])
+                    tilt = (c_sw * (36 + ((prox_q8 * 100) >> 8))) >> 8
+
+                    li = ((prox_q8 + (tilt >> 2)) * 63) >> 8
+                    if li < 0:
+                        li = 0
+                    elif li > 63:
+                        li = 63
+
+                    rr = (int(par[8]) * inv_fres + int(sky_r[li]) * fres_q8) >> 8
+                    rg = (int(par[9]) * inv_fres + int(sky_g[li]) * fres_q8) >> 8
+                    rb_v = (int(par[10]) * inv_fres + int(sky_b[li]) * fres_q8) >> 8
+
+                    if s_sw > 40:
+                        sw_hi = ((s_sw - 40) * prox_q8 * 28) >> 16
+                        if sw_hi > 45:
+                            sw_hi = 45
+                        isw = 256 - sw_hi
+                        rr = (rr * isw + int(par[15]) * sw_hi) >> 8
+                        rg = (rg * isw + int(par[16]) * sw_hi) >> 8
+                        rb_v = (rb_v * isw + int(par[17]) * sw_hi) >> 8
+
+                    if row_col_str > 4:
+                        dx = (c << 8) - row_cx_q8
+                        if dx < 0:
+                            dx = -dx
+                        if dx < width_q8:
+                            u = 256 - ((dx << 8) // width_q8)
+                            u_flat = (u * 3) >> 1
+                            if u_flat > 256:
+                                u_flat = 256
+                            u_sharp = (u * u) >> 8
+                            prof = (u_flat * (256 - prox_q8) + u_sharp * prox_q8) >> 8
+                            x_rip = int(sin_lut[(int(col_tbl[cb + 1]) + ph_a - int(par[5])) & 255])
+                            shard_depth = (prox_q8 * 150) >> 8
+                            shard_mod = 256 - (((256 - x_rip) * shard_depth) >> 9)
+                            gm = (((row_col_str * prof) >> 8) * shard_mod) >> 8
+                            if gm > 2:
+                                rr += (int(par[11]) * gm * 18) >> 10
+                                rg += (int(par[12]) * gm * 18) >> 10
+                                rb_v += (int(par[13]) * gm * 18) >> 10
+
+                    if surf_reach > 0:
+                        x_edge = int(sin_lut[(int(col_tbl[cb + 1]) + int(par[4])) & 255])
+                        edge = surf_reach + (x_edge >> 4)
+                        if edge > 185:
+                            foam_m = edge - 150
+                            if foam_m > 180:
+                                foam_m = 180
+                            ifm = 256 - foam_m
+                            rr = ((rr * ifm + int(par[15]) * foam_m) >> 8) + ((int(par[15]) * foam_m) >> 11)
+                            rg = ((rg * ifm + int(par[16]) * foam_m) >> 8) + ((int(par[16]) * foam_m) >> 11)
+                            rb_v = ((rb_v * ifm + int(par[17]) * foam_m) >> 8) + ((int(par[17]) * foam_m) >> 11)
+                        elif r == 0:
+                            rr = (rr * 175) >> 8
+                            rg = (rg * 165) >> 8
+                            rb_v = (rb_v * 155) >> 8
+
+                    is_hdr = 0
+                    if rr > 255:
+                        is_hdr = 1
+                    if rg > 255:
+                        is_hdr = 1
+                    if rb_v > 255:
+                        is_hdr = 1
+                    if is_hdr != 0:
+                        if rr > 1023:
+                            rr = 1023
+                        if rg > 1023:
+                            rg = 1023
+                        if rb_v > 1023:
+                            rb_v = 1023
+                        hdr_buf[ho] = row_off + c
+                        hdr_buf[ho + 1] = (rr * 92) >> 10
+                        hdr_buf[ho + 2] = (rg * 92) >> 10
+                        hdr_buf[ho + 3] = (rb_v * 92) >> 10
+                        ho += 4
+                        if rr > 255:
+                            fb[o] = 255
+                        else:
+                            fb[o] = rr
+                        if rg > 255:
+                            fb[o + 1] = 255
+                        else:
+                            fb[o + 1] = rg
+                        if rb_v > 255:
+                            fb[o + 2] = 255
+                        else:
+                            fb[o + 2] = rb_v
+                    else:
+                        fb[o] = rr
+                        fb[o + 1] = rg
+                        fb[o + 2] = rb_v
+                    o += 3
+                    c += 1
+                r += 1
+            return ho >> 2
+
+        # Self-test against pure-Python kernel (covers swells, glints, HDR, foam, r==0 shore)
+        tr, tc = 4, 6
+        rt = array("i", [
+            256, 87, 338, 41, 538, 19, 71, 255,
+            171, 133, 310, 120, 320, 116, 228, 170,
+            85, 179, 283, 190, 140, 213, 129, 0,
+            0, 225, 256, 256, 0, 54, 30, 0,
+        ])
+        ct = array("i", [c * 7 for c in range(tc * 2)])
+        sr = bytearray([(i * 4) & 255 for i in range(64)])
+        sg = bytearray([(i * 3 + 20) & 255 for i in range(64)])
+        sb = bytearray([(i * 2 + 60) & 255 for i in range(64)])
+        tp = array("i", [tr, tc, 33, 77, 111, 190, 64, 640, 16, 22, 58, 255, 215, 110, 220, 255, 210, 175, 512])
+        fv, fp = bytearray(tr * tc * 3), bytearray(tr * tc * 3)
+        hv, hp = array("H", [0] * (tr * tc * 4)), array("H", [0] * (tr * tc * 4))
+        nv = _render_ocean_viper(tp, (rt, ct, sr, sg, sb, SIN_LUT, fv, hv))
+        np_ = _render_ocean_py(tp, (rt, ct, sr, sg, sb, SIN_LUT, fp, hp))
+        if nv != np_ or fv != fp or hv[:nv * 4] != hp[:np_ * 4]:
+            raise ValueError("skycolor ocean self-test mismatch")
+        return _render_ocean_viper, "viper"
+    except Exception as e:
+        print("[demo_skycolor] viper ocean unavailable (%s); using Python" % e)
+        return _render_ocean_py, "python"
+
+
+_render_ocean, KERNEL_NAME = _build_ocean()
 
 
 def _composite_sky(st, base_r, base_g, base_b, stars, clouds, show_clouds, meteor,
@@ -563,6 +764,12 @@ async def run(ctx):
     base_r = array("H", [0] * sky_px)
     base_g = array("H", [0] * sky_px)
     base_b = array("H", [0] * sky_px)
+    stg_sky_r = bytearray(SKY_LUT_SIZE)
+    stg_sky_g = bytearray(SKY_LUT_SIZE)
+    stg_sky_b = bytearray(SKY_LUT_SIZE)
+    stg_base_r = array("H", [0] * sky_px)
+    stg_base_g = array("H", [0] * sky_px)
+    stg_base_b = array("H", [0] * sky_px)
 
     inv_cx = 1.0 / max(1.0, center_x)
     cx_norm_tbl = tuple((c - center_x) * inv_cx for c in range(cols))
@@ -605,6 +812,10 @@ async def run(ctx):
     ocean_params = array("i", [0] * 19)
     ocean_params[0] = ocean_rows
     ocean_params[1] = cols
+    hdr_buf = array("H", [0] * (ocean_rows * cols * 4))
+    ocean_bufs = (row_tbl, col_tbl, sky_r, sky_g, sky_b, SIN_LUT, fb, hdr_buf)
+    ocean_bufs_stg = (row_tbl, col_tbl, stg_sky_r, stg_sky_g, stg_sky_b, SIN_LUT, fb, hdr_buf)
+    render_ocean = _render_ocean
 
     # Stars
     n_stars = 18 if hi else 7
@@ -644,6 +855,8 @@ async def run(ctx):
     sky_accum = SKY_REFRESH_S
     last_phase_opt = None
     st = None
+    nxt_st = None
+    stg_row = sky_rows
     # Start auto cycle right entering Golden Sunset (phase ~5.82 -> 0.0..0.16 in first 8s)
     auto_offset_s = DAY_CYCLE_S * (5.82 / len(SKY_PHASES))
 
@@ -677,13 +890,12 @@ async def run(ctx):
         sky_t += sky_dt
         sky_accum += sky_dt
 
-        if phase_opt != last_phase_opt:
+        locked = PHASE_MAP.get(phase_opt)
+        if st is None or phase_opt != last_phase_opt:
             last_phase_opt = phase_opt
-            sky_accum = SKY_REFRESH_S
-
-        if st is None or sky_accum >= SKY_REFRESH_S:
             sky_accum = 0.0
-            locked = PHASE_MAP.get(phase_opt)
+            stg_row = sky_rows
+            nxt_st = None
             if locked is not None:
                 phase_pos = locked
             else:
@@ -695,6 +907,35 @@ async def run(ctx):
                 cols, sky_rows, horizon, center_x, cx_norm_tbl, sky_norm_tbl,
                 sky_lut_idx_tbl, aspect_x,
             )
+        elif locked is None:
+            if stg_row >= sky_rows and sky_accum >= SKY_REFRESH_S:
+                sky_accum = 0.0
+                day_s = (sky_t + auto_offset_s) % DAY_CYCLE_S
+                phase_pos = (day_s / DAY_CYCLE_S) * len(SKY_PHASES)
+                nxt_st = _compute_phase_state(
+                    phase_pos, stg_sky_r, stg_sky_g, stg_sky_b, cols, sky_rows, center_x, hi
+                )
+                stg_row = 0
+            elif stg_row < sky_rows:
+                y_end = stg_row + 4
+                if y_end > sky_rows:
+                    y_end = sky_rows
+                _render_sky_base(
+                    nxt_st, stg_sky_r, stg_sky_g, stg_sky_b, stg_base_r, stg_base_g, stg_base_b,
+                    cols, sky_rows, horizon, center_x, cx_norm_tbl, sky_norm_tbl,
+                    sky_lut_idx_tbl, aspect_x, stg_row, y_end,
+                )
+                stg_row = y_end
+                if stg_row >= sky_rows:
+                    base_r, stg_base_r = stg_base_r, base_r
+                    base_g, stg_base_g = stg_base_g, base_g
+                    base_b, stg_base_b = stg_base_b, base_b
+                    sky_r, stg_sky_r = stg_sky_r, sky_r
+                    sky_g, stg_sky_g = stg_sky_g, sky_g
+                    sky_b, stg_sky_b = stg_sky_b, sky_b
+                    ocean_bufs, ocean_bufs_stg = ocean_bufs_stg, ocean_bufs
+                    st = nxt_st
+                    nxt_st = None
 
         for cld in clouds:
             cld[0] += cld[4] * dt_s
@@ -742,7 +983,13 @@ async def run(ctx):
         ocean_params[16] = fg
         ocean_params[17] = fb_c
         ocean_params[18] = int(round(st[19] * 256.0))
-        _render_ocean(ocean_params, row_tbl, col_tbl, sky_r, sky_g, sky_b, fb, hdr)
+        hn = render_ocean(ocean_params, ocean_bufs)
+        if hn:
+            j = 0
+            end = hn * 4
+            while j < end:
+                hdr.append((hdr_buf[j], hdr_buf[j + 1], hdr_buf[j + 2], hdr_buf[j + 3]))
+                j += 4
 
         ctx.out.hdr = hdr
         await ctx.present()

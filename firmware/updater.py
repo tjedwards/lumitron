@@ -418,7 +418,7 @@ class Updater:
     # --- background ---------------------------------------------------------------------------
     async def run(self):
         while True:
-            await sleep_ms(1000)
+            await sleep_ms(1000 if (self.trial or not self._healthy) else 15000)
             try:
                 self.tick()
             except Exception as e:

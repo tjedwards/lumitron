@@ -2,6 +2,7 @@
 
 import math
 import random
+from array import array
 
 import lumitron_run
 
@@ -12,6 +13,8 @@ FRAME_MS = 30
 MOOD_DURATION_S = 60.0
 MOOD_TRANSITION_S = 8.0
 HDR_CAP = 28
+
+_BEAM_LUT = array("f", [((i / 300.0) ** 1.6) for i in range(256)])
 
 # Master RGB palette (index 0 = transparent, 1 = true black eye/cave, 64..71 = HDR-tagged)
 _PAL = bytes((
@@ -1283,33 +1286,36 @@ async def run(ctx):
 
         # --- Update transient particles (ink, splashes, nibbles) ---
         if ink_puffs:
-            dead = False
+            w = 0
             for p in ink_puffs:
                 p[2] += dt
                 p[1] -= 0.35 * dt
-                if p[2] >= p[3]:
-                    dead = True
-            if dead:
-                ink_puffs = [p for p in ink_puffs if p[2] < p[3]]
+                if p[2] < p[3]:
+                    ink_puffs[w] = p
+                    w += 1
+            if w < len(ink_puffs):
+                del ink_puffs[w:]
         if splashes:
-            dead = False
+            w = 0
             for sp in splashes:
                 sp[4] += dt
                 sp[0] += sp[2] * dt
                 sp[1] += sp[3] * dt
                 sp[3] -= 12.0 * dt
-                if sp[4] >= 0.55:
-                    dead = True
-            if dead:
-                splashes = [sp for sp in splashes if sp[4] < 0.55]
+                if sp[4] < 0.55:
+                    splashes[w] = sp
+                    w += 1
+            if w < len(splashes):
+                del splashes[w:]
         if nibbles:
-            dead = False
+            w = 0
             for nb in nibbles:
                 nb[2] += dt
-                if nb[2] >= 0.14:
-                    dead = True
-            if dead:
-                nibbles = [nb for nb in nibbles if nb[2] < 0.14]
+                if nb[2] < 0.14:
+                    nibbles[w] = nb
+                    w += 1
+            if w < len(nibbles):
+                del nibbles[w:]
 
         # =====================================================================
         # RENDER PASS 1: Sky, Water Column, Diagonal Sunbeams, Meniscus & Sand
@@ -1325,6 +1331,7 @@ async def run(ctx):
 
         t1 = -sim_t * 0.90
         t2 = sim_t * 0.62
+        beam_lut = _BEAM_LUT
         hdr = []
 
         for r in range(rows):
@@ -1404,7 +1411,8 @@ async def run(ctx):
                     w2 = cosC[c] * cosD - sinC[c] * sinD
                     beam = 0.65 * w1 + 0.35 * w2
                     if beam > 0.15:
-                        ca = ((beam - 0.15) ** 1.6) * dw_amp
+                        bi = int((beam - 0.15) * 300.0)
+                        ca = beam_lut[255 if bi > 255 else bi] * dw_amp
                     else:
                         ca = 0.0
                     # Gentle subsurface sheen 1px below meniscus

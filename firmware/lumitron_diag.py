@@ -40,7 +40,7 @@ except ImportError:
 
 from lumitron_run import ticks_diff
 
-SAVE_MS = 30000   # RTC write period: how stale "the last temperature before a reset" can be
+SAVE_MS = 120000  # RTC write period: how stale "the last temperature before a reset" can be
 SCENE_STAGES = ("load", "start", "play")
 
 _CAUSES = (("PWRON_RESET", "power"), ("HARD_RESET", "hard"), ("WDT_RESET", "wdt"),
@@ -180,7 +180,7 @@ class Diag:
 
     def crash_cleared(self):
         """slotboot.healthy() just cleared its crash counter: the next early crash counts from 0."""
-        self._save({"crash_seen": 0})
+        self._save({"crash": 0, "crash_seen": 0})
 
     def mark_crash(self, e):
         """The coordinator is dying of `e`: slotboot's crash handler resets the board next.

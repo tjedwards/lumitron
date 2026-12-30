@@ -3,7 +3,9 @@
 import gc
 import math
 import random
+from array import array
 
+import lumitron_out
 import lumitron_run
 
 TITLE = "WALL TORCH"
@@ -368,17 +370,6 @@ def _build_static(cols, rows, theme):
     return bytes(amb), tuple(bytes(f) for f in lits), cx, flame_y0
 
 
-def _compose_wall_py(amb, l0, l1, fb, lut, w0, w1, nbytes):
-    i = 0
-    while i < nbytes:
-        v = amb[i] + ((l0[i] * w0 + l1[i] * w1) >> 8)
-        fb[i] = lut[255 if v > 255 else v]
-        i += 1
-
-
-_compose_wall = _compose_wall_py
-
-
 def _blend(fb, o, r, g, b, al):
     v = fb[o]
     fb[o] = v + (((r - v) * al) >> 8)
@@ -426,18 +417,23 @@ async def run(ctx):
     last_flame = None
     amb = None
     lits = None
+    wall_bufs = None
     flame_lut = None
     theme = None
     cx = cols // 2
     fy0 = 6.0
+    lin_lut = LIN_TO_SRGB
+    compose_wall = lumitron_out.COMPOSE_LUT2
+    wall_par = array("i", [nbytes, 0, 0])
 
     def load_theme(name):
-        nonlocal last_flame, amb, lits, flame_lut, theme, cx, fy0
+        nonlocal last_flame, amb, lits, wall_bufs, flame_lut, theme, cx, fy0
         last_flame = name
         theme = THEMES.get(name, THEMES["fire"])
-        amb = lits = None
+        amb = lits = wall_bufs = None
         gc.collect()
         amb, lits, cx, fy0 = _build_static(cols, rows, theme)
+        wall_bufs = tuple((amb, lits[k], lits[k + 1], lin_lut, fb) for k in range(LIGHT_POSITIONS - 1))
         flame_lut = _make_flame_lut(theme[0])
         gc.collect()
 
@@ -535,7 +531,7 @@ async def run(ctx):
             rise = SMOKE_RISE * sy * dt
             amp = DRAFT_AMP * curl_mul * sx
             lim = rows + 1.5
-            alive = []
+            w = 0
             for p in smoke:
                 age = p[2] + dt
                 p[2] = age
@@ -547,10 +543,12 @@ async def run(ctx):
                 if ease > 1.0:
                     ease = 1.0
                 p[0] += (amp * (sin(yr * 0.42 - ph) + 0.45 * sin(yr * 0.93 + ph2)) + w_sx) * dt * ease
-                alive.append(p)
-            smoke = alive
+                smoke[w] = p
+                w += 1
+            if w < len(smoke):
+                del smoke[w:]
         elif smoke:
-            smoke = []
+            del smoke[:]
             smoke_acc = 0.0
 
         # Detached flame tongues
@@ -563,14 +561,16 @@ async def run(ctx):
                 random.uniform(6.0, 10.0) * sy,
                 0.0, random.uniform(0.16, 0.32), random.uniform(0.38, 0.56),
             ])
-        alive = []
+        w = 0
         for g in tongues:
             g[3] += dt
             if g[3] < g[4]:
                 g[1] += g[2] * dt
                 g[0] += wind * 0.8 * sx * dt
-                alive.append(g)
-        tongues = alive
+                tongues[w] = g
+                w += 1
+        if w < len(tongues):
+            del tongues[w:]
 
         # Rising embers / sparks
         if len(embers) < MAX_EMBERS and random.random() < EMBER_RATE * dt:
@@ -581,7 +581,7 @@ async def run(ctx):
                 random.uniform(4.5, 8.0) * sy,
                 0.0, random.uniform(0.8, 1.7), random.uniform(0.0, 6.28),
             ])
-        alive = []
+        w = 0
         for e in embers:
             e[4] += dt
             if e[4] >= e[5]:
@@ -590,8 +590,10 @@ async def run(ctx):
             e[1] += e[3] * dt
             e[3] *= 1.0 - 0.6 * dt
             if -1.0 < e[0] < cols and e[1] < rows:
-                alive.append(e)
-        embers = alive
+                embers[w] = e
+                w += 1
+        if w < len(embers):
+            del embers[w:]
 
     # Pre-roll 5s so smoke ribbon is established on frame 0
     init_draft = DRAFTS.get(ctx.param("draft", "breeze"), DRAFTS["breeze"])
@@ -601,7 +603,7 @@ async def run(ctx):
 
     ticks_diff = lumitron_run.ticks_diff
     last_ms = ctx.now_ms()
-    lin_lut = LIN_TO_SRGB
+    touched = []
 
     while True:
         now = ctx.now_ms()
@@ -633,11 +635,13 @@ async def run(ctx):
         frac = light_pos - k
         w1 = int(light_i * frac * 256.0 + 0.5)
         w0 = int(light_i * (1.0 - frac) * 256.0 + 0.5)
-        _compose_wall(amb, lits[k], lits[k + 1], fb, lin_lut, w0, w1, nbytes)
+        wall_par[1] = w0
+        wall_par[2] = w1
+        compose_wall(wall_par, wall_bufs[k])
 
         # 2. Smoke ribbon
         if show_smoke and smoke:
-            touched = []
+            del touched[:]
             spread_k = 1.1 * sx
             wk = SMOKE_DENSITY
             for p in smoke:

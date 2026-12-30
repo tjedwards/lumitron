@@ -60,8 +60,8 @@ class Drop:
         self.length = random.uniform(g.min_trail, g.max_trail)  # trail length in rows
         self.alive = True
 
-    def update(self):
-        self.head_y -= self.speed
+    def update(self, dt_scale=1.0):
+        self.head_y -= self.speed * dt_scale
         if (self.head_y + self.length) < 0.0:
             self.alive = False
 
@@ -305,28 +305,45 @@ async def run(ctx):
     par = array("i", [cols, rows, 0, hl_q8, (256 << 16) // hl_q8, 0, 0])
     bufs = (drops_arr, _TAIL, noise, ctx.fb)
     render = RENDER
+    ticks_diff = lumitron_run.ticks_diff
+    inv_fms = 1.0 / FRAME_MS
+    last_ms = ctx.now_ms()
 
     while True:
+        now = ctx.now_ms()
+        dt_ms = ticks_diff(now, last_ms)
+        last_ms = now
+        if dt_ms <= 0:
+            dt_ms = FRAME_MS
+        dt_scale = dt_ms * inv_fms
+        if dt_scale < 0.25:
+            dt_scale = 0.25
+        elif dt_scale > 3.0:
+            dt_scale = 3.0
+
         # 1. Spawn and advance drops per column; pack them for the kernel
         n = 0
         for col in range(cols):
-            active = []
+            cd = column_drops[col]
             highest = -999.0
-            for d in column_drops[col]:
-                d.update()
+            w = 0
+            for d in cd:
+                d.update(dt_scale)
                 if d.alive:
-                    active.append(d)
+                    cd[w] = d
+                    w += 1
                     if d.head_y > highest:
                         highest = d.head_y
-            column_drops[col] = active
+            if w < len(cd):
+                del cd[w:]
             if highest < spawn_threshold:
                 if spawn_cooldown[col] <= 0:
                     if rand() < 0.40:
-                        active.append(Drop(g))
+                        cd.append(Drop(g))
                         spawn_cooldown[col] = random.randint(g.cooldown_min, g.cooldown_max)
                 else:
                     spawn_cooldown[col] -= 1
-            for d in active:
+            for d in cd:
                 if n < max_drops:
                     ln = int(d.length * 256.0)
                     span = ln - hl_q8

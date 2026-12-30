@@ -331,6 +331,365 @@ def _build_sum():
 SUMBUF = _build_sum()
 
 
+# =============================================================================
+# Shared buffer & overlay batch kernels (pure-Python fallbacks + viper on ESP32).
+# =============================================================================
+def _clear_py(buf, n):
+    for i in range(n):
+        buf[i] = 0
+
+
+def _scale_py(buf, n, k_q8):
+    for i in range(n):
+        v = buf[i]
+        if v:
+            buf[i] = (v * k_q8) >> 8
+
+
+def _restore_ov_py(nb, offs, old, n):
+    for j in range(n - 1, -1, -1):
+        nb[offs[j]] = old[j]
+
+
+def _ov_dim_batch_py(par, bufs):
+    cnt = par[0]
+    kq8 = par[1]
+    j = par[2]
+    gen = par[3]
+    px = bufs[0]
+    idxb = bufs[1]
+    nb = bufs[2]
+    offs = bufs[3]
+    old = bufs[4]
+    mark = bufs[5]
+    d = 0
+    for k in range(cnt):
+        p = px[k]
+        mark[p] = gen
+        o = idxb[p]
+        v0 = nb[o]
+        v1 = nb[o + 1]
+        v2 = nb[o + 2]
+        offs[j] = o
+        old[j] = v0
+        offs[j + 1] = o + 1
+        old[j + 1] = v1
+        offs[j + 2] = o + 2
+        old[j + 2] = v2
+        j += 3
+        n0 = (v0 * kq8) >> 8
+        n1 = (v1 * kq8) >> 8
+        n2 = (v2 * kq8) >> 8
+        nb[o] = n0
+        nb[o + 1] = n1
+        nb[o + 2] = n2
+        d += (n0 - v0) + (n1 - v1) + (n2 - v2)
+    par[2] = j
+    return d
+
+
+def _ov_set_batch_py(par, bufs):
+    cnt = par[0]
+    ro = par[1]
+    go = par[2]
+    bo = par[3]
+    r = par[4]
+    g = par[5]
+    b = par[6]
+    j = par[7]
+    gen = par[8]
+    px = bufs[0]
+    idxb = bufs[1]
+    nb = bufs[2]
+    offs = bufs[3]
+    old = bufs[4]
+    mark = bufs[5]
+    d = 0
+    for k in range(cnt):
+        p = px[k]
+        mark[p] = gen
+        o = idxb[p]
+        i0 = o + ro
+        i1 = o + go
+        i2 = o + bo
+        v0 = nb[i0]
+        v1 = nb[i1]
+        v2 = nb[i2]
+        offs[j] = i0
+        old[j] = v0
+        offs[j + 1] = i1
+        old[j + 1] = v1
+        offs[j + 2] = i2
+        old[j + 2] = v2
+        j += 3
+        nb[i0] = r
+        nb[i1] = g
+        nb[i2] = b
+        d += (r - v0) + (g - v1) + (b - v2)
+    par[7] = j
+    return d
+
+
+def _lerp_py(par, bufs):
+    n = par[0]
+    w0 = par[1]
+    w1 = par[2]
+    a = bufs[0]
+    b = bufs[1]
+    dst = bufs[2]
+    for i in range(n):
+        dst[i] = (a[i] * w0 + b[i] * w1) >> 8
+
+
+def _compose_lut2_py(par, bufs):
+    n = par[0]
+    w0 = par[1]
+    w1 = par[2]
+    amb = bufs[0]
+    l0 = bufs[1]
+    l1 = bufs[2]
+    lut = bufs[3]
+    dst = bufs[4]
+    for i in range(n):
+        v = amb[i] + ((l0[i] * w0 + l1[i] * w1) >> 8)
+        dst[i] = lut[255 if v > 255 else v]
+
+
+def _build_ops():
+    if not IS_MICROPYTHON:
+        return (_clear_py, _scale_py, _restore_ov_py,
+                _ov_dim_batch_py, _ov_set_batch_py, _lerp_py, _compose_lut2_py)
+    import micropython
+
+    def _chk(name, fn):
+        try:
+            return fn()
+        except Exception as e:
+            print("[lumitron_out] viper %s (%s)" % (name, e))
+            return None
+
+    def _mk_clear():
+        @micropython.viper
+        def _v(buf, n: int):
+            p = ptr8(buf)  # noqa: F821
+            i = 0
+            while i < n:
+                p[i] = 0
+                i += 1
+        bv = bytearray([5, 9, 255, 1, 7, 3])
+        bp = bytearray(bv)
+        _v(bv, 5)
+        _clear_py(bp, 5)
+        if bv != bp:
+            raise ValueError()
+        return _v
+
+    def _mk_scale():
+        @micropython.viper
+        def _v(buf, n: int, k_q8: int):
+            p = ptr8(buf)  # noqa: F821
+            i = 0
+            while i < n:
+                v = int(p[i])
+                if v != 0:
+                    p[i] = (v * k_q8) >> 8
+                i += 1
+        bv = bytearray([0, 1, 77, 128, 255, 200])
+        bp = bytearray(bv)
+        _v(bv, 5, 173)
+        _scale_py(bp, 5, 173)
+        if bv != bp:
+            raise ValueError()
+        return _v
+
+    def _mk_restore():
+        @micropython.viper
+        def _v(nb_o, offs_o, old_o, n: int):
+            nb = ptr8(nb_o)  # noqa: F821
+            offs = ptr16(offs_o)  # noqa: F821
+            old = ptr8(old_o)  # noqa: F821
+            j = n - 1
+            while j >= 0:
+                nb[int(offs[j])] = int(old[j])
+                j -= 1
+        bv = bytearray([9] * 6)
+        bp = bytearray(bv)
+        to = array("H", [1, 4, 1])
+        tl = bytearray([20, 30, 50])
+        _v(bv, to, tl, 3)
+        _restore_ov_py(bp, to, tl, 3)
+        if bv != bp:
+            raise ValueError()
+        return _v
+
+    def _test_batch(vfn, pfn, par_init, j_idx):
+        px = array("H", [2, 0])
+        ix = array("H", [3, 6, 0])
+        nv = bytearray([100, 150, 200, 50, 60, 70, 10, 20, 30])
+        np_ = bytearray(nv)
+        ov, op = array("H", [0] * 9), array("H", [0] * 9)
+        lv, lp = bytearray(9), bytearray(9)
+        mv, mp = bytearray(3), bytearray(3)
+        pv, pp = array("i", par_init), array("i", par_init)
+        dv = vfn(pv, (px, ix, nv, ov, lv, mv))
+        dp = pfn(pp, (px, ix, np_, op, lp, mp))
+        if dv != dp or pv[j_idx] != pp[j_idx] or nv != np_ or ov != op or lv != lp or mv != mp:
+            raise ValueError()
+        return vfn
+
+    def _mk_dim():
+        @micropython.viper
+        def _v(par_o, bufs) -> int:
+            par = ptr32(par_o)  # noqa: F821
+            cnt = int(par[0])
+            kq8 = int(par[1])
+            j = int(par[2])
+            gen = int(par[3])
+            px = ptr16(bufs[0])  # noqa: F821
+            idxb = ptr16(bufs[1])  # noqa: F821
+            nb = ptr8(bufs[2])  # noqa: F821
+            offs = ptr16(bufs[3])  # noqa: F821
+            old = ptr8(bufs[4])  # noqa: F821
+            mark = ptr8(bufs[5])  # noqa: F821
+            d = 0
+            k = 0
+            while k < cnt:
+                p = int(px[k])
+                mark[p] = gen
+                o = int(idxb[p])
+                e = o + 3
+                while o < e:
+                    v = int(nb[o])
+                    offs[j] = o
+                    old[j] = v
+                    nv = (v * kq8) >> 8
+                    nb[o] = nv
+                    d += nv - v
+                    j += 1
+                    o += 1
+                k += 1
+            par[2] = j
+            return d
+        return _test_batch(_v, _ov_dim_batch_py, [2, 128, 1, 7], 2)
+
+    def _mk_set():
+        @micropython.viper
+        def _v(par_o, bufs) -> int:
+            par = ptr32(par_o)  # noqa: F821
+            cnt = int(par[0])
+            ro = int(par[1])
+            go = int(par[2])
+            bo = int(par[3])
+            r = int(par[4])
+            g = int(par[5])
+            b = int(par[6])
+            j = int(par[7])
+            gen = int(par[8])
+            px = ptr16(bufs[0])  # noqa: F821
+            idxb = ptr16(bufs[1])  # noqa: F821
+            nb = ptr8(bufs[2])  # noqa: F821
+            offs = ptr16(bufs[3])  # noqa: F821
+            old = ptr8(bufs[4])  # noqa: F821
+            mark = ptr8(bufs[5])  # noqa: F821
+            d = 0
+            k = 0
+            while k < cnt:
+                p = int(px[k])
+                mark[p] = gen
+                o = int(idxb[p])
+                i = o + ro
+                v = int(nb[i])
+                offs[j] = i
+                old[j] = v
+                nb[i] = r
+                d += r - v
+                i = o + go
+                v = int(nb[i])
+                offs[j + 1] = i
+                old[j + 1] = v
+                nb[i] = g
+                d += g - v
+                i = o + bo
+                v = int(nb[i])
+                offs[j + 2] = i
+                old[j + 2] = v
+                nb[i] = b
+                d += b - v
+                j += 3
+                k += 1
+            par[7] = j
+            return d
+        return _test_batch(_v, _ov_set_batch_py, [2, 1, 0, 2, 12, 34, 56, 1, 9], 7)
+
+    def _mk_lerp():
+        @micropython.viper
+        def _v(par_o, bufs):
+            par = ptr32(par_o)  # noqa: F821
+            n = int(par[0])
+            w0 = int(par[1])
+            w1 = int(par[2])
+            a = ptr8(bufs[0])  # noqa: F821
+            b = ptr8(bufs[1])  # noqa: F821
+            dst = ptr8(bufs[2])  # noqa: F821
+            i = 0
+            while i < n:
+                dst[i] = (int(a[i]) * w0 + int(b[i]) * w1) >> 8
+                i += 1
+        ta = bytearray([0, 100, 255, 42])
+        tb = bytearray([255, 200, 10, 99])
+        dv, dp = bytearray(4), bytearray(4)
+        tp = array("i", [4, 100, 156])
+        _v(tp, (ta, tb, dv))
+        _lerp_py(tp, (ta, tb, dp))
+        if dv != dp:
+            raise ValueError()
+        return _v
+
+    def _mk_comp():
+        @micropython.viper
+        def _v(par_o, bufs):
+            par = ptr32(par_o)  # noqa: F821
+            n = int(par[0])
+            w0 = int(par[1])
+            w1 = int(par[2])
+            amb = ptr8(bufs[0])  # noqa: F821
+            l0 = ptr8(bufs[1])  # noqa: F821
+            l1 = ptr8(bufs[2])  # noqa: F821
+            lut = ptr8(bufs[3])  # noqa: F821
+            dst = ptr8(bufs[4])  # noqa: F821
+            i = 0
+            while i < n:
+                v = int(amb[i]) + ((int(l0[i]) * w0 + int(l1[i]) * w1) >> 8)
+                if v > 255:
+                    v = 255
+                dst[i] = int(lut[v])
+                i += 1
+        ta = bytearray([10, 200, 250, 0])
+        t0 = bytearray([100, 200, 100, 50])
+        t1 = bytearray([50, 100, 200, 255])
+        tl = bytearray([(v * 3 + 7) & 255 for v in range(256)])
+        dv, dp = bytearray(4), bytearray(4)
+        tp = array("i", [4, 180, 76])
+        _v(tp, (ta, t0, t1, tl, dv))
+        _compose_lut2_py(tp, (ta, t0, t1, tl, dp))
+        if dv != dp:
+            raise ValueError()
+        return _v
+
+    return (
+        _chk("clear", _mk_clear) or _clear_py,
+        _chk("scale", _mk_scale) or _scale_py,
+        _chk("restore", _mk_restore) or _restore_ov_py,
+        _chk("dim", _mk_dim) or _ov_dim_batch_py,
+        _chk("set", _mk_set) or _ov_set_batch_py,
+        _chk("lerp", _mk_lerp) or _lerp_py,
+        _chk("comp", _mk_comp) or _compose_lut2_py,
+    )
+
+
+CLEARBUF, SCALEBUF, RESTORE_OV, OV_DIM_BATCH, OV_SET_BATCH, LERPBUF, COMPOSE_LUT2 = _build_ops()
+
+
 class Overlay:
     """Base class for things drawn on top of every scene (clock, weather, ...).
 
@@ -396,13 +755,35 @@ class Output:
         self._presenting = False      # inside present(): it re-checks the budget before sending
         power.on_drop = self.emergency_fit  # fast current protection (lumitron_power)
         self._lut_key = None
-        self._ov_offs = []            # np.buf byte offsets touched by overlays this frame
-        self._ov_old = bytearray()    # their original values (restored after the write)
+        self._ov_cap = self.n * 3
+        self._ov_offs = array("H", [0] * self._ov_cap)  # np.buf byte offsets touched by overlays/HDR
+        self._ov_old = bytearray(self._ov_cap)           # their original values (restored after write)
+        self._ov_len = 0
+        self._ov_mark = bytearray(self.n)                # per-pixel overlay ownership stamp
+        self._ov_gen = 1
         self._ov_delta = 0
-        self._ov_luts = {}            # overlay LUT key -> bytearray
+        self._ov_par = array("i", [0, self.ro, self.go, self.bo, 0, 0, 0, 0, 0])
+        self._dim_par = array("i", [0, 0, 0, 0])
         self._par = array("i", [self.n, self.ro, self.go, self.bo, SHADOW_LIFT_MIN, 0, HUE_GUARD_Q8])
         self._bufs = (self.fb, self.lut, self.idxb, self.nb)
         self.kernel = KERNEL_NAME
+
+    def _ov_grow(self, need):
+        cap = self._ov_cap
+        step = self.n * 3
+        while cap < need:
+            cap += step
+        no = array("H", [0] * cap)
+        nv = bytearray(cap)
+        k = self._ov_len
+        oo = self._ov_offs
+        ol = self._ov_old
+        for i in range(k):
+            no[i] = oo[i]
+            nv[i] = ol[i]
+        self._ov_offs = no
+        self._ov_old = nv
+        self._ov_cap = cap
 
     def set_index_table(self, idx_flat):
         """Update logical-pixel -> np.buf byte offsets in place (runtime orientation change)."""
@@ -423,9 +804,7 @@ class Output:
         self.hdr = []
         self._lut_key = None
         self.clear()
-        nb = self.nb  # raw scenes write np.buf directly: start them from black too
-        for i in range(len(nb)):
-            nb[i] = 0
+        CLEARBUF(self.nb, len(self.nb))  # raw scenes write np.buf directly: start them from black too
 
     # --- LUT ------------------------------------------------------------------
     def scale(self):
@@ -460,7 +839,11 @@ class Output:
     def _ov_signature(self):
         # ov_master is part of it: a global change must re-present overlays even when the
         # scene scale (lut_key) stays the same (blank scene, held frames, rel x global unchanged)
-        return tuple(self._ov_shown(ov) for ov in self.overlays) + (int(self.ov_master * 4000),)
+        mask = 1
+        hidden = self.scene_hidden
+        for ov in self.overlays:
+            mask = (mask << 1) | (1 if (ov.visible and getattr(ov, "name", None) not in hidden) else 0)
+        return (mask << 13) | (int(self.ov_master * 4000) & 0x1FFF)
 
     def overlay_frame_ms(self):
         """Minimum requested frame interval (ms) across visible overlays, or None."""
@@ -508,63 +891,171 @@ class Output:
         peak = full * (m if m < 1.0 else 1.0) if m > 0.0 else 0.0
         lift = peak > 0.0 and full >= LIFT_MIN_PEAK
         c = _curve(gamma)
-        out = []
-        for v in color:
-            o = int(peak * c[v] + 0.5)
-            if o == 0 and lift and int(full * c[v] + 0.5) >= 1:
-                o = 1
-            out.append(255 if o > 255 else o)
-        return out[0], out[1], out[2]
+        c0 = c[color[0]]
+        o0 = int(peak * c0 + 0.5)
+        if o0 == 0 and lift and int(full * c0 + 0.5) >= 1:
+            o0 = 1
+        elif o0 > 255:
+            o0 = 255
+        c1 = c[color[1]]
+        o1 = int(peak * c1 + 0.5)
+        if o1 == 0 and lift and int(full * c1 + 0.5) >= 1:
+            o1 = 1
+        elif o1 > 255:
+            o1 = 255
+        c2 = c[color[2]]
+        o2 = int(peak * c2 + 0.5)
+        if o2 == 0 and lift and int(full * c2 + 0.5) >= 1:
+            o2 = 1
+        elif o2 > 255:
+            o2 = 255
+        return o0, o1, o2
 
     def ov_set(self, px, r, g, b):
         """Set visible pixel px (row-major y * cols + x) to PWM (r, g, b)."""
-        self.ov_blend(px, r, g, b, 256)
-
-    def ov_dim(self, px, k_q8):
-        """Darken visible pixel px to k_q8 / 256 of its current output."""
+        j = self._ov_len
+        if j + 3 > self._ov_cap:
+            self._ov_grow(j + 3)
         o = self.idxb[px]
         nb = self.nb
         offs = self._ov_offs
         old = self._ov_old
-        d = 0
-        for i in (o, o + 1, o + 2):
-            v = nb[i]
-            offs.append(i)
-            old.append(v)
-            nv = (v * k_q8) >> 8
-            d += nv - v
-            nb[i] = nv
-        self._ov_delta += d
+        self._ov_mark[px] = self._ov_gen
+        i0 = o + self.ro
+        i1 = o + self.go
+        i2 = o + self.bo
+        c0 = nb[i0]
+        c1 = nb[i1]
+        c2 = nb[i2]
+        offs[j] = i0
+        old[j] = c0
+        offs[j + 1] = i1
+        old[j + 1] = c1
+        offs[j + 2] = i2
+        old[j + 2] = c2
+        self._ov_len = j + 3
+        nb[i0] = r
+        nb[i1] = g
+        nb[i2] = b
+        self._ov_delta += (r - c0) + (g - c1) + (b - c2)
+
+    def ov_dim(self, px, k_q8):
+        """Darken visible pixel px to k_q8 / 256 of its current output."""
+        j = self._ov_len
+        if j + 3 > self._ov_cap:
+            self._ov_grow(j + 3)
+        o = self.idxb[px]
+        nb = self.nb
+        offs = self._ov_offs
+        old = self._ov_old
+        self._ov_mark[px] = self._ov_gen
+        v0 = nb[o]
+        v1 = nb[o + 1]
+        v2 = nb[o + 2]
+        offs[j] = o
+        old[j] = v0
+        offs[j + 1] = o + 1
+        old[j + 1] = v1
+        offs[j + 2] = o + 2
+        old[j + 2] = v2
+        self._ov_len = j + 3
+        n0 = (v0 * k_q8) >> 8
+        n1 = (v1 * k_q8) >> 8
+        n2 = (v2 * k_q8) >> 8
+        nb[o] = n0
+        nb[o + 1] = n1
+        nb[o + 2] = n2
+        self._ov_delta += (n0 - v0) + (n1 - v1) + (n2 - v2)
 
     def ov_blend(self, px, r, g, b, alpha_q8):
         """Blend PWM (r, g, b) over visible pixel px at alpha_q8 / 256 in linear light."""
         if alpha_q8 <= 0:
             return
-        o, nb, offs, old, d = self.idxb[px], self.nb, self._ov_offs, self._ov_old, 0
-        full = alpha_q8 >= 256
-        ia = 0 if full else 256 - alpha_q8
-        for k, v in ((self.ro, r), (self.go, g), (self.bo, b)):
-            i = o + k
-            cur = nb[i]
-            offs.append(i)
-            old.append(cur)
-            nv = v if full else ((v * alpha_q8 + cur * ia) >> 8)
-            d += nv - cur
-            nb[i] = nv
-        self._ov_delta += d
+        if alpha_q8 >= 256:
+            self.ov_set(px, r, g, b)
+            return
+        j = self._ov_len
+        if j + 3 > self._ov_cap:
+            self._ov_grow(j + 3)
+        o = self.idxb[px]
+        nb = self.nb
+        offs = self._ov_offs
+        old = self._ov_old
+        self._ov_mark[px] = self._ov_gen
+        ia = 256 - alpha_q8
+        i0 = o + self.ro
+        i1 = o + self.go
+        i2 = o + self.bo
+        c0 = nb[i0]
+        c1 = nb[i1]
+        c2 = nb[i2]
+        offs[j] = i0
+        old[j] = c0
+        offs[j + 1] = i1
+        old[j + 1] = c1
+        offs[j + 2] = i2
+        old[j + 2] = c2
+        self._ov_len = j + 3
+        n0 = (r * alpha_q8 + c0 * ia) >> 8
+        n1 = (g * alpha_q8 + c1 * ia) >> 8
+        n2 = (b * alpha_q8 + c2 * ia) >> 8
+        nb[i0] = n0
+        nb[i1] = n1
+        nb[i2] = n2
+        self._ov_delta += (n0 - c0) + (n1 - c1) + (n2 - c2)
+
+    def ov_dim_px(self, px_arr, k_q8):
+        """Batch darken logical pixel indices in px_arr (array('H') or sequence) to k_q8 / 256."""
+        cnt = len(px_arr)
+        if not cnt:
+            return
+        if not isinstance(px_arr, array):
+            for p in px_arr:
+                self.ov_dim(p, k_q8)
+            return
+        j = self._ov_len
+        need = j + cnt * 3
+        if need > self._ov_cap:
+            self._ov_grow(need)
+        par = self._dim_par
+        par[0] = cnt
+        par[1] = k_q8
+        par[2] = j
+        par[3] = self._ov_gen
+        self._ov_delta += OV_DIM_BATCH(par, (px_arr, self.idxb, self.nb, self._ov_offs, self._ov_old, self._ov_mark))
+        self._ov_len = par[2]
+
+    def ov_set_px(self, px_arr, r, g, b):
+        """Batch set logical pixel indices in px_arr (array('H') or sequence) to PWM (r, g, b)."""
+        cnt = len(px_arr)
+        if not cnt:
+            return
+        if not isinstance(px_arr, array):
+            for p in px_arr:
+                self.ov_set(p, r, g, b)
+            return
+        j = self._ov_len
+        need = j + cnt * 3
+        if need > self._ov_cap:
+            self._ov_grow(need)
+        par = self._ov_par
+        par[0] = cnt
+        par[4] = r
+        par[5] = g
+        par[6] = b
+        par[7] = j
+        par[8] = self._ov_gen
+        self._ov_delta += OV_SET_BATCH(par, (px_arr, self.idxb, self.nb, self._ov_offs, self._ov_old, self._ov_mark))
+        self._ov_len = par[7]
 
     # --- Frame output ------------------------------------------------------------
     def clear(self):
-        fb = self.fb
-        for i in range(len(fb)):
-            fb[i] = 0
+        CLEARBUF(self.fb, len(self.fb))
 
     def blank(self):
         """All LEDs off, immediately."""
         self.clear()
-        nb = self.nb
-        for i in range(len(nb)):
-            nb[i] = 0
+        CLEARBUF(self.nb, len(self.nb))
         if hasattr(self.np, "last_render"):
             self.np.last_render = 0.0  # desktop simulator: never rate-limit a blank
         self.np.write()
@@ -572,6 +1063,12 @@ class Output:
     def _draw_overlays(self):
         """Paint every visible overlay; returns the change in output levels."""
         self._ov_delta = 0
+        self._ov_len = 0
+        gen = self._ov_gen + 1
+        if gen > 255:
+            CLEARBUF(self._ov_mark, self.n)
+            gen = 1
+        self._ov_gen = gen
         self._last_ov_vis = self._ov_signature()
         for ov in self.overlays:
             if self._ov_shown(ov):
@@ -585,15 +1082,11 @@ class Output:
 
     def _restore_overlays(self):
         """Put back the scene's bytes under the overlays (newest first)."""
-        offs = self._ov_offs
-        if not offs:
+        n = self._ov_len
+        if not n:
             return
-        nb = self.nb
-        old = self._ov_old
-        for j in range(len(offs) - 1, -1, -1):
-            nb[offs[j]] = old[j]
-        self._ov_offs = []
-        self._ov_old = bytearray()
+        RESTORE_OV(self.nb, self._ov_offs, self._ov_old, n)
+        self._ov_len = 0
 
     def _apply_hdr(self, headroom_ma):
         """Raise this frame's HDR highlights in np.buf (see the module docstring); returns the
@@ -612,11 +1105,17 @@ class Output:
             return 0
         if want > cap:
             w *= cap / want
+        need = self._ov_len + len(lst) * 3
+        if need > self._ov_cap:
+            self._ov_grow(need)
         nb = self.nb
         idxb = self.idxb
         offs = self._ov_offs
         old = self._ov_old
-        skip = set(offs) if offs else None
+        j = self._ov_len
+        has_ov = j > 0
+        mark = self._ov_mark
+        gen = self._ov_gen
         ro = self.ro
         go = self.go
         bo = self.bo
@@ -625,28 +1124,50 @@ class Output:
         for p, r, g, b in lst:
             if p < 0 or p >= n:
                 continue
-            o = idxb[p]
-            if skip is not None and (o + ro in skip or o + go in skip or o + bo in skip):
+            if has_ov and mark[p] == gen:
                 continue  # an overlay owns this pixel
-            for off, v in ((ro, r), (go, g), (bo, b)):
-                v = int(v * w)
-                if v > 255:
-                    v = 255
-                i = o + off
-                cur = nb[i]
-                if v > cur:
-                    offs.append(i)
-                    old.append(cur)
-                    nb[i] = v
-                    added += v - cur
+            o = idxb[p]
+            v = int(r * w)
+            if v > 255:
+                v = 255
+            i = o + ro
+            cur = nb[i]
+            if v > cur:
+                offs[j] = i
+                old[j] = cur
+                j += 1
+                nb[i] = v
+                added += v - cur
+            v = int(g * w)
+            if v > 255:
+                v = 255
+            i = o + go
+            cur = nb[i]
+            if v > cur:
+                offs[j] = i
+                old[j] = cur
+                j += 1
+                nb[i] = v
+                added += v - cur
+            v = int(b * w)
+            if v > 255:
+                v = 255
+            i = o + bo
+            cur = nb[i]
+            if v > cur:
+                offs[j] = i
+                old[j] = cur
+                j += 1
+                nb[i] = v
+                added += v - cur
+        self._ov_len = j
         return added
 
     def _scale_nb(self, k):
-        nb = self.nb
-        for i in range(len(nb)):
-            v = nb[i]
-            if v:
-                nb[i] = int(v * k)
+        if k <= 0.0:
+            CLEARBUF(self.nb, len(self.nb))
+        else:
+            SCALEBUF(self.nb, len(self.nb), int(k * 256))
 
     def emergency_fit(self):
         """Fast current protection (Power.on_drop): the main rail just dropped, so the LEDs
@@ -699,11 +1220,8 @@ class Output:
             while est > budget:
                 if tries >= ACL_MAX_TRIES or self.acl <= ACL_MIN or budget <= 0:
                     # Cannot fit (tiny budget or extreme frame): blank rather than overshoot
-                    nb = self.nb
-                    for i in range(len(nb)):
-                        nb[i] = 0
-                    self._ov_offs = []          # nothing to restore over a blanked frame
-                    self._ov_old = bytearray()
+                    CLEARBUF(self.nb, len(self.nb))
+                    self._ov_len = 0            # nothing to restore over a blanked frame
                     est = 0.0
                     self.blanked += 1
                     blanked = True
@@ -719,8 +1237,7 @@ class Output:
                     self._scale_nb(ratio)
                     total = SUMBUF(self.nb, len(self.nb)) + self._draw_overlays()
                 else:
-                    self._ov_offs = []
-                    self._ov_old = bytearray()
+                    self._ov_len = 0
                     total = FLUSH(self._par, self._bufs) + self._draw_overlays()
                 est = total * MA_PER_LEVEL
                 tries += 1
