@@ -43,19 +43,38 @@ def render():
     return "\n".join(lines), len(raw), len(gz)
 
 
+def check():
+    """Verify lumitron_web_ui.py decompresses to web_remote/index.html and its HTML_TAG matches.
+    Compares decompressed HTML (not raw gzip bytes) so zlib vs zlib-ng across OSes/Python versions matches."""
+    with open(SRC, "rb") as f:
+        raw = f.read()
+    ns = {}
+    try:
+        with open(DST, encoding="utf-8") as f:
+            exec(compile(f.read(), DST, "exec"), ns)
+    except OSError:
+        return False, 0, 0
+    gz = ns.get("HTML_GZ")
+    tag = ns.get("HTML_TAG")
+    if not isinstance(gz, bytes) or not isinstance(tag, str):
+        return False, len(raw), 0
+    try:
+        dec = gzip.decompress(gz)
+    except Exception:
+        return False, len(raw), len(gz)
+    ok = (dec == raw) and (tag == hashlib.sha256(gz).hexdigest()[:8])
+    return ok, len(raw), len(gz)
+
+
 def main(argv):
-    text, raw_len, gz_len = render()
     if "--check" in argv:
-        try:
-            with open(DST, encoding="utf-8") as f:
-                cur = f.read()
-        except OSError:
-            cur = None
-        if cur != text:
+        ok, raw_len, gz_len = check()
+        if not ok:
             print("FAIL lumitron_web_ui.py is out of date (run: python3 tools/build_web_ui.py)")
             return 1
         print("ok   lumitron_web_ui.py matches web_remote/index.html (%d B raw -> %d B gz)" % (raw_len, gz_len))
         return 0
+    text, raw_len, gz_len = render()
     with open(DST, "w", encoding="utf-8") as f:
         f.write(text)
     print("wrote %s (%d B raw -> %d B gz)" % (DST, raw_len, gz_len))
