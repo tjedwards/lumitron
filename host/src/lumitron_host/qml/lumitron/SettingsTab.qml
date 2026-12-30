@@ -415,6 +415,16 @@ ScrollView {
         }
 
         Card {
+            title: "Phone remote"
+            Layout.fillWidth: true
+            Hint { text: "Control this panel from your phone over Wi-Fi even when your PC is off. Scan the QR code to pair automatically, or open the panel address directly and enter the 4-digit PIN shown on the panel." }
+            Pill {
+                text: "Show QR code…"; enabled: Store.apiUp
+                onClicked: { phoneQrPopup.useIp = false; Store.pollPhoneQr(); phoneQrPopup.open(); }
+            }
+        }
+
+        Card {
             title: "Panel setup"
             Layout.fillWidth: true
             Hint { text: "New panel, new Wi-Fi network or a new PC? Plug the panel in over USB to set its Wi-Fi and timezone and pair it with this PC." }
@@ -427,6 +437,70 @@ ScrollView {
     ColorPickerPopup { id: picker }
     PanelSetup { id: setup }
     UsbUpdatePopup { id: usbUpdatePopup }
+    Popup {
+        id: phoneQrPopup
+        parent: Overlay.overlay
+        modal: true; focus: true; padding: 18
+        width: 360
+        property bool useIp: false
+        readonly property var qr: Store.obj(Store.phoneQr)
+        readonly property bool hasBoth: Boolean(qr.svg_data_uri) && Boolean(qr.ip_svg_data_uri) && qr.url !== qr.ip_url
+        readonly property string activeSvg: useIp && qr.ip_svg_data_uri ? String(qr.ip_svg_data_uri) : String(qr.svg_data_uri || "")
+        readonly property string activeDisplayUrl: useIp && qr.display_ip_url ? String(qr.display_ip_url) : String(qr.display_url || "")
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 4) : 0
+        background: Rectangle { radius: 12; color: Theme.card; border.color: Theme.line }
+        contentItem: ColumnLayout {
+            spacing: 12
+            SectionLabel { text: "Control from your phone" }
+            Text {
+                visible: !phoneQrPopup.activeSvg
+                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                color: Theme.dim; font.pixelSize: 12
+                text: "No panel address known yet. Wait for the panel to connect on the LAN or pair it over USB first."
+            }
+            Rectangle {
+                visible: phoneQrPopup.activeSvg !== ""
+                Layout.alignment: Qt.AlignHCenter
+                width: 212; height: 212; radius: 10; color: "#FFFFFF"
+                Image {
+                    anchors.centerIn: parent
+                    width: 196; height: 196
+                    source: phoneQrPopup.activeSvg
+                    fillMode: Image.PreserveAspectFit
+                    smooth: false
+                }
+            }
+            TextEdit {
+                visible: phoneQrPopup.activeDisplayUrl !== ""
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                readOnly: true; selectByMouse: true
+                color: Theme.accentText
+                font { family: "monospace"; pixelSize: 12; weight: Font.Medium }
+                text: phoneQrPopup.activeDisplayUrl
+            }
+            RowLayout {
+                visible: phoneQrPopup.hasBoth
+                Layout.alignment: Qt.AlignHCenter
+                spacing: 6
+                Pill { text: ".local name"; size: 11; implicitHeight: 24; selected: !phoneQrPopup.useIp; onClicked: phoneQrPopup.useIp = false }
+                Pill { text: "IP address"; size: 11; implicitHeight: 24; selected: phoneQrPopup.useIp; onClicked: phoneQrPopup.useIp = true }
+            }
+            Text {
+                Layout.fillWidth: true; wrapMode: Text.WordWrap
+                color: Theme.dim; font.pixelSize: 11; lineHeight: 1.3
+                text: phoneQrPopup.qr.has_token
+                    ? "This QR code includes your panel's LAN token so your phone pairs immediately. Without scanning, open the address above and tap 'Show PIN on panel'."
+                    : "Open the address above on any phone on the same Wi-Fi network."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Pill { text: "Close"; size: 11; implicitHeight: 26; flat: true; onClicked: phoneQrPopup.close() }
+            }
+        }
+    }
     Popup {
         id: betaPopup
         parent: Overlay.overlay

@@ -163,9 +163,9 @@ class TcpAndConfig(PanelCase):
     async def test_caps_reset_when_the_panel_is_lost(self) -> None:
         ctl = self.controller({"presence": "away_idle"})
         await self.ready(ctl)
-        self.assertEqual(ctl.caps, {"scenes": True, "check_config": True})
+        self.assertEqual(ctl.caps, {"scenes": True, "check_config": True, "get_config": None})
         ctl._lost("test")
-        self.assertEqual(ctl.caps, {"scenes": None, "check_config": None})
+        self.assertEqual(ctl.caps, {"scenes": None, "check_config": None, "get_config": None})
         self.assertIsNone(ctl.catalog)
 
     async def test_token_is_masked_and_kept(self) -> None:

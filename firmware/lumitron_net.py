@@ -64,8 +64,9 @@ def _ntp_delta():
 
 
 class Net:
-    def __init__(self):
+    def __init__(self, hostname=None):
         self.wlan = None
+        self.hostname = hostname
         self.ip = ""
         self.ssid = WIFI_SSID         # the network last tried / joined
         self.connected = not IS_MICROPYTHON
@@ -85,6 +86,11 @@ class Net:
 
     def _start_connect(self):
         w = self.wlan
+        if self.hostname and hasattr(network, "hostname"):
+            try:
+                network.hostname(self.hostname)
+            except Exception as e:
+                print("[net] hostname failed: %s" % e)
         w.active(True)
         if not w.isconnected():
             ssid, pw = NETWORKS[0] if len(NETWORKS) < 2 else pick_network(NETWORKS, self._scan())

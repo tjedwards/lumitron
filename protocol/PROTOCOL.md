@@ -40,7 +40,9 @@ A change to the wire lands in one commit with PROTOCOL.md, the fixtures and both
 | Port | Transport | Purpose | Owner |
 |---|---|---|---|
 | 5007 | UDP, JSON datagrams < 1.4 KB | discovery, state, commands, events | coordinator (`lumitron_control.py`) |
-| 5008 | TCP, JSON lines | config push/check, scene catalogue, show_picture, update | coordinator (`lumitron_control.py`) |
+| 5008 | TCP, JSON lines | config push/read/check, scene catalogue, show_picture, update | coordinator (`lumitron_control.py`) |
+| 80 | TCP, HTTP/1.1 | local phone web remote, PIN pairing, JSON API | coordinator (`lumitron_http.py`) |
+| 5353 | UDP, multicast | mDNS A-record responder (`<hostname>.local`) | coordinator (`lumitron_mdns.py`) |
 | 5005 | UDP, text | mouse stream for the `mouse` scene | scene (`lumitron_mouse.py`) |
 | 5006 | UDP, binary | screen mirror for the `screen` scene | scene (`demo_screenshot.py`) |
 | 5009 | UDP, text | system telemetry for the `lava` scene | scene (`lumitron_telemetry.py`) |
@@ -182,6 +184,7 @@ after 5 s.
 | header | body | reply |
 |---|---|---|
 | `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc, options?}, ...]}`; `kind` = ambient / clock / live; optional `options` lists per-scene option descriptors (`key`, `label`, `type`: `choice`/`number`/`bool`/`color`/`text`, `default`, and optional `group`, `nullable`, `show_if`, `choices`, `min`/`max`/`step`/`unit`, or `max_len`/`placeholder` for `text`). `show_if` may be a key/array of keys (all truthy) or an object `{key: value \| [values]}` (shown while each option equals one of the values); `group` draws a sub-header when it changes. These fields are additive under `proto` 1. |
+| `{"cmd": "get_config"}` | - | `{"ok": true, "hash": "<8 hex or null>", "config": {...}}`; returns the persisted `lumitron.json` object (`{}` if none). Used by the PC companion to pull edits made from the phone web remote without overwriting them. Added under `proto` 1: older firmware answers `"unknown cmd"` |
 | `{"cmd": "check_config", "len": N}` | N bytes of JSON | `{"ok": true}` or `{"ok": false, "error": "invalid config: ..."}`; validation only, nothing written |
 | `{"cmd": "put_config", "len": N}` | N bytes of JSON | `{"ok": true, "hash": "<8 hex>"}`; written atomically (`.tmp` + rename), applied live |
 | `{"cmd": "show_picture", "fmt": 1, "len": N}` | N bytes: a picture (section 5.2) | `{"ok": true, "play_s": <lease s>}`, or `"picture is WxH, this panel is CxR"`, `"unknown fmt"`, `"bad length"`, ... |
@@ -382,7 +385,28 @@ search for the resolved place name, so that name goes to `news.google.com`). Fee
 active scene (or within 10 min after it was) and the session is unlocked / awake. Users can opt out on the PC via
 `[marquee] enabled = false` in `config.toml`.
 
-## 11. Not covered yet
+## 11. Local phone web remote (HTTP 80, mDNS 5353)
+
+The panel runs a minimal HTTP/1.1 server (`firmware/lumitron_http.py`, port 80) and mDNS responder
+(`firmware/lumitron_mdns.py`, `<hostname>.local`, where hostname defaults to `lumitron-<last4hex>` or a sanitized
+`device.json` `name`) so a phone on the same LAN can control the panel whether or not a PC is running.
+
+- **Auth:** Same `control_token` as UDP 5007 / TCP 5008, sent in `X-Lumitron-Token` (or `Authorization: Bearer ...`).
+  Two ways to pair:
+  1. Scan the QR code from Lumitron Manager (`http://<host>/#t=<token>` — fragment is saved to `localStorage` and
+     removed from the URL immediately);
+  2. Open `http://<host>/` directly and request a 4-digit PIN (`POST /api/pair/start`), shown on the panel in the small
+     clock font (`ov_pin.py`, 60 s expiry, rate-limited), and exchange it (`POST /api/pair/verify`) for the token.
+- **Phone override:** While the PC holds a transient lease (e.g. lock/idle `blank`, `dim`, or `screen`), the phone UI
+  warns the user and offers an explicit override (`POST /api/cmd {"cmd": "override", "active": true}`), which releases
+  active leases and suppresses automatic PC lease renewals (`for_s`) until PC presence changes, `event resume`, an
+  explicit non-lease PC command, or the phone clears override.
+- **Config sync:** Phone edits persist to `lumitron.json` on the panel (updating `config_hash`). When the PC daemon
+  next polls and sees `config_hash` changed while its own local file did not, it calls TCP `get_config` and merges
+  panel keys into `~/.config/lumitron/lumitron.json`, keeping PC-only keys (`pc`, `version`, and stripped marquee
+  `location`/`feed_url`).
+
+## 12. Not covered yet
 
 OTA updates (the feed, the manifest, slots, the `update` command and state keys) are specified in
 [`OTA.md`](OTA.md). The panel's `device.json` (profile, power, Wi-Fi, token, update settings) is described in `firmware/README.md`

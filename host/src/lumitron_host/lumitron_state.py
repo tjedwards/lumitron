@@ -22,6 +22,7 @@ from .lumitron_config import (
     validate_config,
 )
 from .lumitron_rules import Inputs
+from .qrcode_svg import qr_data_uri
 from .updates import panel_update_view
 
 logger = logging.getLogger("lumitron_host.lumitron")
@@ -106,6 +107,15 @@ def record_restart(cache: dict[str, Any], device: str, boot_id: int, diag: dict[
     })
     r["log"], r["seen"] = log[-RESTARTS_KEEP:], (seen + [boot_id])[-_SEEN_KEEP:]
     return restart_tally(cache)
+
+
+def panel_mdns_hostname(device_id: Any) -> str | None:
+    """Deterministic mDNS hostname matching firmware/lumitron_mdns.py (`lumitron-<last4hex>.local`)."""
+    if isinstance(device_id, str) and len(device_id) >= 4:
+        tail = "".join(c for c in device_id[-4:].lower() if "0" <= c <= "9" or "a" <= c <= "f")
+        if tail:
+            return f"lumitron-{tail}.local"
+    return None
 
 
 def _restarts(cache: dict[str, Any]) -> dict[str, Any]:
@@ -427,6 +437,36 @@ class LumitronApiMixin:
         """GET /lumitron/health (lumitron_state.health_view)."""
         dev = self._device() if self.panel or self.pong else None
         return health_view(getattr(self, "health_log", []), self.cache, None if dev == "?" else dev)
+
+    def get_phone_qr(self) -> dict[str, Any]:
+        """GET /lumitron/phone-qr (CSRF-guarded): URLs and SVG QR codes for the panel's local HTTP remote."""
+        dev_id = (
+            self.panel.get("device_id")
+            or (self.pong.device_id if self.pong else None)
+            or self.pc.device_id
+        )
+        hostname = panel_mdns_hostname(dev_id)
+        ip = self.host or self.cache.get("last_host") or self.pc.fixed_host
+        tok = self.pc.token or ""
+        frag = f"#t={tok}" if tok else ""
+        mdns_display = f"http://{hostname}/" if hostname else None
+        ip_display = f"http://{ip}/" if ip else None
+        mdns_url = (mdns_display + frag) if mdns_display else None
+        ip_url = (ip_display + frag) if ip_display else None
+        primary = mdns_url or ip_url
+        return {
+            "ok": bool(primary),
+            "online": bool(self.panel),
+            "hostname": hostname,
+            "ip": ip,
+            "has_token": bool(tok),
+            "display_url": mdns_display or ip_display,
+            "display_ip_url": ip_display,
+            "url": primary,
+            "ip_url": ip_url,
+            "svg_data_uri": qr_data_uri(primary) if primary else None,
+            "ip_svg_data_uri": qr_data_uri(ip_url) if ip_url else None,
+        }
 
     def get_state(self) -> dict[str, Any]:
         inp = self.current_inputs() if self.started else Inputs()

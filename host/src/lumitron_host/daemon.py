@@ -66,6 +66,7 @@ _CONFIG_WRITE_KEYS = frozenset({
 _CSRF_ALL_METHODS_PATHS = frozenset({
     "/lumitron/recent", "/lumitron/recent/grab",
     "/lumitron/images/open", "/lumitron/images/save", "/lumitron/images/copy",
+    "/lumitron/phone-qr",
 })
 REVEAL_HOLD_S = 3.0
 REVEAL_POLL_TIMEOUT_S = 6.0
@@ -1837,7 +1838,7 @@ class LGC6Daemon:
         routes: dict[str, tuple[str, ...]] = {
             "/lumitron/scenes": ("GET",), "/lumitron/config": ("GET", "PUT"), "/lumitron/select": ("POST",),
             "/lumitron/dim": ("POST", "DELETE"), "/lumitron/ui": ("POST",), "/lumitron/state": ("GET",),
-            "/lumitron/health": ("GET",),
+            "/lumitron/health": ("GET",), "/lumitron/phone-qr": ("GET",),
             "/lumitron/settings": ("PUT",), "/lumitron/orientation-preview": ("POST",),
             "/lumitron/overlay/clock": ("PUT",), "/lumitron/share": ("POST",),
             "/lumitron/update": ("GET", "POST"),
@@ -1862,6 +1863,8 @@ class LGC6Daemon:
                 }
             if path == "/lumitron/health":  # Settings > Panel health: temperature / memory history, restart counts
                 return 200, b.get_health()
+            if path == "/lumitron/phone-qr":  # Settings > Phone remote: local URL + auth QR code
+                return 200, b.get_phone_qr()
             if path == "/lumitron/recent":
                 if method == "GET":
                     return 200, await asyncio.to_thread(self._get_recent_store().list_view, default_save_dir())

@@ -49,7 +49,8 @@ SEED_ENV = "OTA_SIGNING_KEY"
 MPY_CROSS_VERSION = "v" + bundle.MICROPYTHON["version"]
 WEB_P_FILES = ("index.html", "app.js", "sharecode.js", "style.css")   # web/p/ minus its tests
 WEB_ROOT_FILES = ("index.html", "style.css")   # web/: the getting-started guide at the site root
-BRAND_SVG = os.path.join(ROOT, "host", "src", "lumitron_host", "lumitron_assets", "brand", "lumitron.svg")
+ASSETS_DIR = os.path.join(ROOT, "host", "src", "lumitron_host", "lumitron_assets")
+BRAND_SVG = os.path.join(ASSETS_DIR, "brand", "lumitron.svg")
 MAX_MEMBER_BYTES = 1 << 20
 MAX_MEMBERS = om.MAX_FILES + 4    # .mpy files + 2 firmware + 2 host feeds
 KEEP_PER_CHANNEL = 2          # current + previous release's fw/ dir (OTA.md 4.5 retention)
@@ -378,6 +379,12 @@ def assemble(rel_dir, out_dir, pub, web_dir=os.path.join(ROOT, "web")):
             _write(os.path.join(out_dir, name), fh.read())
     with open(BRAND_SVG, "rb") as fh:
         _write(os.path.join(out_dir, "lumitron.svg"), fh.read())
+    for name in sorted(os.listdir(ASSETS_DIR)):
+        if name.endswith(".png"):
+            p = os.path.join(ASSETS_DIR, name)
+            if os.path.isfile(p):
+                with open(p, "rb") as fh:
+                    _write(os.path.join(out_dir, "thumbs", name), fh.read())
     _write(os.path.join(out_dir, ".nojekyll"), b"")
     verify_site(out_dir, pub)
     return published

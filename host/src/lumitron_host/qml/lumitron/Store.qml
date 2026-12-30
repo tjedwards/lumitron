@@ -53,6 +53,12 @@ QtObject {
             if (code === 200 && body) health = body;
         });
     }
+    property var phoneQr: ({})
+    function pollPhoneQr() {
+        request("GET", "/lumitron/phone-qr", null, function(code, body) {
+            if (code === 200 && body) phoneQr = body;
+        });
+    }
     readonly property string updateState: String(update.state || "")
     readonly property string updateVersion: typeof update.available === "string" ? update.available : ""
     readonly property string updateReason: String(update.reason_text || "")

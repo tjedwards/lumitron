@@ -89,6 +89,7 @@ TCP_CASES = [
     ("check_config_ok", {"cmd": "check_config"}, GOOD_CONFIG),
     ("check_config_invalid", {"cmd": "check_config"}, {"selection": {"scene": "does_not_exist"}}),
     ("put_config_ok", {"cmd": "put_config"}, GOOD_CONFIG),
+    ("get_config_ok", {"cmd": "get_config"}, None),
     ("unknown_cmd", {"cmd": "format_flash"}, None),
     ("show_picture_ok", {"cmd": "show_picture", "fmt": 1}, _picture(21, 31, 2)),
     ("show_picture_wrong_size", {"cmd": "show_picture", "fmt": 1}, _picture(11, 16)),

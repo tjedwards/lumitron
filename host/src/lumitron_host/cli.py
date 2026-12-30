@@ -132,6 +132,54 @@ async def _run_pair(cfg: AppConfig) -> int:
     return 0
 
 
+def _run_phone(cfg: AppConfig, use_ip: bool = False, show_qr: bool = True) -> int:
+    from .lumitron_config import LUMITRON_CONFIG_PATH, load_lumitron_file
+    from .lumitron_state import STATE_PATH, load_state_cache, panel_mdns_hostname
+    from .qrcode_svg import qr_ascii
+
+    data: dict | None = None
+    url = f"http://127.0.0.1:{cfg.corner.http_port}/lumitron/phone-qr"
+    try:
+        req = urllib.request.Request(url, headers={"X-Lumitron": "cli"})
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        # Daemon offline: compute directly from local config + state cache
+        lf = load_lumitron_file(LUMITRON_CONFIG_PATH)
+        cache = load_state_cache(STATE_PATH)
+        host_name = panel_mdns_hostname(lf.pc.device_id)
+        ip = cache.get("last_host") or lf.pc.fixed_host
+        tok = lf.pc.token or ""
+        frag = f"#t={tok}" if tok else ""
+        mdns_disp = f"http://{host_name}/" if host_name else None
+        ip_disp = f"http://{ip}/" if ip else None
+        data = {
+            "ok": bool(mdns_disp or ip_disp),
+            "hostname": host_name,
+            "ip": ip,
+            "has_token": bool(tok),
+            "display_url": mdns_disp or ip_disp,
+            "display_ip_url": ip_disp,
+            "url": (mdns_disp + frag) if mdns_disp else ((ip_disp + frag) if ip_disp else None),
+            "ip_url": (ip_disp + frag) if ip_disp else None,
+        }
+
+    target = (data.get("ip_url") if use_ip else data.get("url")) or data.get("url") or data.get("ip_url")
+    display = (data.get("display_ip_url") if use_ip else data.get("display_url")) or data.get("display_url") or data.get("display_ip_url")
+    if not target:
+        print("No panel address known yet (pair the panel or wait for LAN discovery).", file=sys.stderr)
+        return 1
+    print(f"Phone remote: {display}")
+    if data.get("display_ip_url") and data.get("display_ip_url") != display:
+        print(f"IP fallback:  {data['display_ip_url']}")
+    if data.get("has_token"):
+        print("Auth:         QR includes your LAN token (direct URL prompts for a 4-digit panel PIN)")
+    if show_qr:
+        print()
+        print(qr_ascii(target))
+    return 0
+
+
 def _run_presence(cfg: AppConfig, as_json: bool = False) -> int:
     url = f"http://127.0.0.1:{cfg.corner.http_port}/status"
     try:
@@ -847,6 +895,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp = sub.add_parser("displays", help="List display backends and DDC/CI monitors (read-only, no VCP traffic)")
     p_disp.add_argument("--show-serial", action="store_true", help="Print EDID serial numbers unmasked")
 
+    p_phone = sub.add_parser("phone", help="Print the phone web remote URL and QR code for this panel")
+    p_phone.add_argument("--ip", action="store_true", help="Use the panel's LAN IP instead of .local hostname")
+    p_phone.add_argument("--no-qr", action="store_true", help="Print the URL without ASCII QR art")
+
     sub.add_parser("daemon", help="Run the unified background daemon")
     sub.add_parser("test-corner", help="Run a 3-second self-test of corner dimming and sleep inhibition")
 
@@ -899,6 +951,8 @@ def main(argv: list[str] | None = None) -> int:
 
             print("\n".join(report_lines(cfg, show_serial=args.show_serial)))
             return 0
+        if args.command == "phone":
+            return _run_phone(cfg, use_ip=args.ip, show_qr=not args.no_qr)
         if args.command == "presence":
             return _run_presence(cfg, as_json=args.json)
         if args.command == "alert":

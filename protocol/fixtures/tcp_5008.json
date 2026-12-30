@@ -2734,6 +2734,26 @@
       }
     },
     {
+      "name": "get_config_ok",
+      "header": {
+        "cmd": "get_config"
+      },
+      "reply": {
+        "ok": true,
+        "hash": "0a1b2c3d",
+        "config": {
+          "selection": {
+            "scene": "fire"
+          },
+          "brightness": {
+            "standard": 0.8,
+            "hdr": 1.0
+          }
+        },
+        "v": 1
+      }
+    },
+    {
       "name": "unknown_cmd",
       "header": {
         "cmd": "format_flash"

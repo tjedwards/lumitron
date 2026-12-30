@@ -4895,6 +4895,206 @@ def check_static_color():
           "static_color all %d blend modes produce distinct output" % len(demo_static_color.BLENDS))
 
 
+def check_phone_remote():
+    """Local phone HTTP remote: ov_pin (FONT_4x5), lumitron_mdns, lumitron_http, PIN pairing,
+    phone_override lease suppression, TCP get_config, and web_remote/index.html freshness."""
+    import gzip
+    import json
+    import shutil
+    import socket
+    import tempfile
+    import build_web_ui
+    import lumitron_control
+    import lumitron_http
+    import lumitron_mdns
+    import lumitron_out
+    import ov_pin
+
+    # 1. lumitron_web_ui.py stays in sync with firmware/web_remote/index.html
+    check(build_web_ui.main(["--check"]) == 0, "lumitron_web_ui.py matches web_remote/index.html")
+
+    # 2. ov_pin: FONT_4x5 renders on both 21x31 (single row) and 11x16 (2x2 stack), incl. dim=0 floor
+    for prof in ("21x31", "11x16"):
+        cfg = devices.get_device_config(prof)
+        ov = ov_pin.PinOverlay(cfg, "4829")
+        check(len(ov._glyphs) > 20 and len(ov._box) > 0, "ov_pin %s builds glyphs and legibility box" % prof)
+        lumitron_run._NP = None
+        out = lumitron_out.Output(cfg, devices.build_index_table(cfg), lumitron_run.get_np(cfg, "PIN"), Power(cfg))
+        out.ov_master = 0.0  # dimmed to 0: PIN must still be faintly readable
+        out.overlays.append(ov)
+        lit = [False]
+        orig_w = out.np.write
+        def _cap():
+            lit[0] = any(out.nb)
+            return orig_w()
+        out.np.write = _cap
+        out.present()
+        check(lit[0], "ov_pin %s stays faintly lit even at brightness 0" % prof)
+
+    # 3. lumitron_mdns: deterministic hostname, query match, A-record packet
+    check(lumitron_mdns.hostname_for({"device_id": "a1b2c3d4e5f6"}) == "lumitron-e5f6",
+          "mdns hostname uses last 4 hex of device_id")
+    check(lumitron_mdns.hostname_for({}) == "lumitron-desktop", "mdns desktop fallback hostname")
+    qname = lumitron_mdns._encode_name("lumitron-e5f6.local")
+    query = b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + b"\x00\x01\x80\x01"
+    matched, uc = lumitron_mdns.match_query(query, "lumitron-e5f6.local")
+    check(matched and uc, "mdns matches A query and unicast-response bit")
+    resp = lumitron_mdns.build_response("lumitron-e5f6.local", "192.168.1.42")
+    check(resp is not None and resp.endswith(bytes([192, 168, 1, 42])),
+          "mdns builds valid A-record response")
+
+    # 4. End-to-end HTTP server + PIN pairing + phone_override + config persistence
+    tmp = tempfile.mkdtemp(prefix="lumitron_http_check_")
+    saved_tok = lumitron_control.TOKEN
+    try:
+        c = _coord_1a()
+        cfg_path = os.path.join(tmp, "lumitron.json")
+        with open(cfg_path, "w") as f:
+            json.dump({"selection": {"scene": "fire"}, "brightness": {"standard": 0.9, "hdr": 1.0}}, f)
+        c.config_path = cfg_path
+        c.config_hash = lumitron_control.file_hash(cfg_path)
+        ctl = lumitron_control.Control(c, udp_port=0, tcp_port=0)
+        c.control = ctl
+        lumitron_control.TOKEN = "test-secret-token-1234"
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        srv = lumitron_http.HttpServer(c, port=port)
+
+        def http_req(method, path, body=None, headers=None):
+            h = {"Host": "127.0.0.1"}
+            if headers:
+                h.update(headers)
+            raw_b = json.dumps(body).encode() if isinstance(body, (dict, list)) else (body or b"")
+            if raw_b:
+                h["Content-Length"] = str(len(raw_b))
+                h.setdefault("Content-Type", "application/json")
+            lines = ["%s %s HTTP/1.1" % (method, path)] + ["%s: %s" % (k, v) for k, v in h.items()]
+            req = ("\r\n".join(lines) + "\r\n\r\n").encode() + raw_b
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                s.sendall(req)
+                out = b""
+                while True:
+                    ch = s.recv(4096)
+                    if not ch:
+                        break
+                    out += ch
+            finally:
+                s.close()
+            head, _, rbody = out.partition(b"\r\n\r\n")
+            rlines = head.decode("latin-1").split("\r\n")
+            code = int(rlines[0].split(" ")[1])
+            rh = {}
+            for ln in rlines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    rh[k.strip().lower()] = v.strip()
+            return code, rh, rbody
+
+        async def run_http():
+            await srv.start()
+            loop = asyncio.get_running_loop()
+            call = lambda *a, **kw: loop.run_in_executor(None, lambda: http_req(*a, **kw))
+            try:
+                # GET / serves gzipped UI, unloads module, supports 304 ETag
+                code, hdrs, rbody = await call("GET", "/")
+                html = gzip.decompress(rbody).decode("utf-8")
+                check(code == 200 and hdrs.get("content-encoding") == "gzip" and "<title>Lumitron</title>" in html,
+                      "http GET / serves gzipped spartan web UI")
+                check("lumitron_web_ui" not in sys.modules, "http unloads lumitron_web_ui after serving")
+                c304, _, b304 = await call("GET", "/", headers={"If-None-Match": hdrs.get("etag", "")})
+                check(c304 == 304 and b304 == b"", "http GET / returns 304 on matching ETag")
+
+                # Unauthenticated /api/state -> 401; /api/info -> 200
+                c401, _, _ = await call("GET", "/api/state")
+                check(c401 == 401, "http rejects unauthenticated /api/state with 401")
+                cinfo, _, binfo = await call("GET", "/api/info")
+                jinfo = json.loads(binfo)
+                check(cinfo == 200 and jinfo["auth_required"] is True, "http /api/info reports auth_required")
+
+                # PIN pairing flow: start -> overlay visible -> wrong pin 403 -> right pin 200 + token
+                cps, _, bps = await call("POST", "/api/pair/start", {})
+                pin = srv.pin.pin
+                check(cps == 200 and pin is not None and len(pin) == 4 and c._pin_ov is not None,
+                      "http /api/pair/start displays 4-digit PIN overlay")
+                cbad, _, bbad = await call("POST", "/api/pair/verify", {"pin": "9999" if pin != "9999" else "0000"})
+                check(cbad == 403 and json.loads(bbad)["tries_left"] == lumitron_http.PIN_MAX_TRIES - 1,
+                      "http wrong PIN returns 403 and decrements tries_left")
+                cok, _, bok = await call("POST", "/api/pair/verify", {"pin": pin})
+                tok = json.loads(bok).get("token")
+                check(cok == 200 and tok == lumitron_control.TOKEN and c._pin_ov is None,
+                      "http right PIN returns token and clears PIN overlay")
+
+                th = {"X-Lumitron-Token": tok}
+                # HTTP traffic does not falsely mark PC connected
+                cst, _, bst = await call("GET", "/api/state", headers=th)
+                jst = json.loads(bst)
+                check(cst == 200 and ctl.last_pc_ms is None and jst["pc_connected"] is False,
+                      "http /api/state does not touch last_pc_ms")
+
+                # PC holds a lock/blank lease -> HTTP /api/state reports lease -> phone override releases & suppresses
+                ctl.cmd_event({"name": "presence", "value": "locked"})
+                ctl.cmd_play({"scene": "blank", "for_s": 30})
+                _, _, bst2 = await call("GET", "/api/state", headers=th)
+                jst2 = json.loads(bst2)
+                check(jst2["lease"] == {"scene": "blank", "dim": None},
+                      "http /api/state exposes active PC lease (%r)" % (jst2["lease"],))
+
+                # Phone selects matrix with override=True -> persists config & suppresses PC blank renewals
+                cpl, _, bpl = await call("POST", "/api/cmd",
+                                         {"cmd": "play", "scene": "matrix", "persist": True, "override": True},
+                                         headers=th)
+                check(cpl == 200 and c.selection == "matrix" and c.phone_override is True,
+                      "http play with override=True persists selection and latches phone_override")
+                # PC renewal of blank lease is suppressed while phone_override is latched
+                ctl.cmd_play({"scene": "blank", "for_s": 30})
+                check(c.lease_info() is None, "PC lease renewal is suppressed during phone_override")
+                # Presence change (user unlocks PC) clears phone_override automatically
+                ctl.cmd_event({"name": "presence", "value": "present"})
+                check(c.phone_override is False, "phone_override clears when PC presence changes")
+
+                # GET/PATCH /api/config preserves base panel settings (orientation, status_led)
+                c.write_config_doc({
+                    "selection": {"scene": "matrix"},
+                    "orientation": {"invert_x": True, "invert_y": False},
+                    "status_led": {"level": 0.25},
+                })
+                cp, _, bp = await call("PATCH", "/api/config", {"brightness": {"standard": 0.6}}, headers=th)
+                jp = json.loads(bp)
+                check(cp == 200 and jp["config"]["orientation"] == {"invert_x": True, "invert_y": False}
+                      and jp["config"]["status_led"]["level"] == 0.25
+                      and jp["config"]["brightness"]["standard"] == 0.6,
+                      "http PATCH /api/config merges cleanly without resetting orientation or status_led")
+                cg, _, bg = await call("GET", "/api/config", headers=th)
+                jg = json.loads(bg)
+                check(cg == 200 and jg["config"]["selection"]["scene"] == "matrix"
+                      and jg["config"]["orientation"]["invert_x"] is True,
+                      "http GET /api/config returns persisted phone change with orientation intact")
+
+                # POST /api/image accepts exact cols*rows*3 sRGB bytes, activates screen, preserves orientation
+                raw_img = bytes([12, 34, 56]) * (c.cfg["cols"] * c.cfg["rows"])
+                cim, _, bim = await call("POST", "/api/image", raw_img,
+                                         headers={**th, "Content-Type": "application/octet-stream"})
+                jim = json.loads(bim)
+                check(cim == 200 and jim["ok"] is True and jim["bytes"] == len(raw_img)
+                      and c.selection == "screen" and c.http_image is not None and c.http_image[0] == raw_img
+                      and c._cfg_orient == (True, False),
+                      "http POST /api/image stores RGB frame, activates screen, and keeps orientation")
+                cbad_im, _, _ = await call("POST", "/api/image", b"short",
+                                           headers={**th, "Content-Type": "application/octet-stream"})
+                check(cbad_im == 400, "http POST /api/image rejects wrong byte length with 400")
+            finally:
+                srv.close()
+
+        asyncio.run(run_http())
+    finally:
+        lumitron_control.TOKEN = saved_tok
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     check_status_led()
     check_config_validation()
@@ -4931,6 +5131,7 @@ if __name__ == "__main__":
     check_networks()
     check_device_settings()
     check_diag()
+    check_phone_remote()
     check_native_kept()
     check_protocol_fixtures()
     check_bundle_allowlist()

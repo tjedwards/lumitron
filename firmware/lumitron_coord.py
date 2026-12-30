@@ -58,6 +58,7 @@ import sys
 
 import lumitron_diag
 import lumitron_led
+import lumitron_mdns
 import lumitron_net
 import lumitron_run
 import lumitron_time
@@ -104,7 +105,8 @@ DEFAULTS = {
 KEEP_MODULES = (
     "devices", "scenes", "local_secrets", "lumitron_coord", "lumitron_run", "lumitron_out",
     "lumitron_power", "lumitron_net", "lumitron_time", "lumitron_font", "lumitron_mock",
-    "lumitron_control", "lumitron_picture", "lumitron_led", "lumitron_diag", "ov_clock", "ov_orient", "json", "math", "random", "array", "socket",
+    "lumitron_control", "lumitron_http", "lumitron_mdns", "lumitron_picture", "lumitron_led",
+    "lumitron_diag", "ov_clock", "ov_orient", "ov_pin", "json", "math", "random", "array", "socket",
     "struct", "select", "errno", "updater", "slotboot", "ota_ed25519",
 )
 # Scene modules with viper / native functions: kept after their first import. MicroPython on the ESP32 puts native
@@ -322,13 +324,20 @@ class Coordinator:
         self.np = lumitron_run.get_np(self.cfg, "COORDINATOR")
         self.power = Power(self.cfg)
         self.out = Output(self.cfg, self.idx_flat, self.np, self.power)
-        self.net = Net()
+        self.net = Net(hostname=lumitron_mdns.hostname_for(self.cfg))
         self.led = lumitron_led.StatusLed(self.cfg)
         self._booted = False
         self._idle = False         # nothing playable: run() idles dark
         self._pc_expired = None    # last_pc_ms value already seen as stale (ticks wrap guard)
         self._warned_legacy = set()
         self.control = None
+        self.http = None
+        self.mdns = None
+        self.phone_override = False
+        self._override_presence = None
+        self._pin_ov = None        # active 4-digit pairing PIN overlay (ov_pin.PinOverlay)
+        self.http_image = None     # (bytes sRGB top-row-first, seq) pushed via HTTP POST /api/image
+        self._http_img_seq = 0
         self._tasks = []
         self.failed_until = {}     # scene name -> ticks_ms when it may run again
         self.switch_to = None      # set by commands: fade out the current scene now
@@ -565,6 +574,8 @@ class Coordinator:
         if self.selection != prev:
             self.failed_until.pop(self.selection, None)
             self._recovering_error = False
+            if self.selection != "screen":
+                self.http_image = None
         d = config.get("dim", 1.0)
         self._base_dim = float(d) if _unit(d) else 1.0
         if not self._booted:
@@ -577,6 +588,11 @@ class Coordinator:
         pic = sys.modules.get("lumitron_picture")
         if pic is not None:
             pic.keep_badge(self)    # a lit share-code badge survives the overlay rebuild
+        if self._pin_ov is not None:
+            self.out.overlays.append(self._pin_ov)
+            clk = self._find_overlay("clock")
+            if clk is not None:
+                clk.visible = False
         now = ticks_ms()
         for name in list(self._ov_leases):   # live PC overlay leases stay on top
             show, until = self._ov_leases[name]
@@ -727,6 +743,141 @@ class Coordinator:
                 and not (self.current_entry is not None and self.current_entry.get("leased"))):
             self.switch_to = self.selection
 
+    def read_config_doc(self):
+        """Return (config_dict, config_hash) for the persisted lumitron.json (or {} if absent)."""
+        path = self.config_path
+        src = path
+        try:
+            with open(src) as f:
+                obj = json.load(f)
+        except OSError:
+            legacy = _legacy_config_path(path)
+            obj = None
+            if legacy:
+                try:
+                    with open(legacy) as f:
+                        obj = json.load(f)
+                    src = legacy
+                except Exception:
+                    obj = None
+        except Exception:
+            obj = None
+        if not isinstance(obj, dict):
+            return {}, self.config_hash
+        return obj, self.config_hash
+
+    def write_config_doc(self, obj):
+        """Validate, atomically persist `obj` to lumitron.json, and apply live. Raises ValueError on bad config."""
+        if not isinstance(obj, dict):
+            raise ValueError("config must be an object")
+        err = self.validate_config(obj)
+        if err:
+            raise ValueError("invalid config: %s" % err)
+        raw = json.dumps(obj).encode()
+        if len(raw) > 16384:
+            raise ValueError("config too large")
+        path = self.config_path
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(raw)
+            try:
+                os.rename(tmp, path)
+            except OSError:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                os.rename(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        self.apply_pushed_config(obj, path)
+        return self.config_hash
+
+    def set_pin_overlay(self, pin):
+        """Show a 4-digit pairing PIN overlay (string) or clear it (None)."""
+        if pin is None:
+            if self._pin_ov is not None:
+                while self._pin_ov in self.out.overlays:
+                    self.out.overlays.remove(self._pin_ov)
+                self._pin_ov = None
+                self._restore_overlay("clock")
+            return
+        import ov_pin
+        if self._pin_ov is not None:
+            while self._pin_ov in self.out.overlays:
+                self.out.overlays.remove(self._pin_ov)
+        self._pin_ov = ov_pin.PinOverlay(self.cfg, pin)
+        clk = self._find_overlay("clock")
+        if clk is not None:
+            clk.visible = False
+        self.out.overlays.append(self._pin_ov)
+
+    def pc_connected(self, now=None):
+        """True while a PC control request arrived within PC_LINK_MS."""
+        c = self.control
+        t = c.last_pc_ms if c is not None else None
+        if t is None or t == self._pc_expired:
+            return False
+        now = ticks_ms() if now is None else now
+        if ticks_diff(now, t) < PC_LINK_MS:
+            return True
+        self._pc_expired = t
+        return False
+
+    def lease_info(self):
+        """Active PC play/dim lease summary for the phone UI, or None when no lease is held."""
+        sc = None
+        if self.pending is not None and self.pending.get("leased"):
+            sc = self.pending.get("scene")
+        elif self.current_entry is not None and self.current_entry.get("leased"):
+            sc = self.current_entry.get("scene")
+        if sc == "picture":
+            sc = None
+        dim = round(self._dim_lease[0], 3) if self._dim_lease is not None else None
+        if sc is None and dim is None:
+            return None
+        return {"scene": sc, "dim": dim}
+
+    def set_phone_override(self, active):
+        """Latch or clear phone override. When active, releases current PC leases and suppresses
+        automatic PC lease renewals until PC presence changes, PC resumes, or the phone clears it."""
+        active = bool(active)
+        self.phone_override = active
+        if active:
+            self._override_presence = self.control.presence if self.control is not None else None
+            self.request_release()
+            if self._dim_lease is not None:
+                self._dim_lease = None
+                self._set_dim_target(self._wanted_dim(), self.fade_ms)
+            for name in list(self._ov_leases):
+                del self._ov_leases[name]
+                self._restore_overlay(name)
+        else:
+            self._override_presence = None
+
+    def clear_phone_override(self):
+        if self.phone_override:
+            self.phone_override = False
+            self._override_presence = None
+
+    def set_http_image(self, raw_rgb, override=False):
+        """Store a raw cols*rows*3 sRGB image (top row first) for demo_screenshot and activate `screen`."""
+        need = self.cfg["cols"] * self.cfg["rows"] * 3
+        if not isinstance(raw_rgb, (bytes, bytearray)) or len(raw_rgb) != need:
+            raise ValueError("image must be %d bytes (%dx%d RGB)" % (need, self.cfg["cols"], self.cfg["rows"]))
+        if override:
+            self.set_phone_override(True)
+        self._http_img_seq += 1
+        self.http_image = (bytes(raw_rgb), self._http_img_seq)
+        if self.current != "screen":
+            self.request_scene("screen", None)
+        return self._http_img_seq
+
     def _overlay_conf(self):
         """Overlay config from selection.overlays or top-level overlays."""
         sel = self.config.get("selection")
@@ -804,6 +955,21 @@ class Coordinator:
             import lumitron_control
             self.control = lumitron_control.Control(self)
             await self.control.start()
+            if self.config.get("http", True):
+                try:
+                    import lumitron_mdns
+                    self.mdns = lumitron_mdns.MdnsResponder(self.cfg, self.net)
+                    await self.mdns.start()
+                except Exception as e:
+                    print("[coord] mDNS unavailable: %s" % e)
+                try:
+                    import lumitron_http
+                    port_env = _env("LUMITRON_HTTP_PORT")
+                    port = int(port_env) if port_env else lumitron_http.HTTP_PORT
+                    self.http = lumitron_http.HttpServer(self, port=port)
+                    await self.http.start()
+                except Exception as e:
+                    print("[coord] HTTP remote unavailable: %s" % e)
         self._tasks.append(asyncio.create_task(self._housekeeping()))
         if self.ota is not None:
             self._tasks.append(asyncio.create_task(self.ota.run()))
@@ -826,6 +992,7 @@ class Coordinator:
             self.np.title = title
         ctx = Ctx(self.cfg, self.out, self.np, title, frame_ms, params, self.idx_flat)
         ctx.coordinated = True
+        ctx.get_image = lambda: self.http_image
         return ctx
 
     # --- selection ----------------------------------------------------------------
@@ -927,6 +1094,10 @@ class Coordinator:
         finally:
             for t in self._tasks:
                 t.cancel()
+            if self.http is not None:
+                self.http.close()
+            if self.mdns is not None:
+                self.mdns.close()
             if self.control is not None:
                 self.control.close()
 

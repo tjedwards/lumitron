@@ -150,6 +150,49 @@ def panel_body(obj: dict[str, Any]) -> bytes:
     return _panel_json(compile_panel_config(obj))
 
 
+def merge_panel_config(host_doc: dict[str, Any], panel_doc: dict[str, Any]) -> dict[str, Any]:
+    """Merge a panel-side lumitron.json (pulled via TCP `get_config`) into `host_doc`.
+
+    Panel keys win (so edits made from the phone web remote are adopted), while host-only keys
+    (`pc`, `version`, and privacy-stripped `HOST_ONLY_SCENE_PARAMS` like marquee location/feed_url)
+    are preserved from `host_doc`.
+    """
+    out = {
+        k: copy.deepcopy(v)
+        for k, v in panel_doc.items()
+        if k not in ("pc", "version") and k not in REMOVED_PANEL_KEYS
+    }
+    if isinstance(out.get("status_led"), dict):
+        out.pop("status_led_level", None)
+    for host_key in ("pc", "version"):
+        if host_key in host_doc:
+            out[host_key] = copy.deepcopy(host_doc[host_key])
+    host_scenes = host_doc.get("scenes")
+    if isinstance(host_scenes, dict):
+        for scene_name, keep_keys in HOST_ONLY_SCENE_PARAMS.items():
+            h_ent = host_scenes.get(scene_name)
+            h_params = h_ent.get("params") if isinstance(h_ent, dict) else None
+            if not isinstance(h_params, dict):
+                continue
+            kept = {k: copy.deepcopy(h_params[k]) for k in keep_keys if k in h_params}
+            if not kept:
+                continue
+            scenes_out = out.setdefault("scenes", {})
+            if not isinstance(scenes_out, dict):
+                scenes_out = {}
+                out["scenes"] = scenes_out
+            p_ent = scenes_out.get(scene_name)
+            if not isinstance(p_ent, dict):
+                p_ent = {}
+                scenes_out[scene_name] = p_ent
+            p_params = p_ent.get("params")
+            if not isinstance(p_params, dict):
+                p_params = {}
+                p_ent["params"] = p_params
+            p_params.update(kept)
+    return out
+
+
 # --------------------------------------------------------------------------- daemon settings
 
 

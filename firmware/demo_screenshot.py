@@ -197,13 +197,29 @@ async def run(ctx):
     else:
         wifi_ok = await net.connect(ctx)
     receiver = ScreenReceiver(cols, rows, ctx.fb, ctx.param("port", UDP_PORT))
+    get_img = getattr(ctx, "get_image", None)
+    last_img_seq = 0
     have_image = False
     dirty = False
     last_idle = ticks_ms() - IDLE_FRAME_MS
     last_present = ticks_ms()
+    rb = cols * 3
     try:
         while True:
             now = ticks_ms()
+            if get_img is not None:
+                img = get_img()
+                if img is not None and img[1] != last_img_seq:
+                    raw, last_img_seq = img
+                    mv = memoryview(raw)
+                    fb = ctx.fb
+                    src = 0
+                    for r in range(rows):
+                        dst = (rows - 1 - r) * rb
+                        fb[dst:dst + rb] = mv[src:src + rb]
+                        src += rb
+                    have_image = True
+                    dirty = True
             got, end = receiver.poll()
             if got:
                 have_image = True

@@ -19,7 +19,8 @@ from .lumitron_client import (
     SUPPORTED_PROTOS, TCP_PORT, UDP_PORT, LumitronClient, LumitronError, LumitronSuspended, Pong, parse_pong,
 )
 from .lumitron_config import (
-    LUMITRON_CONFIG_PATH, ConfigStore, ConfigUnreadable, LumitronFile, PcSettings, load_lumitron_file,
+    LUMITRON_CONFIG_PATH, ConfigStore, ConfigUnreadable, LumitronFile, PcSettings,
+    load_lumitron_file, merge_panel_config,
 )
 from .lumitron_rules import (
     BLANK_SCENE, LOCK_IDLE_PRESENCE, RELEASE_FOR_S, SCREEN_ACTIVE_STATES, Inputs, Intent, LeaseKeeper, PreviewLease,
@@ -120,7 +121,7 @@ class LumitronController(LumitronApiMixin):
         self._away_sent: bool | None = None
         self._hold.clear()
         self._need_resume, self._blank_unsupported = True, False
-        self.caps: dict[str, bool | None] = {"scenes": None, "check_config": None}
+        self.caps: dict[str, bool | None] = {"scenes": None, "check_config": None, "get_config": None}
         self.catalog: list[dict[str, Any]] | None = None
         self._catalog_key: tuple[Any, Any] | None = None
         self.diag = None       # a new session (lost / switched / rebooted panel): read `diag` again
@@ -719,6 +720,19 @@ class LumitronController(LumitronApiMixin):
                     return
                 logger.info("Lumitron config had no scene; keeping the panel's %s", scene)
             return
+        dev = self._device()
+        rec = self.cache.get("pushed", {}).get(dev, {})
+        panel_hash = self.panel.get("config_hash")
+        if (
+            not self._force_push
+            and rec.get("sha") == f.sha
+            and rec.get("hash") is not None
+            and panel_hash is not None
+            and panel_hash != rec.get("hash")
+            and self.caps.get("get_config") is not False
+        ):
+            if await self._pull_panel_config(host, dev, panel_hash, now):
+                return
         held = self.keeper.sent.get("scene")
         if held is not None and self.resolve_now(self.current_inputs()).scene != held[0]:
             if await self._send(host, "release") == LOST:
@@ -758,6 +772,48 @@ class LumitronController(LumitronApiMixin):
         self._hold["scene"] = now + POST_PUSH_HOLD_S
         self._next_poll = min(self._next_poll, now + POST_PUSH_HOLD_S)
         logger.info("Pushed %s to Lumitron %s (hash %s)", self.config_path.name, dev, r.get("hash"))
+
+    async def _pull_panel_config(self, host: str, dev: str, panel_hash: str, now: float) -> bool:
+        """Pull panel-side lumitron.json edits (e.g. from the phone web remote) and merge into local file.
+        Returns True when handled (pulled or deferred), False to fall through to pushing local config."""
+        try:
+            r = await self._tcp_call(lambda: self.client.get_config(host))
+        except (asyncio.CancelledError, LumitronSuspended) as e:
+            if isinstance(e, asyncio.CancelledError):
+                raise
+            return True
+        except (LumitronError, OSError, asyncio.TimeoutError, ValueError) as e:
+            logger.debug("Lumitron get_config failed: %s", e)
+            self._push_after = now + PUSH_RETRY_S
+            return True
+        if not r.get("ok"):
+            err = str(r.get("error") or "")
+            if "unknown cmd" in err:
+                self.caps["get_config"] = False
+                return False  # older firmware without get_config: keep legacy push behavior
+            self._push_after = now + PUSH_RETRY_S
+            return True
+        self.caps["get_config"] = True
+        p_cfg = r.get("config")
+        if not isinstance(p_cfg, dict) or not p_cfg:
+            return False
+        got_hash = r.get("hash") or panel_hash
+        try:
+            async with self._config_lock:
+                cur = self.store.load_writable()
+                merged = merge_panel_config(cur, p_cfg)
+                self.store.write(merged)
+                self.file = load_lumitron_file(self.config_path)
+                self._file_sig = self._signature()
+        except (ConfigUnreadable, OSError, ValueError) as e:
+            self._push_failed(now, f"could not save panel config changes: {e}")
+            return True
+        self.push_error = ""
+        self.cache.setdefault("pushed", {})[dev] = {"sha": self.file.sha, "hash": got_hash}
+        save_state_cache(self.cache, self.state_path)
+        self.panel["config_hash"] = got_hash
+        logger.info("Pulled config changes from Lumitron %s (hash %s)", dev, got_hash)
+        return True
 
     async def _maybe_refresh_catalog(self, host: str, now: float) -> None:
         # scenes_hash: the panel's scene names changed (PROTOCOL.md 4.1); older firmware leaves it out

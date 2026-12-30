@@ -78,6 +78,7 @@ https://tjedwards.github.io/lumitron/
   beta/firmware.json    beta/host.json    beta/fw/<current>/    beta/fw/<previous>/
   index.html style.css lumitron.svg   the getting-started guide (web/), target of docs/guide-qr.png
   p/                    share-code preview (web/p/ without its tests)
+  thumbs/               scene thumbnails (host/src/lumitron_host/lumitron_assets/*.png) for the phone remote
 ```
 - A **beta** tag publishes `beta/` only.
 - A **stable** tag publishes `stable/` *and* `beta/`, so canaries on `X.Y.Z-beta.N` move to `X.Y.Z`.

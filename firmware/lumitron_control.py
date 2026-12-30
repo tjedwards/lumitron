@@ -349,7 +349,12 @@ class Control:
         import scenes
         if (scenes.SCENES.get(req.get("scene")) or {}).get("kind") == "notify":
             raise ValueError("unknown scene")      # hidden scenes start only by their own command
-        err = self.coord.request_scene(req.get("scene"), _lease(req), params)
+        for_s = _lease(req)
+        if for_s is not None and self.coord.phone_override:
+            return {"scene": req.get("scene")}
+        if for_s is None:
+            self.coord.clear_phone_override()
+        err = self.coord.request_scene(req.get("scene"), for_s, params)
         if err:
             raise ValueError(err)
         return {"scene": req.get("scene")}
@@ -365,7 +370,10 @@ class Control:
         if level is not None:
             level = float(level)
             level = 0.0 if level < 0.0 else (1.0 if level > 1.0 else level)
-        err = self.coord.set_dim(level, 0 if fade < 0 else fade, _lease(req), req.get("mode"))
+        for_s = _lease(req)
+        if for_s is not None and self.coord.phone_override:
+            return {"dim": level}
+        err = self.coord.set_dim(level, 0 if fade < 0 else fade, for_s, req.get("mode"))
         if err:
             raise ValueError(err)
         return {"dim": level}
@@ -381,7 +389,10 @@ class Control:
                 err = ov_clock.validate_settings(cfg)
                 if err:
                     raise ValueError(err)
-        if not self.coord.set_overlay(name, req.get("show"), cfg, _lease(req)):
+        for_s = _lease(req)
+        if for_s is not None and self.coord.phone_override:
+            return None
+        if not self.coord.set_overlay(name, req.get("show"), cfg, for_s):
             raise ValueError("overlay not available")
 
     def cmd_preview(self, req):
@@ -403,9 +414,13 @@ class Control:
             power.set_rail("usb", "pc")
         elif name == "resume":
             power.set_rail("main", "pc")
+            self.coord.clear_phone_override()
         elif name == "presence":
             v = req.get("value")
-            self.presence = v[:32] if isinstance(v, str) else None
+            new_p = v[:32] if isinstance(v, str) else None
+            self.presence = new_p
+            if self.coord.phone_override and new_p != self.coord._override_presence:
+                self.coord.clear_phone_override()
         else:
             raise ValueError("unknown event")
         return {"rail": power.rail}
@@ -533,6 +548,7 @@ class Control:
             except OSError:
                 pass
             raise
+        self.coord.clear_phone_override()
         self.coord.apply_pushed_config(obj, path)
         print("[control] new config received (%d bytes)" % n)
         return {"ok": True, "hash": self.coord.config_hash}
@@ -582,6 +598,9 @@ class Control:
                 reply = {"ok": False, "error": "bad token"}
             elif cmd == "scenes":
                 reply = {"ok": True, "scenes": self.scene_list()}
+            elif cmd == "get_config":
+                cfg_doc, h = self.coord.read_config_doc()
+                reply = {"ok": True, "hash": h, "config": cfg_doc}
             elif cmd in ("put_config", "check_config"):
                 n = hdr.get("len")
                 if not isinstance(n, int) or isinstance(n, bool) or n <= 0 or n > MAX_CONFIG_BYTES:

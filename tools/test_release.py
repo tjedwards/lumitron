@@ -237,6 +237,9 @@ class AssembleTests(unittest.TestCase):
             with open(os.path.join(site, ch, "firmware.json"), "rb") as fh:
                 self.assertEqual(om.parse_feed(fh.read(), PUB)["version"], v)
         self.assertEqual(sorted(os.listdir(os.path.join(site, "p"))), sorted(rl.WEB_P_FILES))
+        want_thumbs = sorted(n for n in os.listdir(rl.ASSETS_DIR) if n.endswith(".png"))
+        self.assertEqual(sorted(os.listdir(os.path.join(site, "thumbs"))), want_thumbs)
+        self.assertIn("fire.png", want_thumbs)
         self.assertTrue(os.path.exists(os.path.join(site, ".nojekyll")))
 
     def test_stable_release_moves_canaries(self):
@@ -331,7 +334,7 @@ class AssembleTests(unittest.TestCase):
         os.makedirs(self.e.rel)
         site, published = self.e.assemble()
         self.assertEqual(published, {})
-        self.assertEqual(sorted(os.listdir(site)), [".nojekyll", "index.html", "lumitron.svg", "p", "style.css"])
+        self.assertEqual(sorted(os.listdir(site)), [".nojekyll", "index.html", "lumitron.svg", "p", "style.css", "thumbs"])
         with open(os.path.join(site, "index.html"), encoding="utf-8") as fh:
             self.assertIn("releases/latest", fh.read())   # the guide, not a placeholder
 

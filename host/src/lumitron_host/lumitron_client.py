@@ -212,6 +212,9 @@ class LumitronClient:
     async def push_config(self, host: str, body: bytes, timeout: float = 5.0) -> dict[str, Any]:
         return await self.tcp_command(host, "put_config", body, timeout)
 
+    async def get_config(self, host: str, timeout: float = 5.0) -> dict[str, Any]:
+        return await self.tcp_command(host, "get_config", None, timeout)
+
     async def scenes(self, host: str, timeout: float = 5.0) -> dict[str, Any]:
         return await self.tcp_command(host, "scenes", None, timeout)
 

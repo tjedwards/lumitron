@@ -37,6 +37,7 @@ RUNTIME_MODULES = [
     "scenes.py",
     "ov_clock.py",
     "ov_orient.py",
+    "ov_pin.py",            # 4-digit pairing PIN overlay (small clock font) for phone HTTP remote
     "lumitron_out.py",
     "lumitron_power.py",
     "lumitron_run.py",
@@ -46,6 +47,9 @@ RUNTIME_MODULES = [
     "lumitron_led.py",
     "lumitron_diag.py",     # reset cause + chip temperature (state `boot`, `temp_c`)
     "lumitron_control.py",
+    "lumitron_mdns.py",     # minimal mDNS A-record responder (<hostname>.local)
+    "lumitron_http.py",     # minimal HTTP/1.1 phone remote server (port 80)
+    "lumitron_web_ui.py",   # gzipped spartan phone web UI (loaded on demand & unloaded)
     "lumitron_coord.py",
     "lumitron_mouse.py",
     "lumitron_telemetry.py",
