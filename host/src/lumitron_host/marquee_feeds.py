@@ -10,11 +10,14 @@ unit tests never touch the network.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import html
 import importlib.metadata
 import json
+import locale
 import logging
+import os
 import re
 import threading
 import time
@@ -23,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -38,13 +42,13 @@ ALERTS_MAX_AGE_S = 3600
 NEWS_REFRESH_S = 10 * 60
 NEWS_MAX_AGE_S = 6 * 3600
 ACTIVE_GRACE_S = 10 * 60
-ERROR_RETRY_S = 60.0
+ERROR_RETRY_S = 30.0
 
 WEATHER_TTL_S = 7200
 ALERT_TTL_S = 3600
 NEWS_TTL_S = 21600
 
-MAX_FEED_BYTES = 512 * 1024  # 512 KB streaming cap
+MAX_FEED_BYTES = 4 * 1024 * 1024  # 4 MB streaming cap (full-text RSS/Substack feeds often exceed 512 KB)
 HTTP_TIMEOUT_S = 10.0
 NEWS_MAX_ITEMS = 8
 NEWS_MAX_TOTAL = 12        # cap across several custom feeds
@@ -150,7 +154,15 @@ _TOKEN_RE = re.compile(r"\{([a-z]+)\}")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
 _US_ZIP_RE = re.compile(r"^\d{5}$")
-_UNSAFE_XML_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_UNSAFE_XML_RE = re.compile(rb"<!ENTITY\b|<!DOCTYPE\b[^>\[]*\[", re.IGNORECASE)
+_LINK_TAG_RE = re.compile(rb"<link\b[^>]*>", re.IGNORECASE)
+_ATTR_RE = re.compile(rb"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""")
+_COUNTRY_ALIASES: dict[str, str] = {
+    "UK": "GB",
+    "USA": "US",
+    "U.S.": "US",
+    "U.S.A.": "US",
+}
 
 FetchFunc = Callable[[str, dict[str, str], float, int], bytes]
 
@@ -308,6 +320,25 @@ def is_valid_http_url(url: str) -> bool:
     return parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
 
 
+def _decompress_bounded(data: bytes, encoding: str, max_bytes: int) -> bytes:
+    """Decompress gzip/deflate HTTP payloads while enforcing ``max_bytes``."""
+    enc = (encoding or "").strip().lower()
+    if enc == "gzip" or (not enc and data[:2] == b"\x1f\x8b"):
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif enc == "deflate":
+        decomp = zlib.decompressobj()
+    else:
+        return data
+    out = decomp.decompress(data, max_bytes + 1)
+    if len(out) > max_bytes:
+        raise ValueError(f"response exceeds {max_bytes} byte limit")
+    tail = decomp.flush(max_bytes + 1 - len(out))
+    out += tail
+    if len(out) > max_bytes:
+        raise ValueError(f"response exceeds {max_bytes} byte limit")
+    return out
+
+
 def default_http_fetch(
     url: str,
     headers: dict[str, str] | None = None,
@@ -317,11 +348,16 @@ def default_http_fetch(
     """Streaming HTTP(S) GET capped at ``max_bytes`` bytes with ``timeout_s`` timeout."""
     if not is_valid_http_url(url):
         raise ValueError(f"unsupported URL scheme: {url!r}")
-    req_headers = {"User-Agent": DEFAULT_USER_AGENT}
+    req_headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
+    }
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers, method="GET")
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        encoding = resp.headers.get("Content-Encoding", "") if getattr(resp, "headers", None) else ""
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -332,7 +368,22 @@ def default_http_fetch(
             if total > max_bytes:
                 raise ValueError(f"response exceeds {max_bytes} byte limit")
             chunks.append(chunk)
-    return b"".join(chunks)
+    raw = b"".join(chunks)
+    if encoding or raw[:2] == b"\x1f\x8b":
+        try:
+            raw = _decompress_bounded(raw, encoding, max_bytes)
+        except zlib.error:
+            if encoding == "deflate":
+                raw = _decompress_bounded(raw, "", max_bytes)
+            else:
+                # Fallback to stdlib gzip if headers had odd trailers
+                if encoding.strip().lower() == "gzip" or raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+                    if len(raw) > max_bytes:
+                        raise ValueError(f"response exceeds {max_bytes} byte limit")
+                else:
+                    raise
+    return raw
 
 
 def _fetch_json(http_fetch: FetchFunc, url: str, headers: dict[str, str] | None = None) -> Any:
@@ -409,17 +460,100 @@ def parse_zippopotam(data: Any, zip_code: str) -> ResolvedLocation | None:
     )
 
 
-def resolve_location(query: str, http_fetch: FetchFunc = default_http_fetch) -> ResolvedLocation:
+def _match_geocode_hint(results: list[Any], hint: str) -> dict[str, Any] | None:
+    h = hint.strip().upper()
+    if not h:
+        return None
+    h_cc = _COUNTRY_ALIASES.get(h, h)
+    hl = hint.strip().lower()
+    for r in results:
+        if not isinstance(r, dict):
+            continue
+        cc = str(r.get("country_code") or "").strip().upper()
+        country = str(r.get("country") or "").strip().lower()
+        admin1 = str(r.get("admin1") or "").strip().lower()
+        if h_cc == cc or hl == country or hl == admin1 or (len(hl) >= 3 and (hl in admin1 or hl in country)):
+            return r
+    return None
+
+
+def _local_country_code() -> str:
+    """Best-effort 2-letter ISO country code from the host locale or timezone (e.g. ``'US'``)."""
+    candidates: list[str] = []
+    try:
+        loc_name = locale.getlocale()[0]
+        if loc_name:
+            candidates.append(loc_name)
+    except Exception:
+        pass
+    for env_key in ("LC_ALL", "LC_CTYPE", "LANG"):
+        val = os.environ.get(env_key)
+        if val:
+            candidates.append(val)
+    for raw in candidates:
+        base = raw.split(".", 1)[0].split("@", 1)[0]
+        if "_" in base:
+            cc = base.rsplit("_", 1)[1].strip().upper()
+            if len(cc) == 2 and cc.isalpha():
+                return cc
+    try:
+        tz = os.path.realpath("/etc/localtime")
+        if "/America/" in tz:
+            return "US"
+    except OSError:
+        pass
+    return ""
+
+
+def _pick_postal_result(results: list[Any], prefer_cc: str) -> dict[str, Any] | None:
+    if prefer_cc:
+        for r in results:
+            if isinstance(r, dict) and str(r.get("country_code") or "").strip().upper() == prefer_cc:
+                return r
+    return results[0] if results and isinstance(results[0], dict) else None
+
+
+def resolve_location(
+    query: str,
+    http_fetch: FetchFunc = default_http_fetch,
+    *,
+    prefer_country: str | None = None,
+) -> ResolvedLocation:
     q = str(query or "").strip()
     if not q:
         raise ValueError("location is empty")
+    is_postal5 = bool(_US_ZIP_RE.match(q))
     encoded = urllib.parse.quote(q, safe="")
-    geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count=1&format=json"
+    count = 10 if is_postal5 else 1
+    geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count={count}&format=json"
     data = _fetch_json(http_fetch, geo_url)
-    loc = parse_open_meteo_geocode(data, q)
-    if loc is not None:
-        return loc
-    if _US_ZIP_RE.match(q):
+    if is_postal5 and isinstance(data, dict) and isinstance(data.get("results"), list) and data["results"]:
+        pref = (prefer_country if prefer_country is not None else _local_country_code()).strip().upper()
+        picked = _pick_postal_result(data["results"], pref)
+        if picked is not None:
+            loc = parse_open_meteo_geocode({"results": [picked]}, q)
+            if loc is not None:
+                return loc
+    else:
+        loc = parse_open_meteo_geocode(data, q)
+        if loc is not None:
+            return loc
+    if "," in q:
+        parts = [p.strip() for p in q.split(",") if p.strip()]
+        if len(parts) >= 2:
+            city_enc = urllib.parse.quote(parts[0], safe="")
+            city_url = f"https://geocoding-api.open-meteo.com/v1/search?name={city_enc}&count=10&format=json"
+            cdata = _fetch_json(http_fetch, city_url)
+            results = cdata.get("results") if isinstance(cdata, dict) else None
+            if isinstance(results, list) and results:
+                picked = _match_geocode_hint(results, parts[1])
+                if picked is None and len(parts) >= 3:
+                    picked = _match_geocode_hint(results, parts[2])
+                if picked is not None:
+                    loc = parse_open_meteo_geocode({"results": [picked]}, q)
+                    if loc is not None:
+                        return loc
+    if is_postal5:
         zip_url = f"https://api.zippopotam.us/us/{q}"
         zdata = _fetch_json(http_fetch, zip_url)
         loc = parse_zippopotam(zdata, q)
@@ -569,6 +703,36 @@ def _clean_headline(raw: str) -> str:
     return fold_ascii(text)
 
 
+def _elem_text(elem: ET.Element) -> str:
+    return "".join(elem.itertext()).strip()
+
+
+def _strip_xml_preamble(raw_xml: bytes) -> bytes:
+    data = raw_xml
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return data.lstrip()
+
+
+def _discover_feed_url(raw_html: bytes, base_url: str) -> str | None:
+    """Find an RSS/Atom ``<link rel="alternate">`` URL inside an HTML page."""
+    head = raw_html[:65536]
+    for m in _LINK_TAG_RE.finditer(head):
+        attrs: dict[str, str] = {}
+        for am in _ATTR_RE.finditer(m.group(0)):
+            key = am.group(1).decode("ascii", "ignore").lower()
+            val_b = am.group(2) if am.group(2) is not None else (am.group(3) if am.group(3) is not None else am.group(4))
+            attrs[key] = html.unescape((val_b or b"").decode("utf-8", "ignore")).strip()
+        rel = attrs.get("rel", "").lower().split()
+        ftype = attrs.get("type", "").lower().split(";", 1)[0].strip()
+        href = attrs.get("href", "")
+        if "alternate" in rel and ftype in ("application/rss+xml", "application/atom+xml", "application/xml", "text/xml") and href:
+            resolved = urllib.parse.urljoin(base_url, href)
+            if is_valid_http_url(resolved):
+                return resolved
+    return None
+
+
 def parse_rss_or_atom(
     raw_xml: bytes,
     *,
@@ -584,7 +748,10 @@ def parse_rss_or_atom(
     if _UNSAFE_XML_RE.search(raw_xml):
         raise ValueError("feed rejected: DOCTYPE/ENTITY declarations are not allowed")
 
-    root = ET.fromstring(raw_xml)
+    cleaned = _strip_xml_preamble(raw_xml)
+    if not cleaned:
+        raise ValueError("empty feed")
+    root = ET.fromstring(cleaned)
     titles: list[str] = []
     root_tag = _local_tag(root.tag)
 
@@ -592,16 +759,20 @@ def parse_rss_or_atom(
         for elem in root.iter():
             if _local_tag(elem.tag) == "item":
                 for child in elem:
-                    if _local_tag(child.tag) == "title" and child.text:
-                        titles.append(child.text)
-                        break
+                    if _local_tag(child.tag) == "title":
+                        txt = _elem_text(child)
+                        if txt:
+                            titles.append(txt)
+                            break
     elif root_tag == "feed":
         for child in root:
             if _local_tag(child.tag) == "entry":
                 for sub in child:
-                    if _local_tag(sub.tag) == "title" and sub.text:
-                        titles.append(sub.text)
-                        break
+                    if _local_tag(sub.tag) == "title":
+                        txt = _elem_text(sub)
+                        if txt:
+                            titles.append(txt)
+                            break
     else:
         raise ValueError(f"unsupported feed format: {root_tag}")
 
@@ -670,6 +841,9 @@ def split_feed_urls(feed_url: str) -> list[str]:
     """The Feed URL field -> up to MAX_CUSTOM_FEEDS distinct URLs (space or ``|`` separated)."""
     out: list[str] = []
     for u in _FEED_SPLIT_RE.split(str(feed_url or "").strip()):
+        u = u.strip("<>\"',;")
+        if u.lower().startswith("feed://"):
+            u = "https://" + u[7:]
         if u and u not in out:
             out.append(u)
     return out[:MAX_CUSTOM_FEEDS]
@@ -679,14 +853,16 @@ def feed_label(raw_xml: bytes, url: str) -> str:
     """Short source label for a custom feed: its channel/feed title, else the site name from the URL."""
     title = ""
     try:
-        root = ET.fromstring(raw_xml)
+        root = ET.fromstring(_strip_xml_preamble(raw_xml))
         node = root.find("channel") if _local_tag(root.tag) in ("rss", "rdf") else root
         if node is None:  # RSS 1.0 (rdf) keeps channel in a namespace
             node = next((e for e in root if _local_tag(e.tag) == "channel"), root)
         for child in node:
-            if _local_tag(child.tag) == "title" and child.text:
-                title = _clean_headline(child.text)
-                break
+            if _local_tag(child.tag) == "title":
+                txt = _elem_text(child)
+                if txt:
+                    title = _clean_headline(txt)
+                    break
     except ET.ParseError:
         pass
     if title:
@@ -746,8 +922,18 @@ def fetch_news(
         for url in urls:
             try:
                 raw = http_fetch(url, {}, HTTP_TIMEOUT_S, MAX_FEED_BYTES)
-                label = feed_label(raw, url) if len(urls) > 1 else ""
-                per_feed.append(parse_rss_or_atom(raw, prefix=label))
+                try:
+                    label = feed_label(raw, url) if len(urls) > 1 else ""
+                    per_feed.append(parse_rss_or_atom(raw, prefix=label))
+                except (ET.ParseError, ValueError) as parse_err:
+                    # If the user pasted a website URL instead of its RSS XML, follow <link rel="alternate">.
+                    alt_url = _discover_feed_url(raw, url)
+                    if alt_url and alt_url != url:
+                        raw2 = http_fetch(alt_url, {}, HTTP_TIMEOUT_S, MAX_FEED_BYTES)
+                        label2 = feed_label(raw2, alt_url) if len(urls) > 1 else ""
+                        per_feed.append(parse_rss_or_atom(raw2, prefix=label2))
+                    else:
+                        raise parse_err
             except Exception as e:
                 errors.append(f"{urllib.parse.urlsplit(url).hostname or url}: {e}")
         if not per_feed:
@@ -1045,14 +1231,22 @@ class MarqueeFeedManager:
                         if self._weather_query == location_q:
                             self._location = loc
                             self._loc_attempt_at = t
+                            self._loc_error = ""
                     need_news = True
                 except Exception as e:
+                    err = str(e)
                     with self._lock:
                         self._loc_attempt_at = t
-                        self._loc_error = str(e)
+                        self._loc_error = err
+                        self._news_attempt_at = t
+                        self._news_error = err
             elif not location_q:
                 with self._lock:
                     self._news_error = "local news needs a location"
+            else:
+                with self._lock:
+                    if self._loc_error:
+                        self._news_error = self._loc_error
 
         if need_news:
             sig = self._news_key(news_src, feed_url, location_q)

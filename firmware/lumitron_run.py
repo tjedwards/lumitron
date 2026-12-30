@@ -208,7 +208,9 @@ class Ctx:
         if self.virtual_clock or not pace:
             await sleep_ms(0)
         else:
-            await pace_until(ticks_add(self._frame_start, self.frame_ms))
+            ov_ms = out.overlay_frame_ms()
+            step_ms = ov_ms if (ov_ms is not None and ov_ms < self.frame_ms) else self.frame_ms
+            await pace_until(ticks_add(self._frame_start, step_ms))
         self._frame_start = ticks_ms()
         self._cpu_t0 = ticks_us()
 
@@ -232,7 +234,10 @@ class Ctx:
                 break
             await self.present(raw)
             left = ticks_diff(end, ticks_ms())
-            extra = (HOLD_STEP_MS if left > HOLD_STEP_MS else left) - self.frame_ms
+            ov_ms = self.out.overlay_frame_ms()
+            cadence = ov_ms if (ov_ms is not None and ov_ms < HOLD_STEP_MS) else HOLD_STEP_MS
+            step_ms = ov_ms if (ov_ms is not None and ov_ms < self.frame_ms) else self.frame_ms
+            extra = (cadence if left > cadence else left) - step_ms
             if extra > 0:
                 await sleep_ms(extra)
             # the hold's sleep is not scene work: restart the pacing / CPU clocks

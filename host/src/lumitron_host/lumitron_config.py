@@ -31,8 +31,11 @@ from .lumitron_rules import LOCK_ACTIONS
 LUMITRON_CONFIG_PATH = CONFIG_DIR / "lumitron.json"
 MAX_CONFIG_BYTES = 16384  # the panel refuses bigger pushes
 REMOVED_PANEL_KEYS = ("playlist", "shuffle", "schedule", "brightness_curve", "usb_scene", "dim", "dim_cap")
-# Scene params consumed only by the PC companion (never pushed to the panel, for privacy / size).
+# Scene / overlay params consumed only by the PC companion (never pushed to the panel, for privacy / size).
 HOST_ONLY_SCENE_PARAMS: dict[str, tuple[str, ...]] = {
+    "marquee": ("feed_url", "location"),
+}
+HOST_ONLY_OVERLAY_PARAMS: dict[str, tuple[str, ...]] = {
     "marquee": ("feed_url", "location"),
 }
 
@@ -108,33 +111,60 @@ def _panel_json(panel: dict[str, Any]) -> bytes:
     return json.dumps(panel, separators=(",", ":")).encode("utf-8")
 
 
+def _strip_overlay_host_keys(ov_map: Any) -> dict[str, Any] | None:
+    if not isinstance(ov_map, dict):
+        return None
+    changed: dict[str, Any] | None = None
+    for ov_name, strip_keys in HOST_ONLY_OVERLAY_PARAMS.items():
+        val = ov_map.get(ov_name)
+        if isinstance(val, dict) and any(k in val for k in strip_keys):
+            if changed is None:
+                changed = dict(ov_map)
+            # Keep an empty dict ({}) so the overlay stays enabled with defaults on the panel.
+            changed[ov_name] = {k: v for k, v in val.items() if k not in strip_keys}
+    return changed
+
+
 def compile_panel_config(obj: dict[str, Any]) -> dict[str, Any]:
     """lumitron.json object -> the panel config to push (see the module docstring)."""
     out = {k: v for k, v in obj.items() if k not in ("pc", "version") and k not in REMOVED_PANEL_KEYS}
+    sel = out.get("selection")
+    if isinstance(sel, dict):
+        stripped_ov = _strip_overlay_host_keys(sel.get("overlays"))
+        if stripped_ov is not None:
+            out["selection"] = {**sel, "overlays": stripped_ov}
+    stripped_top_ov = _strip_overlay_host_keys(out.get("overlays"))
+    if stripped_top_ov is not None:
+        out["overlays"] = stripped_top_ov
     scenes = out.get("scenes")
     if isinstance(scenes, dict):
         new_scenes: dict[str, Any] | None = None
-        for scene_name, strip_keys in HOST_ONLY_SCENE_PARAMS.items():
-            entry = scenes.get(scene_name)
+        for scene_name, entry in scenes.items():
             if not isinstance(entry, dict):
                 continue
+            new_entry: dict[str, Any] | None = None
+            strip_keys = HOST_ONLY_SCENE_PARAMS.get(scene_name)
             params = entry.get("params")
-            if not isinstance(params, dict):
-                continue
-            if not any(k in params for k in strip_keys):
-                continue
-            if new_scenes is None:
-                new_scenes = dict(scenes)
-            new_entry = dict(entry)
-            new_params = {k: v for k, v in params.items() if k not in strip_keys}
-            if new_params:
-                new_entry["params"] = new_params
-            else:
-                new_entry.pop("params", None)
-            if new_entry:
-                new_scenes[scene_name] = new_entry
-            else:
-                new_scenes.pop(scene_name, None)
+            if strip_keys and isinstance(params, dict) and any(k in params for k in strip_keys):
+                new_entry = dict(entry)
+                new_params = {k: v for k, v in params.items() if k not in strip_keys}
+                if new_params:
+                    new_entry["params"] = new_params
+                else:
+                    new_entry.pop("params", None)
+            for ov_name, ov_strip in HOST_ONLY_OVERLAY_PARAMS.items():
+                ov_val = (new_entry if new_entry is not None else entry).get(ov_name)
+                if isinstance(ov_val, dict) and any(k in ov_val for k in ov_strip):
+                    if new_entry is None:
+                        new_entry = dict(entry)
+                    new_entry[ov_name] = {k: v for k, v in ov_val.items() if k not in ov_strip}
+            if new_entry is not None:
+                if new_scenes is None:
+                    new_scenes = dict(scenes)
+                if new_entry:
+                    new_scenes[scene_name] = new_entry
+                else:
+                    new_scenes.pop(scene_name, None)
         if new_scenes is not None:
             if new_scenes:
                 out["scenes"] = new_scenes
@@ -150,12 +180,20 @@ def panel_body(obj: dict[str, Any]) -> bytes:
     return _panel_json(compile_panel_config(obj))
 
 
+def _preserve_missing_host_keys(dst: dict[str, Any], kept: dict[str, Any]) -> None:
+    """Keep host-only values stripped from the panel unless the phone explicitly set a non-empty value."""
+    for k, v in kept.items():
+        pv = dst.get(k)
+        if not (isinstance(pv, str) and pv.strip()):
+            dst[k] = v
+
+
 def merge_panel_config(host_doc: dict[str, Any], panel_doc: dict[str, Any]) -> dict[str, Any]:
     """Merge a panel-side lumitron.json (pulled via TCP `get_config`) into `host_doc`.
 
     Panel keys win (so edits made from the phone web remote are adopted), while host-only keys
     (`pc`, `version`, and privacy-stripped `HOST_ONLY_SCENE_PARAMS` like marquee location/feed_url)
-    are preserved from `host_doc`.
+    are preserved from `host_doc` unless the panel carries a non-empty phone edit.
     """
     out = {
         k: copy.deepcopy(v)
@@ -167,6 +205,20 @@ def merge_panel_config(host_doc: dict[str, Any], panel_doc: dict[str, Any]) -> d
     for host_key in ("pc", "version"):
         if host_key in host_doc:
             out[host_key] = copy.deepcopy(host_doc[host_key])
+    host_sel = host_doc.get("selection")
+    host_ovs = host_sel.get("overlays") if isinstance(host_sel, dict) else None
+    if isinstance(host_ovs, dict):
+        for ov_name, keep_keys in HOST_ONLY_OVERLAY_PARAMS.items():
+            h_ov = host_ovs.get(ov_name)
+            if not isinstance(h_ov, dict):
+                continue
+            kept = {k: copy.deepcopy(h_ov[k]) for k in keep_keys if k in h_ov}
+            if not kept:
+                continue
+            out_sel = out.get("selection")
+            out_ovs = out_sel.get("overlays") if isinstance(out_sel, dict) else None
+            if isinstance(out_ovs, dict) and isinstance(out_ovs.get(ov_name), dict):
+                _preserve_missing_host_keys(out_ovs[ov_name], kept)
     host_scenes = host_doc.get("scenes")
     if isinstance(host_scenes, dict):
         for scene_name, keep_keys in HOST_ONLY_SCENE_PARAMS.items():
@@ -189,7 +241,21 @@ def merge_panel_config(host_doc: dict[str, Any], panel_doc: dict[str, Any]) -> d
             if not isinstance(p_params, dict):
                 p_params = {}
                 p_ent["params"] = p_params
-            p_params.update(kept)
+            _preserve_missing_host_keys(p_params, kept)
+        for scene_name, h_ent in host_scenes.items():
+            if not isinstance(h_ent, dict):
+                continue
+            for ov_name, keep_keys in HOST_ONLY_OVERLAY_PARAMS.items():
+                h_ov = h_ent.get(ov_name)
+                if not isinstance(h_ov, dict):
+                    continue
+                kept = {k: copy.deepcopy(h_ov[k]) for k in keep_keys if k in h_ov}
+                if not kept:
+                    continue
+                out_scenes = out.get("scenes")
+                out_ent = out_scenes.get(scene_name) if isinstance(out_scenes, dict) else None
+                if isinstance(out_ent, dict) and isinstance(out_ent.get(ov_name), dict):
+                    _preserve_missing_host_keys(out_ent[ov_name], kept)
     return out
 
 
@@ -341,10 +407,11 @@ def validate_settings_part(obj: dict[str, Any], strict: bool = False) -> list[di
 
     unit = (_unit, _UNIT_MSG)
     section("brightness", {"standard": unit, "hdr": unit}, 'must be {"standard": 0..1, "hdr": 0..1}')
-    scenes = _section(errs, obj, "scenes", "scenes", "must be an object of scene name -> {brightness, hdr, clock, params}")
+    scenes = _section(errs, obj, "scenes", "scenes", "must be an object of scene name -> {brightness, hdr, clock, marquee, params}")
     override: _Rules = {k: (lambda v: v is None or _unit(v), "must be a number 0..1 or null (global)")
                         for k in ("brightness", "hdr")}
     override["clock"] = (lambda v: v is None or isinstance(v, dict), "must be clock options or null (global)")
+    override["marquee"] = (lambda v: v is None or isinstance(v, dict), "must be marquee options or null (global)")
     override["params"] = (lambda v: v is None or isinstance(v, dict), "must be an object of scene params or null")
     for name, v in (scenes or {}).items():
         where = f"scenes.{name}"
@@ -355,6 +422,8 @@ def validate_settings_part(obj: dict[str, Any], strict: bool = False) -> list[di
                 section(where, override, "", v)
                 if isinstance(v.get("clock"), dict):  # replaces the global clock options there
                     errs += validate_clock(v["clock"], f"{where}.clock", strict)
+                if isinstance(v.get("marquee"), dict):  # replaces the global marquee options there
+                    errs += validate_marquee(v["marquee"], f"{where}.marquee", strict)
                 if isinstance(v.get("params"), dict):
                     for pk, pv in v["params"].items():
                         if not isinstance(pk, str) or not pk:
@@ -362,7 +431,7 @@ def validate_settings_part(obj: dict[str, Any], strict: bool = False) -> list[di
                         elif not _scene_param_val(pv):
                             errs.append(_err(f"{where}.params.{pk}", "must be a bool, number, string, [r,g,b] or null"))
             else:
-                errs.append(_err(where, 'must be {"brightness": 0..1|null, "hdr": 0..1|null, "clock": {...}|null, "params": {...}|null}'))
+                errs.append(_err(where, 'must be {"brightness": 0..1|null, "hdr": 0..1|null, "clock": {...}|null, "marquee": {...}|null, "params": {...}|null}'))
     section("orientation", {k: (lambda v: isinstance(v, bool), "must be true or false")
                             for k in ("invert_x", "invert_y")},
             'must be {"invert_x": bool, "invert_y": bool}')
@@ -400,9 +469,25 @@ CLOCK_ENUMS: dict[str, tuple[str, ...]] = {
 }
 CLOCK_COLORS = ("hours", "minutes", "seconds", "sep")
 # box_pct (how much of the scene shows through) is the legacy form of opacity (= 100 - box_pct)
-CLOCK_KEYS = (*CLOCK_ENUMS, "offset", "colors", "opacity", "box_pct", "period_s", "show_s", "brightness")
+CLOCK_KEYS = (*CLOCK_ENUMS, "offset", "offsets", "colors", "opacity", "box_pct", "period_s", "show_s", "brightness")
 CLOCK_MAX_BRIGHTNESS = 0.98
 CLOCK_OFFSET_MAX = 64  # matches firmware/ov_clock.py (-64..64); QML UI nudge stays -10..10
+
+
+def _validate_offsets(offsets: Any, where: str, max_keys: int, max_key_len: int) -> list[dict[str, Any]]:
+    if not isinstance(offsets, dict):
+        return [_err(where, "must be an object")]
+    if len(offsets) > max_keys:
+        return [_err(where, f"must have at most {max_keys} mode offsets")]
+    errs: list[dict[str, Any]] = []
+    for k, v in offsets.items():
+        if not isinstance(k, str) or not k or len(k) > max_key_len:
+            errs.append(_err(where, f"keys must be non-empty strings <= {max_key_len} chars"))
+        elif not (isinstance(v, list) and len(v) == 2
+                  and all(_int_in(x, -CLOCK_OFFSET_MAX, CLOCK_OFFSET_MAX) for x in v)):
+            errs.append(_err(_at(where, k),
+                             f"must be [dx, dy], integers {-CLOCK_OFFSET_MAX}..{CLOCK_OFFSET_MAX}"))
+    return errs
 
 
 def validate_clock(clock: Any, where: str = "clock", strict: bool = False) -> list[dict[str, Any]]:
@@ -419,6 +504,8 @@ def validate_clock(clock: Any, where: str = "clock", strict: bool = False) -> li
                                                                          for x in v),
                    f"must be [dx, dy], integers {-CLOCK_OFFSET_MAX}..{CLOCK_OFFSET_MAX}"),
     }, where)
+    if "offsets" in clock:
+        errs += _validate_offsets(clock["offsets"], f"{where}.offsets", 32, 32)
     if "colors" in clock:
         cols = clock["colors"]
         if not isinstance(cols, dict):
@@ -470,15 +557,97 @@ def apply_clock_patch(current: dict[str, Any], patch: Any) -> tuple[dict[str, An
     keep = {k: v for k, v in patch.items() if v is not None}  # nulls drop keys: validate the rest
     if isinstance(keep.get("colors"), dict):
         keep["colors"] = {c: v for c, v in keep["colors"].items() if v is not None}
+    if isinstance(keep.get("offsets"), dict):
+        keep["offsets"] = {mk: v for mk, v in keep["offsets"].items() if v is not None}
     errs = validate_clock(keep, "clock", strict=True)
     if errs:
         return current, errs
     new = copy.deepcopy(current)
     colors = patch.get("colors")
-    _patch_keys(new, {k: v for k, v in patch.items() if not (k == "colors" and isinstance(v, dict))})
+    offsets = patch.get("offsets")
+    _patch_keys(new, {k: v for k, v in patch.items() if not (k in ("colors", "offsets") and isinstance(v, dict))})
     if isinstance(colors, dict):
         _set_or_drop(new, "colors", _patch_keys(new.get("colors"), colors, list))
+    if isinstance(offsets, dict):
+        _set_or_drop(new, "offsets", _patch_keys(new.get("offsets"), offsets, list))
     return new, validate_clock(new, "clock")
+
+
+MARQUEE_ENUMS: dict[str, tuple[str, ...]] = {
+    "units": ("auto", "f", "c"),
+    "style": ("ticker", "cards", "departure", "stacked", "drum", "wave", "diagonal"),
+    "anchor": ("top", "middle", "bottom"),
+    "align": ("left", "center", "right"),
+    "orientation": ("upright", "left", "right"),
+    "font": ("auto", "tiny", "classic", "bold", "tall", "big"),
+    "theme": ("amber", "broadway", "neon", "matrix", "ice", "sunset", "rainbow", "vaporwave", "custom"),
+    "blocking": ("none", "box", "shadow"),
+    "behavior": ("always", "periodic"),
+}
+MARQUEE_TEXT_MAX: dict[str, int] = {
+    "message": 200,
+    "location": 40,
+    "feed_url": 400,
+    "news": 32,
+}
+MARQUEE_BOOLS = ("show_time", "clock_24h", "weather", "smooth", "card_pan")
+MARQUEE_KEYS = (
+    *MARQUEE_ENUMS, *MARQUEE_TEXT_MAX, *MARQUEE_BOOLS,
+    "offset", "offsets", "wave_amp", "diag_angle", "drum_mag", "card_step",
+    "color", "opacity", "brightness", "speed", "hold", "period_s", "show_s", "fade_ms",
+)
+
+
+def validate_marquee(marquee: Any, where: str = "marquee", strict: bool = False) -> list[dict[str, Any]]:
+    """The marquee overlay options. ``strict`` (the PUT API) refuses unknown keys."""
+    if not isinstance(marquee, dict):
+        return [_err(where, "must be an object")]
+    errs = _unknown(marquee, MARQUEE_KEYS, where) if strict else []
+    errs += _check(marquee, {
+        **{k: ((lambda v, a=allowed: v in a), f"must be one of {', '.join(allowed)}")
+           for k, allowed in MARQUEE_ENUMS.items()},
+        **{k: ((lambda v, m=mx: isinstance(v, str) and len(v) <= m), f"must be a string of at most {mx} characters")
+           for k, mx in MARQUEE_TEXT_MAX.items()},
+        **{k: (lambda v: isinstance(v, bool), "must be true or false") for k in MARQUEE_BOOLS},
+        "offset": (lambda v: isinstance(v, list) and len(v) == 2 and all(_int_in(x, -CLOCK_OFFSET_MAX, CLOCK_OFFSET_MAX)
+                                                                         for x in v),
+                   f"must be [dx, dy], integers {-CLOCK_OFFSET_MAX}..{CLOCK_OFFSET_MAX}"),
+        "wave_amp": (lambda v: _num(v) and 1 <= v <= 5, "must be a number 1..5"),
+        "diag_angle": (lambda v: _num(v) and -45 <= v <= 45, "must be a number -45..45"),
+        "drum_mag": (lambda v: _num(v) and 1.0 <= v <= 3.5, "must be a number 1.0..3.5"),
+        "card_step": (lambda v: _num(v) and 25 <= v <= 100, "must be a number 25..100"),
+        "color": (_color, "must be [r, g, b], 0..255"),
+        "opacity": (lambda v: _num(v) and 0 <= v <= 100, "must be a number 0..100"),
+        "brightness": (lambda v: _num(v) and 0 <= v <= CLOCK_MAX_BRIGHTNESS,
+                       f"must be a number 0..{CLOCK_MAX_BRIGHTNESS}"),
+        "speed": (lambda v: _num(v) and 0.25 <= v <= 3.0, "must be a number 0.25..3.0"),
+        "hold": (lambda v: _num(v) and 0.0 <= v <= 10.0, "must be a number 0..10"),
+        "period_s": (lambda v: _num(v) and 1 <= v <= 86400, "must be a number 1..86400"),
+        "show_s": (lambda v: _num(v) and 0 <= v <= 86400, "must be a number 0..86400"),
+        "fade_ms": (lambda v: _num(v) and 1 <= v <= 60000, "must be a number 1..60000"),
+    }, where)
+    if "offsets" in marquee:
+        errs += _validate_offsets(marquee["offsets"], f"{where}.offsets", 48, 48)
+    return errs
+
+
+def apply_marquee_patch(current: dict[str, Any], patch: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Merge a partial marquee patch into stored marquee overlay options; ``offsets`` merges per key,
+    ``null`` drops a key."""
+    if not isinstance(patch, dict) or not patch:
+        return current, [_err("", "send a JSON object with at least one marquee option")]
+    keep = {k: v for k, v in patch.items() if v is not None}
+    if isinstance(keep.get("offsets"), dict):
+        keep["offsets"] = {mk: v for mk, v in keep["offsets"].items() if v is not None}
+    errs = validate_marquee(keep, "marquee", strict=True)
+    if errs:
+        return current, errs
+    new = copy.deepcopy(current)
+    offsets = patch.get("offsets")
+    _patch_keys(new, {k: v for k, v in patch.items() if not (k == "offsets" and isinstance(v, dict))})
+    if isinstance(offsets, dict):
+        _set_or_drop(new, "offsets", _patch_keys(new.get("offsets"), offsets, list))
+    return new, validate_marquee(new, "marquee")
 
 
 def validate_panel_part(obj: dict[str, Any]) -> list[dict[str, Any]]:
@@ -496,6 +665,9 @@ def validate_panel_part(obj: dict[str, Any]) -> list[dict[str, Any]]:
         clock = (overlays or {}).get("clock")
         if clock is not None and clock is not False:
             errs += validate_clock(clock, "selection.overlays.clock")
+        marquee = (overlays or {}).get("marquee")
+        if marquee is not None and marquee is not False:
+            errs += validate_marquee(marquee, "selection.overlays.marquee")
     return errs + validate_settings_part(obj)
 
 
@@ -558,6 +730,8 @@ def settings_view(obj: dict[str, Any]) -> dict[str, Any]:
         if isinstance(name, str) and name and isinstance(v, dict):
             d["scenes"][name] = {k: (float(v[k]) if _unit(v.get(k)) else None) for k in ("brightness", "hdr")}
             d["scenes"][name]["clock"] = copy.deepcopy(v["clock"]) if isinstance(v.get("clock"), dict) else None
+            if isinstance(v.get("marquee"), dict):
+                d["scenes"][name]["marquee"] = copy.deepcopy(v["marquee"])
             if isinstance(v.get("params"), dict) and v["params"]:
                 d["scenes"][name]["params"] = copy.deepcopy(v["params"])
     o = sec("orientation")

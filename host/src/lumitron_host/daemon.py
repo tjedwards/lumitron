@@ -542,8 +542,18 @@ class LGC6Daemon:
         if lum is None:
             return {}
         settings = lum.file.settings if isinstance(lum.file.settings, dict) else {}
-        scenes = settings.get("scenes")
-        entry = scenes.get("marquee") if isinstance(scenes, dict) else None
+        scenes = settings.get("scenes") if isinstance(settings.get("scenes"), dict) else {}
+        # Prefer per-scene marquee overlay options, then global marquee overlay options,
+        # falling back to legacy scenes.marquee.params.
+        active = lum.active_scene() if hasattr(lum, "active_scene") else None
+        if isinstance(active, str) and active:
+            sc_ent = scenes.get(active)
+            if isinstance(sc_ent, dict) and isinstance(sc_ent.get("marquee"), dict):
+                return dict(sc_ent["marquee"])
+        sel_ov = getattr(lum.file, "selection_overlays", None)
+        if isinstance(sel_ov, dict) and isinstance(sel_ov.get("marquee"), dict):
+            return dict(sel_ov["marquee"])
+        entry = scenes.get("marquee")
         params = entry.get("params") if isinstance(entry, dict) else None
         return dict(params) if isinstance(params, dict) else {}
 
@@ -1840,7 +1850,7 @@ class LGC6Daemon:
             "/lumitron/dim": ("POST", "DELETE"), "/lumitron/ui": ("POST",), "/lumitron/state": ("GET",),
             "/lumitron/health": ("GET",), "/lumitron/phone-qr": ("GET",),
             "/lumitron/settings": ("PUT",), "/lumitron/orientation-preview": ("POST",),
-            "/lumitron/overlay/clock": ("PUT",), "/lumitron/share": ("POST",),
+            "/lumitron/overlay/clock": ("PUT",), "/lumitron/overlay/marquee": ("PUT",), "/lumitron/share": ("POST",),
             "/lumitron/update": ("GET", "POST"),
             "/lumitron/recent": ("GET", "DELETE"), "/lumitron/recent/grab": ("POST",),
             "/lumitron/images/open": ("POST",), "/lumitron/images/save": ("POST",),
@@ -1891,6 +1901,12 @@ class LGC6Daemon:
                 return code, body
             if path == "/lumitron/overlay/clock":
                 return await b.clock_put(data)
+            if path == "/lumitron/overlay/marquee":
+                code, body = await b.marquee_put(data)
+                if code == 200 and getattr(self, "marquee_link_sender", None) is not None:
+                    self.marquee_link_sender.notify()
+                    body = {**body, "marquee": self.marquee_link_sender.get_state()}
+                return code, body
             if path == "/lumitron/share":  # a share code (protocol/SHARECODE.md) -> show_picture
                 from .share_cmd import http_share
 
@@ -1977,7 +1993,11 @@ class LGC6Daemon:
                     overlay, show = data.get("overlay"), data.get("show")
                     if not isinstance(overlay, str) or not overlay or not isinstance(show, bool):
                         return 400, {"error": "POST {\"overlay\": name, \"show\": bool}"}
-                    return 200, await b.select_overlay(overlay, show)
+                    res_st = await b.select_overlay(overlay, show)
+                    if overlay == "marquee" and getattr(self, "marquee_link_sender", None) is not None:
+                        self.marquee_link_sender.notify()
+                        res_st = {**res_st, "marquee": self.marquee_link_sender.get_state()}
+                    return 200, res_st
                 scene = data.get("scene")
                 if not isinstance(scene, str) or not scene:
                     return 400, {"error": "POST {\"scene\": name} or {\"overlay\": name, \"show\": bool}"}
@@ -2521,6 +2541,7 @@ class LGC6Daemon:
         self.lumitron.on_telemetry_want = self._set_telemetry_streaming
         self.lumitron.on_audio_want = self._set_audio_streaming
         self.lumitron.on_marquee_want = self._set_marquee_streaming
+        self.lumitron.on_marquee_sync = self.marquee_link_sender.force_resend
         self.screen_mirror.scope = self._screen_scope
 
         # If a previous daemon died mid-selection, give Dim Inactive back

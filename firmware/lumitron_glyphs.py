@@ -456,13 +456,19 @@ def _split_words(at):
     return words
 
 
-def wrap(text, font, width):
-    """Greedy word wrap into lines of at most `width` pixels (a word wider than a line is cut)."""
+def wrap(text, font, width, keep_words=False):
+    """Greedy word wrap into lines of at most `width` pixels (cut unless keep_words)."""
     at = atoms(text) if isinstance(text, str) else text
     lines = []
     line = []
     for word in _split_words(at):
         if measure(word, font) > width:
+            if keep_words:
+                if line:
+                    lines.append(line)
+                    line = []
+                lines.append(word)
+                continue
             piece = []
             for a in word:
                 cand = piece + [a]

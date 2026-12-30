@@ -39,6 +39,20 @@ class Opacity(unittest.TestCase):
         _, errs = apply_clock_patch({}, {"box_pct": 150})
         self.assertEqual([e["where"] for e in errs], ["clock.box_pct"])
 
+    def test_per_mode_offsets_merge_and_validate(self) -> None:
+        self.assertEqual(validate_clock({"offsets": {"row:tr": [2, -1], "large:center": [0, 3]}}, strict=True), [])
+        for bad in ("bad", {"": [0, 0]}, {"row:tr": [1, 2, 3]}, {"row:tr": [65, 0]}, {"row:tr": [True, 0]}):
+            self.assertTrue(validate_clock({"offsets": bad}, strict=True), bad)
+        new, errs = apply_clock_patch({"offset": [1, 0], "layout": "stack"},
+                                      {"offsets": {"stack:tr": [2, 0]}, "offset": None})
+        self.assertEqual((errs, new), ([], {"layout": "stack", "offsets": {"stack:tr": [2, 0]}}))
+        new2, errs = apply_clock_patch(new, {"offsets": {"row:tr": [-1, 2]}})
+        self.assertEqual((errs, new2), ([], {"layout": "stack", "offsets": {"stack:tr": [2, 0], "row:tr": [-1, 2]}}))
+        new3, errs = apply_clock_patch(new2, {"offsets": {"stack:tr": None}})
+        self.assertEqual((errs, new3), ([], {"layout": "stack", "offsets": {"row:tr": [-1, 2]}}))
+        new4, errs = apply_clock_patch(new3, {"offsets": {"row:tr": None}})
+        self.assertEqual((errs, new4), ([], {"layout": "stack"}))
+
 
 class SceneClockConfig(unittest.TestCase):
     def test_validation(self) -> None:

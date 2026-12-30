@@ -332,20 +332,20 @@ class HttpServer:
             doc["scenes"] = sc_map
         return self.coord.write_config_doc(doc)
 
-    def _persist_clock(self, show, cfg):
+    def _persist_overlay(self, name, show, cfg):
         doc, _ = self.coord.read_config_doc()
         doc = dict(doc)
         sel = dict(doc.get("selection")) if isinstance(doc.get("selection"), dict) else {}
         ovs = dict(sel.get("overlays")) if isinstance(sel.get("overlays"), dict) else {}
-        cur = ovs.get("clock")
+        cur = ovs.get(name)
         if show is False:
-            ovs["clock"] = False
+            ovs[name] = False
         elif isinstance(cfg, dict):
             base = dict(cur) if isinstance(cur, dict) else {}
             base.update(cfg)
-            ovs["clock"] = base
+            ovs[name] = base
         elif show is True:
-            ovs["clock"] = cur if isinstance(cur, dict) else {}
+            ovs[name] = cur if isinstance(cur, dict) else {}
         sel["overlays"] = ovs
         doc["selection"] = sel
         return self.coord.write_config_doc(doc)
@@ -388,12 +388,12 @@ class HttpServer:
             return 200, {"ok": True, "released": rel}
         if cmd == "overlay":
             name = req.get("name")
-            if name != "clock":
+            if name not in ("clock", "marquee"):
                 return 400, {"ok": False, "error": "unknown overlay"}
             show = req.get("show")
             cfg = req.get("cfg")
             if req.get("persist", True):
-                h = self._persist_clock(show, cfg)
+                h = self._persist_overlay(name, show, cfg)
                 return 200, {"ok": True, "hash": h}
             if not c.set_overlay(name, show, cfg, None):
                 return 400, {"ok": False, "error": "overlay not available"}

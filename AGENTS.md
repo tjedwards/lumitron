@@ -7,5 +7,8 @@
   and `python3 tools/bundle.py --size`.
 - Wire changes: follow `protocol/PROTOCOL.md` (proto skew rule) and update `protocol/fixtures/`.
 - Firmware files the panel runs are listed in `firmware/tools/bundle.py` (`BUNDLE_FILES`); keep it in sync.
+- Phone web remote (`firmware/web_remote/index.html`, compiled to `firmware/lumitron_web_ui.py` via
+  `cd firmware && python3 tools/build_web_ui.py`): keep Clock & Marquee overlay options in sync with
+  `host/src/lumitron_host/qml/lumitron/` and `lumitron_config.py` whenever overlay or scene options change.
 - Never commit per-device data (chip IDs, IPs, MACs, tokens, Wi-Fi credentials): those live in the board's
   `device.json` / `local_secrets.py` and the host's `~/.config/lumitron/`.

@@ -36,6 +36,7 @@ RUNTIME_MODULES = [
     "devices.py",
     "scenes.py",
     "ov_clock.py",
+    "ov_marquee.py",        # Marquee overlay (scrolling messages, weather, alerts, news)
     "ov_orient.py",
     "ov_pin.py",            # 4-digit pairing PIN overlay (small clock font) for phone HTTP remote
     "lumitron_out.py",

@@ -9,6 +9,7 @@ ColorPickerPopup ColorPickerPopup.qml
 Hint Hint.qml
 HistoryChart HistoryChart.qml
 HudTip HudTip.qml
+MarqueeSettings MarqueeSettings.qml
 PanelSetup PanelSetup.qml
 Pill Pill.qml
 SceneInspector SceneInspector.qml

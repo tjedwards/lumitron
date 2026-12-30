@@ -47,9 +47,9 @@ A change to the wire lands in one commit with PROTOCOL.md, the fixtures and both
 | 5006 | UDP, binary | screen mirror for the `screen` scene | scene (`demo_screenshot.py`) |
 | 5009 | UDP, text | system telemetry for the `lava` scene | scene (`lumitron_telemetry.py`) |
 | 5010 | UDP, text | audio stream for the `aurora` scene | scene (`lumitron_audiolink.py`) |
-| 5011 | UDP, text | marquee feed stream for the `marquee` scene | scene (`lumitron_marquee_link.py`) |
+| 5011 | UDP, text | marquee feed stream for the `marquee` overlay (or legacy `marquee` scene) | overlay / scene (`lumitron_marquee_link.py`) |
 
-Ports 5005, 5006, 5009, 5010, and 5011 are open only while their scene runs.
+Ports 5005, 5006, 5009, and 5010 are open only while their scene runs; port 5011 is open while the `marquee` overlay is enabled (or the legacy `marquee` scene runs).
 
 ### Auth
 
@@ -93,7 +93,7 @@ Reply: one JSON object, `{"id": 7, "v": 1, "ok": true, ...}` or `{"id": 7, "v": 
 | `play` | `scene`, `for_s?`, `params?` | `scene` | without `for_s`: set the in-RAM selection and play it (the PC persists it with a config push). With `for_s`: a lease; the selection resumes afterwards. Unknown scene -> `"unknown scene"` |
 | `release` | - | `released`, `selection` | end any play lease now |
 | `dim` | `level` 0..1 or `null`, `fade_ms?`, `for_s?` | `dim` | with `for_s`: dim lease; without: manual dim; `null` clears both. Only replace mode (`mode: "cap"` is refused) |
-| `overlay` | `name`, `show?`, `cfg?`, `for_s?` | - | show/hide/configure an overlay (`clock`); with `for_s` a lease on top of the config |
+| `overlay` | `name`, `show?`, `cfg?`, `for_s?` | - | show/hide/configure an overlay (`clock`, `marquee`); with `for_s` a lease on top of the config |
 | `preview` | `invert_x?`, `invert_y?`, `show_orientation?`, `for_s?` (default 30) | `orientation`, `show_orientation` | orientation preview lease |
 | `event` | `name`: `sleep`/`shutdown`/`resume`/`presence`, `value?` | `rail` | `sleep`/`shutdown` -> USB power budget now; `resume` -> main; `presence` is recorded |
 | `reload` | - | - | re-read `lumitron.json` at the next scene boundary |
@@ -202,9 +202,9 @@ The PC's `~/.config/lumitron/lumitron.json` is the source of truth; the host pus
 
 ```
 {
-  "selection": {"scene": "forest", "overlays": {"clock": {...}}},
+  "selection": {"scene": "forest", "overlays": {"clock": {...}, "marquee": {...}}},
   "brightness": {"standard": 0.8, "hdr": 1.0},
-  "scenes": {"forest": {"brightness": 0.6, "hdr": null, "clock": {...}, "params": {...}}},
+  "scenes": {"forest": {"brightness": 0.6, "hdr": null, "clock": {...}, "marquee": {...}, "params": {...}}},
   "orientation": {"invert_x": false, "invert_y": false},
   "status_led": {"level": 0.1, "states": {"wifi": {"color": [255, 96, 0], "n": 2}}},
   "status_led_level": 0.1,          // legacy alias of status_led.level, still pushed for old firmware
@@ -332,7 +332,7 @@ and capture runs only while `aurora` is the active scene, the PC link is enabled
 awake. Users can opt out on the PC via `[audio_link] enabled = false` in `config.toml`, or on the panel via the
 scene's "React to music" option.
 
-## 10. Marquee stream (UDP 5011, `marquee` scene; "marquee stream v1")
+## 10. Marquee stream (UDP 5011, `marquee` overlay / scene; "marquee stream v1")
 
 ```
 PC    -> panel  BPING\n
@@ -374,16 +374,17 @@ Each datagram is ASCII, newline-terminated (`\n` after the header and after ever
   ```
 
 No token, no `proto`: it is a best-effort stream (same rationale as ports 5005, 5009, and 5010). The panel answers
-`BPING` with `BPONG Q 1`. Port 5011 is open only while the `marquee` scene runs.
+`BPING` with `BPONG Q 1`. Port 5011 is open while the `marquee` overlay is enabled (or the legacy `marquee` scene runs).
 
 Privacy: the panel never talks to the internet and never receives the user's raw `location` or `feed_url` (the host's
-push compiler strips both keys from `scenes.marquee.params` before pushing `lumitron.json`). On the PC, only the
+push compiler strips both keys from `selection.overlays.marquee`, `scenes.<name>.marquee`, and legacy
+`scenes.marquee.params` before pushing `lumitron.json`). On the PC, only the
 configured location string / resolved coordinates leave the machine (to Open-Meteo geocoding/forecast, zippopotam.us
 for 5-digit US ZIP fallback, and `api.weather.gov` for US alerts); news is fetched only from the chosen feed (official
 RSS, Hacker News Firebase API, up to four user `http`/`https` URLs in `feed_url`, or, for `local`, a Google News
-search for the resolved place name, so that name goes to `news.google.com`). Feeds are fetched only while `marquee` is the
-active scene (or within 10 min after it was) and the session is unlocked / awake. Users can opt out on the PC via
-`[marquee] enabled = false` in `config.toml`.
+search for the resolved place name, so that name goes to `news.google.com`). Feeds are fetched only while the `marquee`
+overlay is enabled or the `marquee` scene is active (or within 10 min after) and the session is unlocked / awake. Users
+can opt out on the PC via `[marquee] enabled = false` in `config.toml`.
 
 ## 11. Local phone web remote (HTTP 80, mDNS 5353)
 

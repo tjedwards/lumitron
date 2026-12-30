@@ -247,6 +247,17 @@ Card {
                         onClicked: Store.setOverride(insp.entry.name, "clock", null)
                     }
                 }
+                RowLayout {      // the scene's own marquee options (edited in the marquee inspector while it plays)
+                    visible: Store.sceneMarquee(insp.entry.name) !== null
+                    Layout.fillWidth: true; spacing: 8
+                    Text { text: "Marquee"; color: Theme.text; font { pixelSize: 12; weight: Font.Medium } }
+                    Text { text: "own options"; color: "#FFB43C"; Layout.fillWidth: true; font.pixelSize: 11 }
+                    Pill {
+                        text: "Use global"; size: 10; implicitHeight: 18; selected: true
+                        enabled: Store.editable
+                        onClicked: Store.setOverride(insp.entry.name, "marquee", null)
+                    }
+                }
 
                 Rectangle { visible: insp.sceneOptions.length > 0; Layout.fillWidth: true; height: 1; color: "#14FFFFFF" }
                 RowLayout {
@@ -311,14 +322,17 @@ Card {
                                 if (text !== v) text = v;
                             }
                             function commit() {
+                                txtCommitTimer.stop();
                                 var cur = optItem.curVal !== undefined && optItem.curVal !== null ? String(optItem.curVal) : "";
                                 if (text !== cur) Store.setSceneParam(insp.entry.name, opt.key, text);
                             }
+                            Timer { id: txtCommitTimer; interval: 650; onTriggered: txtField.commit() }
                             Component.onCompleted: syncFromParam()
                             Connections {
                                 target: optItem
                                 function onCurValChanged() { txtField.syncFromParam(); }
                             }
+                            onTextEdited: txtCommitTimer.restart()
                             onAccepted: { commit(); focus = false; }
                             onActiveFocusChanged: if (!activeFocus) commit()
                         }
@@ -419,11 +433,22 @@ Card {
         }
         ColorPickerPopup { id: sceneColorPicker }
 
-        ScrollView {     // the clock options scroll when the window is short
+        ScrollView {     // overlay options (clock / marquee) scroll when the window is short
             visible: insp.isOverlay
             Layout.fillWidth: true; Layout.fillHeight: true
             contentWidth: availableWidth; clip: true
-            ClockSettings { width: parent.width - 8; enabled: Store.editable }
+            ColumnLayout {
+                width: parent.width - 8
+                spacing: 0
+                ClockSettings {
+                    visible: insp.entry.name === "clock"
+                    Layout.fillWidth: true; enabled: Store.editable
+                }
+                MarqueeSettings {
+                    visible: insp.entry.name === "marquee"
+                    Layout.fillWidth: true; enabled: Store.editable
+                }
+            }
         }
     }
 

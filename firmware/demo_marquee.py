@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover
 TITLE = "MARQUEE"
 BRIGHTNESS = 0.18
 FRAME_MS = 33
-HIDE_OVERLAYS = ("clock",)   # the marquee owns the time display
+HIDE_OVERLAYS = ("clock", "marquee")   # the marquee owns the display (hide overlays)
 UDP_PORT = lumitron_marquee_link.DEFAULT_UDP_PORT
 
 BUF_COLS = 2048
@@ -49,6 +49,8 @@ STYLES = ("ticker", "cards", "departure", "stacked", "drum", "wave", "diagonal")
 THEMES = ("amber", "broadway", "neon", "matrix", "ice", "sunset", "rainbow", "vaporwave", "custom")
 ORIENTS = ("upright", "left", "right")
 FONTS = ("auto", "tiny", "classic", "bold", "tall", "big")
+ANCHORS = ("top", "middle", "bottom")
+ALIGNS = ("left", "center", "right")
 NEWS = ("off", "bbc", "npr", "guardian", "aljazeera", "nyt", "cnbc", "ars", "verge", "wired", "science", "espn",
         "hn", "local", "custom")
 DEFAULT_MESSAGE = "Hello from Lumitron {heart}"
@@ -226,22 +228,55 @@ def _color(v, default):
     return default
 
 
-def read_cfg(params):
-    """Sanitised snapshot of ctx.params (garbage values fall back to the defaults)."""
+def _offset(v, default=(0, 0)):
+    if isinstance(v, (list, tuple)) and len(v) == 2:
+        try:
+            dx = int(v[0])
+            dy = int(v[1])
+            if not isinstance(v[0], bool) and not isinstance(v[1], bool):
+                return (max(-64, min(64, dx)), max(-64, min(64, dy)))
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
+def read_cfg(params, default_show_time=True, default_anchor="middle"):
+    """Sanitised snapshot of ctx.params or overlay settings (garbage values fall back to defaults)."""
     g = params.get
     msg = g("message", DEFAULT_MESSAGE)
     if not isinstance(msg, str):
         msg = DEFAULT_MESSAGE
+    raw_news = g("news", "off")
+    news_on = isinstance(raw_news, str) and raw_news.strip().lower() not in ("", "off")
+    style = _choice(g("style", "ticker"), STYLES, "ticker")
+    orient = _choice(g("orientation", "upright"), ORIENTS, "upright")
+    font = _choice(g("font", "auto"), FONTS, "auto")
+    anchor = _choice(g("anchor", default_anchor), ANCHORS, default_anchor)
+    align = _choice(g("align", "center"), ALIGNS, "center")
+    offs = g("offsets")
+    mkey = "%s:%s:%s:%s" % (style, orient, font, align if style == "stacked" else anchor)
+    if isinstance(offs, dict) and offs:
+        raw_off = offs.get(mkey, (0, 0))
+    else:
+        raw_off = g("offset", (0, 0))
     return {
         "message": msg[:200],
-        "show_time": _bool(g("show_time", True), True),
+        "show_time": _bool(g("show_time", default_show_time), default_show_time),
         "clock_24h": _bool(g("clock_24h", False), False),
         "weather": _bool(g("weather", True), True),
-        "news": _choice(g("news", "off"), NEWS, "off") != "off",
-        "style": _choice(g("style", "ticker"), STYLES, "ticker"),
+        "news": news_on,
+        "style": style,
         "dashboard": _bool(g("dashboard", False), False),
-        "orient": _choice(g("orientation", "upright"), ORIENTS, "upright"),
-        "font": _choice(g("font", "auto"), FONTS, "auto"),
+        "orient": orient,
+        "font": font,
+        "anchor": anchor,
+        "align": align,
+        "offset": _offset(raw_off),
+        "wave_amp": int(_num(g("wave_amp", 2), 1, 5, 2) + 0.5),
+        "diag_angle": int(round(_num(g("diag_angle", 25), -45, 45, 25))),
+        "drum_mag": _num(g("drum_mag", DRUM_MAG), 1.0, 3.5, DRUM_MAG),
+        "card_step": int(_num(g("card_step", 100), 25, 100, 100) + 0.5),
+        "card_pan": _bool(g("card_pan", False), False),
         "theme": _choice(g("theme", "amber"), THEMES, "amber"),
         "color": _color(g("color", DEFAULT_COLOR), DEFAULT_COLOR),
         "smooth": _bool(g("smooth", True), True),
@@ -251,8 +286,13 @@ def read_cfg(params):
 
 
 def look_sig(c):
-    return (c["style"], c["dashboard"], c["orient"], c["font"], c["theme"], c["color"], c["smooth"], c["speed"],
-            c["hold"])
+    return (c["style"], c["dashboard"], c["orient"], c["font"], c["anchor"], c["align"], c["offset"],
+            c["wave_amp"], c["diag_angle"], c["drum_mag"], c["card_step"], c["card_pan"],
+            c["theme"], c["color"], c["smooth"], c["speed"], c["hold"])
+
+
+def content_sig(c):
+    return (c["message"], c["show_time"], c["clock_24h"], c["weather"], c["news"])
 
 
 # --- playlist -------------------------------------------------------------------------------------------------
@@ -363,20 +403,21 @@ def item_text(kind, text, cfg):
 
 # --- the scene ---------------------------------------------------------------------------------------------------
 class Marquee:
-    def __init__(self, ctx, link):
+    def __init__(self, ctx, link, overlay=False, cols=None, rows=None):
         self.ctx = ctx
         self.link = link
-        self.cols = ctx.cols
-        self.rows = ctx.rows
-        self.fb = ctx.fb
+        self.overlay = bool(overlay)
+        self.cols = ctx.cols if ctx is not None else int(cols)
+        self.rows = ctx.rows if ctx is not None else int(rows)
+        self.fb = ctx.fb if ctx is not None else None
         n = self.cols * self.rows
         self.buf = array("H", [0] * BUF_COLS)
         self.attr = bytearray(BUF_COLS)
         self.cells = array("H", [0] * (2 * MAX_CELLS))
         self.ncells = 0
         self.W = 0
-        self.dbuf = array("H", [0] * 96)
-        self.dattr = bytearray(96)
+        self.dbuf = array("H", [0] * 96) if not self.overlay else None
+        self.dattr = bytearray(96) if not self.overlay else None
         self.cov = array("H", [0] * n)   # a buffer: the viper halo pass reads it
         self.hpar = array("i", [0, 0, 0, 0])
         self.tag = bytearray(n)
@@ -398,6 +439,12 @@ class Marquee:
         self.pages = []
         self.item_t = 0
         self.run_kind = "custom"
+        self.anchor = "middle"
+        self.align = "center"
+        self.dx = 0
+        self.dy = 0
+        self.drum_mag = DRUM_MAG
+        self.diag_slope = 0.0
 
     # ---- geometry / theme setup -------------------------------------------------------------------------------
     def setup(self, cfg):
@@ -413,6 +460,7 @@ class Marquee:
             vw, vh = rows, cols
         self.VW, self.VH = vw, vh
         imap = array("H", [0] * (vw * vh))
+        pmap = array("H", [0] * (vw * vh))
         for vy in range(vh):
             for vx in range(vw):
                 if orient == "upright":
@@ -421,13 +469,25 @@ class Marquee:
                     fx, fr = vy, vx
                 else:
                     fx, fr = cols - 1 - vy, rows - 1 - vx
-                imap[vy * vw + vx] = (fr * cols + fx) * 3
+                px = fr * cols + fx
+                pmap[vy * vw + vx] = px
+                imap[vy * vw + vx] = px * 3
         self.imap = imap
-        self.zline = memoryview(bytes(max(vw, vh) * 3))   # zeros for _clear_band's slice writes
+        self.pmap = pmap
+        self.zline = memoryview(bytes(max(vw, vh) * 3)) if not self.overlay else None
         self.smooth = cfg["smooth"]
-        self.dash = cfg["dashboard"] and self.upright
+        self.dash = (not self.overlay) and cfg["dashboard"] and self.upright
+        self.anchor = cfg.get("anchor", "bottom" if self.overlay else "middle")
+        self.align = cfg.get("align", "center")
+        off = cfg.get("offset", (0, 0))
+        self.dx, self.dy = int(off[0]), int(off[1])
+        self.drum_mag = cfg.get("drum_mag", DRUM_MAG)
+        self.wave_amp = cfg.get("wave_amp", 2)
+        self.diag_angle = cfg.get("diag_angle", 25)
+        self.card_step = cfg.get("card_step", 100)
+        self.card_pan = bool(cfg.get("card_pan", False))
         theme = cfg["theme"]
-        inset = 2 if theme == "broadway" and min(vw, vh) >= 16 else 0
+        inset = 2 if theme == "broadway" and min(vw, vh) >= 16 and not self.overlay else 0
         self.cx0, self.cy0, self.cx1, self.cy1 = inset, inset, vw - inset, vh - inset
         self.style = "ticker" if self.dash else cfg["style"]
         self.rate16 = int(PX_PER_S * cfg["speed"] * 16)
@@ -451,12 +511,19 @@ class Marquee:
             if style in ("cards", "departure", "stacked"):
                 prefs = ("tiny",)
         elif self.upright:
-            prefs = ("tiny",) if style in ("cards", "departure") else ("tall", "classic", "tiny")
+            if style in ("cards", "departure"):
+                prefs = ("tiny",)
+            elif self.overlay:
+                prefs = ("classic", "tiny")
+            else:
+                prefs = ("tall", "classic", "tiny")
         else:
             if style in ("cards", "departure"):
                 prefs = ("classic", "tiny")
             elif style == "stacked":
                 prefs = ("tall", "classic", "tiny")
+            elif self.overlay:
+                prefs = ("classic", "tall", "tiny")
             else:
                 prefs = ("big", "tall", "classic", "tiny")
         want = cfg["font"]
@@ -471,8 +538,9 @@ class Marquee:
                 ok = (clip_h - f.cell) // 2 >= 2
             elif style == "drum":
                 # room for the magnified front (auto: and two letters across it)
-                ok = f.cell * DRUM_MAG + 2 <= clip_h and (want != "auto" or
-                                                          (f.space + 1) * DRUM_MAG * 2 <= (self.cx1 - self.cx0) + 2)
+                dmag = self.drum_mag
+                ok = f.cell * dmag + 2 <= clip_h and (want != "auto" or
+                                                      (f.space + 1) * dmag * 2 <= (self.cx1 - self.cx0) + 2)
             elif lanes:
                 ok = f.cell <= clip_h
             elif style in ("cards", "departure"):
@@ -484,8 +552,16 @@ class Marquee:
                 break
         self.font = glyphs.get(chosen)
         room = (clip_h - self.font.cell) // 2
-        self.amp = min(2, room) if style == "wave" else 0
-        self.reserve = min(6, room) if style == "diagonal" else 0
+        self.amp = min(self.wave_amp, room) if style == "wave" else 0
+        if style == "diagonal" and room > 0:
+            half_w = max(1.0, (self.cx1 - self.cx0) / 2.0)
+            raw_s = math.tan(math.radians(self.diag_angle))
+            max_s = room / half_w
+            self.diag_slope = max(-max_s, min(max_s, raw_s))
+            self.reserve = min(room, int(round(abs(self.diag_slope) * half_w)))
+        else:
+            self.diag_slope = 0.0
+            self.reserve = 0
 
     def _layout_lane(self):
         f = self.font
@@ -494,7 +570,15 @@ class Marquee:
             lane_top = vh - f.cell
             self.lane_y = lane_top
             return
-        self.lane_y = self.cy0 + ((self.cy1 - self.cy0) - f.cap) // 2
+        if self.anchor == "top":
+            pad = 1 if self.overlay else 0
+            base = self.cy0 + self.amp + self.reserve + pad
+        elif self.anchor == "bottom":
+            pad = 1 if self.overlay else 0
+            base = self.cy1 - f.cell - self.amp - self.reserve - pad
+        else:
+            base = self.cy0 + ((self.cy1 - self.cy0) - f.cap) // 2
+        self.lane_y = base - self.dy
 
     def _build_theme(self, cfg):
         vw, vh = self.VW, self.VH
@@ -503,8 +587,8 @@ class Marquee:
         theme = cfg["theme"]
         self.theme = theme
         fbn = self.cols * self.rows * 3
-        bg = bytearray(fbn)
-        bga = bytearray(fbn)
+        bg = None if self.overlay else bytearray(fbn)
+        bga = None if self.overlay else bytearray(fbn)
         self.keepout = False
         self.halo = None
         self.dynamic = False
@@ -516,9 +600,10 @@ class Marquee:
         self.pr = self.pg = self.pb = None
         self.hue = False
         # alert wash (all themes)
-        for i in range(n):
-            o = imap[i]
-            bga[o], bga[o + 1], bga[o + 2] = ALERT_BG
+        if bga is not None:
+            for i in range(n):
+                o = imap[i]
+                bga[o], bga[o + 1], bga[o + 2] = ALERT_BG
         lane_mid = self.lane_y + self.font.cap // 2 if not self.dash else vh // 2
         if self.style in ("ticker", "drum", "wave", "diagonal") and not self.dash:
             g0 = max(0, lane_mid - self.font.cell // 2 - self.amp - self.reserve)
@@ -530,21 +615,24 @@ class Marquee:
         if theme == "amber":
             self.fc = AMBER
             self.keepout = True
-            dim = (34, 22, 5)
-            for i in range(n):
-                o = imap[i]
-                bg[o], bg[o + 1], bg[o + 2] = dim
+            if bg is not None:
+                dim = (34, 22, 5)
+                for i in range(n):
+                    o = imap[i]
+                    bg[o], bg[o + 1], bg[o + 2] = dim
         elif theme == "broadway":
             self.fc = BROADWAY
             self.keepout = True
-            self._build_bulbs(bg)
+            if bg is not None:
+                self._build_bulbs(bg)
         elif theme == "neon":
             self.fc, self.fc2 = NEON
             self.halo = True
         elif theme == "matrix":
             self.fc = MATRIX
             self.keepout = True
-            self._build_rain()
+            if not self.overlay:
+                self._build_rain()
         elif theme == "custom":
             self.fc = cfg["color"]
         else:
@@ -573,10 +661,11 @@ class Marquee:
                 self.dynamic = True
             if theme == "vaporwave":
                 self.keepout = True
-                for i in range(n):
-                    if (i // vw) & 1:
-                        o = imap[i]
-                        bg[o], bg[o + 1], bg[o + 2] = (30, 10, 36)
+                if bg is not None:
+                    for i in range(n):
+                        if (i // vw) & 1:
+                            o = imap[i]
+                            bg[o], bg[o + 1], bg[o + 2] = (30, 10, 36)
         if theme != "neon":
             self.fc2 = self.fc
         self.bg = bg
@@ -783,6 +872,107 @@ class Marquee:
                 fb[o + 2] = (b * k + bg[o + 2] * ik) // 255
         del tou[:]
 
+    def finish_overlay(self, out, alpha_q8, box_q8, scale, blocking):
+        """Composite touched marquee pixels + optional backdrop directly onto `out` (no fb write)."""
+        tou = self.touched
+        if not tou:
+            return
+        if self.theme == "neon":
+            self._neon_flicker()
+        pmap = self.pmap
+        cov = self.cov
+        vw, vh = self.VW, self.VH
+        alert = self.cur_alert
+        eff_blk = "box" if alert and blocking == "none" else blocking
+        if eff_blk != "none" and box_q8 < 256:
+            k = 256 - ((256 - box_q8) * alpha_q8 >> 8)
+            if eff_blk == "box":
+                if self.style in ("ticker", "wave", "diagonal", "drum"):
+                    if self.style == "drum":
+                        _, ya, yb, _ = self._drum_geo()
+                    else:
+                        ya = self.lane_y - self.amp - self.reserve - 1
+                        yb = self.lane_y + self.font.cell + self.amp + self.reserve + 1
+                    ya = 0 if ya < 0 else ya
+                    yb = vh if yb > vh else yb
+                    xa, xb = self.cx0, self.cx1
+                else:
+                    xa, xb, ya, yb = vw, -1, vh, -1
+                    for i in tou:
+                        vy, vx = divmod(i, vw)
+                        if vx < xa:
+                            xa = vx
+                        if vx > xb:
+                            xb = vx
+                        if vy < ya:
+                            ya = vy
+                        if vy > yb:
+                            yb = vy
+                    xa = max(0, xa - 1)
+                    xb = min(vw, xb + 2)
+                    ya = max(0, ya - 1)
+                    yb = min(vh, yb + 2)
+                for vy in range(ya, yb):
+                    row = vy * vw
+                    for vx in range(xa, xb):
+                        ii = row + vx
+                        if cov[ii] < 256:
+                            out.ov_dim(pmap[ii], k)
+            elif eff_blk == "shadow":
+                seen = set()
+                for i in tou:
+                    vy, vx = divmod(i, vw)
+                    for ny, nx in ((vy - 1, vx), (vy + 1, vx), (vy, vx - 1), (vy, vx + 1)):
+                        if 0 <= ny < vh and 0 <= nx < vw:
+                            nn = ny * vw + nx
+                            if cov[nn] == 0 and nn not in seen:
+                                seen.add(nn)
+                                out.ov_dim(pmap[nn], k)
+
+        sc = scale * alpha_q8 / 256.0
+        mode = 0 if alert else self.cmode
+        fc = ALERT_RGB if alert else self.fc
+        fc2 = ALERT_RGB if alert else self.fc2
+        pr, pg, pb = self.pr, self.pg, self.pb
+        tag, atr = self.tag, self.atr
+        rgb = glyphs.ICON_RGB
+        ov_rgb = out.ov_rgb
+        p0 = ov_rgb(fc, sc)
+        p1 = p0 if fc2 == fc else ov_rgb(fc2, sc)
+        cache = {}
+        for i in tou:
+            v = cov[i]
+            cov[i] = 0
+            at = atr[i]
+            tn = at & 0x3F
+            if mode == 0 and not tn:
+                rr, gg, bb = p1 if (at & 0x40) else p0
+            else:
+                if mode == 0:
+                    r, g, b = fc2 if (at & 0x40) else fc
+                elif mode == 1:
+                    r, g, b = pr[i], pg[i], pb[i]
+                else:
+                    h = tag[i]
+                    r, g, b = HR[h], HG[h], HB[h]
+                if tn:
+                    tc = rgb[tn - 1]
+                    r = int(r + (tc[0] - r) * TINT_MIX)
+                    g = int(g + (tc[1] - g) * TINT_MIX)
+                    b = int(b + (tc[2] - b) * TINT_MIX)
+                ck = (r << 16) | (g << 8) | b
+                c_pwm = cache.get(ck)
+                if c_pwm is None:
+                    c_pwm = ov_rgb((r, g, b), sc)
+                    cache[ck] = c_pwm
+                rr, gg, bb = c_pwm
+            px = pmap[i]
+            if v >= 256:
+                out.ov_set(px, rr, gg, bb)
+            else:
+                out.ov_blend(px, rr, gg, bb, v)
+        del tou[:]
+
     # ---- item preparation ----------------------------------------------------------------------------------------
     def clear_cells(self):
         self.ncells = 0
@@ -908,7 +1098,8 @@ class Marquee:
     def _prep_pages(self, text):
         f = self.font
         width = self.cx1 - self.cx0
-        lines = glyphs.wrap(text, f, width)
+        cards = self.style == "cards"
+        lines = glyphs.wrap(text, f, width, keep_words=cards and self.card_pan)
         self.lines = []
         x = 0
         for ln in lines:
@@ -922,11 +1113,13 @@ class Marquee:
         self.W = x
         # pages of lines packed by their lit rows, one blank row apart: (c0, width, ci0, ci1, y of the cell top)
         avail = self.cy1 - self.cy0
-        pages, heights = [], []
-        page, h = [], 0
+        pages, heights, col_lines = [], [], []
+        page, h, cy = [], 0, 0
         for (c0, wl, ci0, ci1) in self.lines:
             ink = self._ink(c0, c0 + wl) or (0, f.cap - 1)
             ih = ink[1] - ink[0] + 1
+            col_lines.append((c0, wl, ci0, ci1, cy, ih, cy - ink[0]))
+            cy += ih + 1
             need = h + 1 + ih if page else ih
             if page and need > avail:
                 pages.append(page)
@@ -940,6 +1133,35 @@ class Marquee:
         self.pages = pages
         self.page_h = heights
         self.page_chars = [sum(l[3] - l[2] for l in pg) for pg in self.pages]
+        self.page_over = [max([0] + [l[1] - width for l in pg]) for pg in self.pages]
+        self.col_lines = col_lines
+        self.total_h = max(0, cy - 1)
+        self.stops = None
+        if cards and self.card_step < 100 and self.total_h > avail and len(col_lines) > 1:
+            stops = []
+            si = 0
+            prev_ei = 0
+            n = len(col_lines)
+            while si < n:
+                sy = col_lines[si][4]
+                ei = si + 1
+                while ei < n and col_lines[ei][4] + col_lines[ei][5] - sy <= avail:
+                    ei += 1
+                new_ch = sum(col_lines[j][3] - col_lines[j][2] for j in range(max(si, prev_ei), ei))
+                ov = max([0] + [col_lines[j][1] - width for j in range(si, ei)])
+                stops.append((sy, si, ei, new_ch, ov))
+                if ei >= n:
+                    break
+                adv = max(1, ((ei - si) * self.card_step) // 100)
+                nsi = min(n - 1, si + adv)
+                end_y = col_lines[-1][4] + col_lines[-1][5]
+                if end_y - col_lines[nsi][4] <= avail:
+                    while nsi - 1 > si and end_y - col_lines[nsi - 1][4] <= avail:
+                        nsi -= 1
+                prev_ei = ei
+                si = nsi
+            if len(stops) > 1:
+                self.stops = stops
         return True
 
     # ---- timelines ---------------------------------------------------------------------------------------------------
@@ -1019,7 +1241,7 @@ class Marquee:
         The keep-out themes ring every lit pixel with one dark pixel; along the top and bottom of a line of text that
         ring is ragged (the background shows wherever a glyph has a gap in its first or last row), and the specks
         scroll with the text. A solid band behind the run keeps the edges clean."""
-        if not (self.keepout or self.cur_alert):
+        if self.overlay or not (self.keepout or self.cur_alert):
             return
         xa = max(xa, self.cx0)
         xb = min(xb, self.cx1)
@@ -1087,13 +1309,13 @@ class Marquee:
         arc length R*th along the surface (scaled by DRUM_MAG, so the front is magnified and the sides squeezed) and
         its height follows the perspective: DRUM_MAG at the front, about half that at the very edge."""
         f = self.font
-        key = (f.name, self.cx0, self.cx1, self.cy0, self.cy1, self.lane_y)
+        key = (f.name, self.cx0, self.cx1, self.cy0, self.cy1, self.lane_y, self.drum_mag)
         if self._drum is not None and self._drum[0] == key:
             return self._drum[1]
         half = (self.cx1 - self.cx0) / 2.0
         cxf = (self.cx0 + self.cx1) / 2.0
         R = (half - 0.5) / math.sin(DRUM_ARC)        # the outermost column centres sit DRUM_ARC round the drum
-        mag = min(DRUM_MAG, max(1.0, (self.cy1 - self.cy0 - 2) / float(f.cell)))
+        mag = min(self.drum_mag, max(1.0, (self.cy1 - self.cy0 - 2) / float(f.cell)))
         cap2 = f.cap / 2.0
         ycen = self.lane_y + cap2                    # the middle of a capital stays on this row
         cols = []
@@ -1170,7 +1392,7 @@ class Marquee:
         fx = pos & 15
         cx0, cx1 = self.cx0, self.cx1
         mid = (cx0 + cx1) / 2.0
-        slope = self.reserve / ((cx1 - cx0) / 2.0) if self.reserve else 0.0
+        slope = self.diag_slope
         put = self.put
         y_base = self.lane_y
         for g in range(self.ncells):
@@ -1199,7 +1421,14 @@ class Marquee:
         ys = self.ys
         put = self.put
         f = self.font
-        cxm = (self.cx0 + self.cx1) // 2
+        col_w = min(self.cx1 - self.cx0, max(3, f.space + 1))
+        pad = 1 if self.overlay else 0
+        if self.align == "left":
+            cxm = self.cx0 + pad + col_w // 2 + self.dx
+        elif self.align == "right":
+            cxm = self.cx1 - pad - (col_w + 1) // 2 + self.dx
+        else:
+            cxm = (self.cx0 + self.cx1) // 2 + self.dx
         hue = self.hue
         for g in range(self.ncells):
             w = cells[2 * g + 1]
@@ -1216,7 +1445,101 @@ class Marquee:
                     put(m, xl + j, 0, yt, fy, 16, self._tg(c0 + j, now) if hue else 0, attr[c0 + j])
         return False, static
 
+    def _pan_ms(self, over):
+        return max(400, over * 16 * 1000 // max(1, self.rate16))
+
+    def _draw_card_line(self, c0, wl, yl, fy, pan_t, trans_u, now):
+        view_w = self.cx1 - self.cx0
+        buf, attr, put, hue = self.buf, self.attr, self.put, self.hue
+        if not self.card_pan or wl <= view_w:
+            xl = self.cx0 + (view_w - wl) // 2 + self.dx
+            for c in range(c0, c0 + wl):
+                m = buf[c]
+                if m:
+                    put(m, xl + c - c0, 0, yl, fy, 16, self._tg(c, now) if hue else 0, attr[c])
+            return
+        over = wl - view_w
+        if trans_u is not None:
+            px16 = -int(over * 16 * (1.0 - _ease(trans_u)))
+        elif pan_t is None or pan_t < 550:
+            px16 = 0
+        else:
+            pms = self._pan_ms(over)
+            px16 = -over * 16 if pan_t >= 550 + pms else -int(_ease((pan_t - 550) / float(pms)) * over * 16)
+        if not self.smooth:
+            px16 = (px16 + 8) & ~15
+        xl = self.cx0 + self.dx + (px16 >> 4)
+        fx = px16 & 15
+        j0 = max(0, self.cx0 - xl - 1)
+        j1 = min(wl, self.cx1 - xl + 1)
+        for j in range(j0, j1):
+            c = c0 + j
+            m = buf[c]
+            if m:
+                put(m, xl + j, fx, yl, fy, 16, self._tg(c, now) if hue else 0, attr[c])
+
+    def _draw_stops(self, t, now):
+        stops = self.stops
+        n = len(stops)
+        hold = self.hold_ms
+        in_ms, step_ms, out_ms = 480, 450, 420
+        tt = t
+        for k in range(n):
+            sy, si, ei, new_ch, ov = stops[k]
+            enter = in_ms if k == 0 else step_ms
+            base_h = hold if k == 0 else (hold * self.card_step) // 100
+            stay = max(base_h, 700 + 55 * new_ch)
+            if self.card_pan and ov > 0:
+                stay = max(stay, 550 + self._pan_ms(ov) + 650)
+            ex = out_ms if k == n - 1 else 0
+            total = enter + stay + ex
+            if tt < total:
+                break
+            tt -= total
+        else:
+            return True, 0
+        ytop = self.cy0 - self.dy
+        static = 0
+        pan_t = None
+        trans_u = None
+        li0, li1 = si, ei
+        if k == 0 and tt < in_ms:
+            off16 = int((1.0 - _ease(tt / float(in_ms))) * (self.cy1 - ytop) * 16)
+            base16 = (ytop - sy) * 16 + off16
+        elif k > 0 and tt < step_ms:
+            psy, psi = stops[k - 1][0], stops[k - 1][1]
+            trans_u = tt / float(step_ms)
+            cur_sy16 = int((psy + (sy - psy) * _ease(trans_u)) * 16)
+            base16 = ytop * 16 - cur_sy16
+            li0 = psi
+        elif tt < enter + stay:
+            base16 = (ytop - sy) * 16
+            pan_t = tt - enter
+            if not (self.card_pan and ov > 0):
+                static = enter + stay - tt
+        else:
+            vis_h = self.total_h - sy
+            off16 = -int(_ease((tt - enter - stay) / float(out_ms)) * (ytop + vis_h) * 16)
+            base16 = (ytop - sy) * 16 + off16
+            pan_t = stay
+        if not self.smooth:
+            base16 = (base16 + 8) & ~15
+        yb = base16 >> 4
+        fy = base16 & 15
+        cl = self.col_lines
+        fcell = self.font.cell
+        for li in range(li0, li1):
+            c0, wl, _ci0, _ci1, _cy, _ih, ly = cl[li]
+            yl = yb + ly
+            if yl > self.cy1 or yl + fcell + 1 < self.cy0:
+                continue
+            tu = trans_u if (trans_u is not None and li < stops[k - 1][2]) else None
+            self._draw_card_line(c0, wl, yl, fy, pan_t, tu, now)
+        return False, (static if not self.dynamic else 0)
+
     def _draw_pages(self, t, now, flip):
+        if not flip and self.stops:
+            return self._draw_stops(t, now)
         pages = self.pages
         if not pages:
             return True, 0
@@ -1227,6 +1550,8 @@ class Marquee:
         for pi in range(len(pages)):
             chars = self.page_chars[pi]
             stay = max(hold, 700 + 55 * chars)
+            if not flip and self.card_pan and self.page_over[pi] > 0:
+                stay = max(stay, 550 + self._pan_ms(self.page_over[pi]) + 650)
             if flip:
                 in_ms = min(1200, 220 + 38 * chars)
             total = in_ms + stay + out_ms
@@ -1238,14 +1563,25 @@ class Marquee:
         lines = pages[pi]
         f = self.font
         block = self.page_h[pi]
-        ytop = self.cy0 + max(0, ((self.cy1 - self.cy0) - block) // 2)
+        if self.anchor == "top":
+            ytop = self.cy0 + (1 if self.overlay else 0) - self.dy
+        elif self.anchor == "bottom":
+            ytop = self.cy1 - block - (1 if self.overlay else 0) - self.dy
+        else:
+            ytop = self.cy0 + max(0, ((self.cy1 - self.cy0) - block) // 2) - self.dy
         buf, attr, cells = self.buf, self.attr, self.cells
         put = self.put
         hue = self.hue
         static = 0
         off16 = 0
+        pan_t = None
+        has_pan = (not flip) and self.card_pan and self.page_over[pi] > 0
         if in_ms <= tt < in_ms + stay:
-            static = in_ms + stay - tt
+            pan_t = tt - in_ms
+            if not has_pan:
+                static = in_ms + stay - tt
+        elif tt >= in_ms + stay:
+            pan_t = stay
         if not flip:
             if tt < in_ms:
                 off16 = int((1.0 - _ease(tt / float(in_ms))) * (self.cy1 - ytop) * 16)
@@ -1257,15 +1593,12 @@ class Marquee:
         fy = off16 & 15
         gidx = 0
         for (c0, wl, ci0, ci1, ly) in lines:
-            xl = self.cx0 + ((self.cx1 - self.cx0) - wl) // 2
             yl = yb + ly
             if not flip:
-                for c in range(c0, c0 + wl):
-                    m = buf[c]
-                    if m:
-                        put(m, xl + c - c0, 0, yl, fy, 16, self._tg(c, now) if hue else 0, attr[c])
+                self._draw_card_line(c0, wl, yl, fy, pan_t, None, now)
                 gidx += ci1 - ci0
                 continue
+            xl = self.cx0 + ((self.cx1 - self.cx0) - wl) // 2 + self.dx
             # departure: every character cell opens from its middle row, one after the other
             mid = f.cell // 2
             for g in range(ci0, ci1):
@@ -1401,6 +1734,8 @@ async def run(ctx):
             else:
                 sc.cfg = cfg
             poll_link(sc, now)
+            sc.csig = content_sig(cfg)
+            had_feed = bool(sc.feed)
             sc.playlist.rebuild(cfg, sc.feed, lumitron_time.time_valid())
             first = redo or sc.playlist.next()
             redo = None
@@ -1413,12 +1748,16 @@ async def run(ctx):
                 now = ctx.now_ms()
                 t = lumitron_run.ticks_diff(now, t0)
                 sc.item_t = t
-                poll_link(sc, now)
+                if poll_link(sc, now) and not had_feed and sc.feed:
+                    break   # first live feed items arrived: show them without waiting out a long default run
                 if lumitron_run.ticks_diff(now, cfg_at) >= CFG_POLL_MS:  # live option edits, without parsing them every frame
                     cfg_at = now
                     c2 = read_cfg(ctx.params)
                     if look_sig(c2) != sc.lsig:
                         redo = first
+                        break
+                    if content_sig(c2) != sc.csig:
+                        sc.cfg = c2
                         break
                     sc.cfg = c2
                 sc.begin(now)

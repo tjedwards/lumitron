@@ -134,6 +134,16 @@ def validate_settings(settings):
         if (not isinstance(v, (list, tuple)) or len(v) != 2
                 or not all(_is_int(x) and -64 <= x <= 64 for x in v)):
             return "clock.offset must be [dx, dy] integers -64..64"
+    v = settings.get("offsets")
+    if v is not None:
+        if not isinstance(v, dict) or len(v) > 32:
+            return "clock.offsets must be an object"
+        for ok, ov in v.items():
+            if not isinstance(ok, str) or not ok or len(ok) > 32:
+                return "clock.offsets keys must be non-empty strings"
+            if ov is not None and (not isinstance(ov, (list, tuple)) or len(ov) != 2
+                                   or not all(_is_int(x) and -64 <= x <= 64 for x in ov)):
+                return "clock.offsets.%s must be [dx, dy] integers -64..64" % ok
     v = settings.get("color")
     if v is not None:
         err = _check_rgb(v, "clock.color")
@@ -250,7 +260,15 @@ class ClockOverlay(Overlay):
         self.layout = ly if ly in LAYOUTS else DEFAULTS["layout"]
         an = raw.get("anchor")
         self.anchor = an if an in ANCHORS else DEFAULTS["anchor"]
-        self.offset = _ints(raw.get("offset", DEFAULTS["offset"]), 2, DEFAULTS["offset"], -64, 64)
+        offs = raw.get("offsets") if isinstance(raw.get("offsets"), dict) else None
+        mkey = "%s:%s" % (self.layout, self.anchor)
+        if offs and mkey in offs:
+            raw_off = offs[mkey]
+        elif not offs:
+            raw_off = raw.get("offset", DEFAULTS["offset"])
+        else:
+            raw_off = DEFAULTS["offset"]
+        self.offset = _ints(raw_off, 2, DEFAULTS["offset"], -64, 64)
 
         if self.layout == "row":
             self.font = lumitron_font.FONT_3x5

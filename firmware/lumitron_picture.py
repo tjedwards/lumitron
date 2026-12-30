@@ -20,7 +20,7 @@ from lumitron_run import ticks_ms
 TITLE = "PICTURE"
 BRIGHTNESS = 0.15
 FRAME_MS = 20
-HIDE_OVERLAYS = ("picture", "clock")  # the badge and the clock stay off a friend's picture
+HIDE_OVERLAYS = ("picture", "clock", "marquee")  # the badge and overlays stay off a friend's picture
 
 FMT = 1
 MAX_BODY = 16384

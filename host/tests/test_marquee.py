@@ -722,15 +722,127 @@ class ConfigAndControllerTests(unittest.IsolatedAsyncioTestCase):
 class QmlMarqueeInspectorTests(unittest.TestCase):
     def test_qml_declares_text_show_if_group_and_status(self) -> None:
         qml_dir = Path(__file__).resolve().parents[1] / "src" / "lumitron_host" / "qml" / "lumitron"
+        mgr = (qml_dir.parents[1] / "lumitron_manager.qml").read_text(encoding="utf-8")
         insp = (qml_dir / "SceneInspector.qml").read_text(encoding="utf-8")
         store = (qml_dir / "Store.qml").read_text(encoding="utf-8")
+        mq_qml = (qml_dir / "MarqueeSettings.qml").read_text(encoding="utf-8")
         self.assertIn('opt.type === "text"', insp)
         self.assertIn("maximumLength", insp)
         self.assertIn("placeholderText", insp)
         self.assertIn("showGroupHeader", insp)
         self.assertIn("marqueeStatusText", insp)
+        self.assertIn("MarqueeSettings", insp)
         self.assertIn("Store.marquee", insp)
         self.assertIn("readonly property var marquee: obj(st.marquee)", store)
+        self.assertIn("overlay:marquee", store)
+        self.assertIn("overlay:marquee", mgr)
+        self.assertIn("Store.marqueeItem", mgr)
+        self.assertIn("Show marquee overlay", mq_qml)
+        self.assertIn("feedStatusLines", mq_qml)
+        self.assertIn("Store.patchMarquee", mq_qml)
+        for token in ("nudgeKey", "align", "wave_amp", "diag_angle", "drum_mag", "card_step", "card_pan"):
+            self.assertIn(token, mq_qml)
+        clk_qml = (qml_dir / "ClockSettings.qml").read_text(encoding="utf-8")
+        self.assertIn("nudgeKey", clk_qml)
+
+    def test_marquee_per_mode_offsets_and_style_suboptions(self) -> None:
+        from lumitron_host.lumitron_config import apply_marquee_patch, validate_marquee
+
+        ok = {
+            "style": "stacked",
+            "align": "left",
+            "wave_amp": 4,
+            "diag_angle": -30,
+            "drum_mag": 3.0,
+            "card_step": 50,
+            "card_pan": True,
+            "offsets": {"stacked:upright:tiny:left": [-1, 0], "ticker:upright:classic:bottom": [0, 3]},
+        }
+        self.assertEqual(validate_marquee(ok, strict=True), [])
+        for bad in (
+            {"align": "justify"},
+            {"wave_amp": 0},
+            {"wave_amp": 6},
+            {"diag_angle": 60},
+            {"diag_angle": -50},
+            {"drum_mag": 0.5},
+            {"drum_mag": 4.0},
+            {"card_step": 10},
+            {"card_step": 120},
+            {"card_pan": "yes"},
+            {"offsets": {"k": [99, 0]}},
+            {"offsets": "nope"},
+        ):
+            self.assertTrue(validate_marquee(bad, strict=True), bad)
+
+        cur, errs = apply_marquee_patch({"offset": [0, 2]}, {"offsets": {"stacked:upright:tiny:left": [-1, 0]}, "offset": None})
+        self.assertEqual((errs, cur), ([], {"offsets": {"stacked:upright:tiny:left": [-1, 0]}}))
+        cur, errs = apply_marquee_patch(cur, {"offsets": {"ticker:upright:auto:bottom": [0, 4]}, "wave_amp": 5})
+        self.assertEqual(errs, [])
+        self.assertEqual(cur["offsets"], {"stacked:upright:tiny:left": [-1, 0], "ticker:upright:auto:bottom": [0, 4]})
+        self.assertEqual(cur["wave_amp"], 5)
+        cur, errs = apply_marquee_patch(cur, {"offsets": {"stacked:upright:tiny:left": None}})
+        self.assertEqual((errs, cur["offsets"]), ([], {"ticker:upright:auto:bottom": [0, 4]}))
+        cur, errs = apply_marquee_patch(cur, {"offsets": {"ticker:upright:auto:bottom": None}})
+        self.assertEqual(errs, [])
+        self.assertNotIn("offsets", cur)
+
+    def test_phone_web_ui_parity_with_overlay_options(self) -> None:
+        """Every user-facing Clock and Marquee overlay option must be supported by both desktop QML
+        and the phone web remote (web_remote/index.html + scenes.py dynamic options)."""
+        import re
+        from lumitron_host.lumitron_config import CLOCK_KEYS, MARQUEE_KEYS, merge_panel_config
+        from lumitron_host.marquee_feeds import NEWS_FEEDS
+
+        root = Path(__file__).resolve().parents[2]
+        qml_dir = root / "host" / "src" / "lumitron_host" / "qml" / "lumitron"
+        web_html = (root / "firmware" / "web_remote" / "index.html").read_text(encoding="utf-8")
+        scenes_py = (root / "firmware" / "scenes.py").read_text(encoding="utf-8")
+        mq_qml = (qml_dir / "MarqueeSettings.qml").read_text(encoding="utf-8")
+        clk_qml = (qml_dir / "ClockSettings.qml").read_text(encoding="utf-8")
+
+        # Clock options: every non-legacy option in CLOCK_KEYS must appear in web_remote CLK_OPTS / offsets
+        clock_ignore = {"box_pct", "offset"}
+        for key in set(CLOCK_KEYS) - clock_ignore:
+            self.assertIn(key, web_html, f"Clock option {key!r} missing from web_remote/index.html")
+            if key not in ("behavior", "period_s", "show_s", "brightness"):
+                self.assertIn(key, clk_qml, f"Clock option {key!r} missing from ClockSettings.qml")
+
+        # Marquee options: web_remote merges scenes.py marquee options with MQ_OV_OPTS + offsets
+        mq_ignore = {"offset", "fade_ms"}
+        for key in set(MARQUEE_KEYS) - mq_ignore:
+            self.assertIn(key, mq_qml, f"Marquee option {key!r} missing from MarqueeSettings.qml")
+            in_web_or_scenes = (f'key:"{key}"' in web_html or f'"{key}"' in scenes_py or (key == "offsets" and "offsets" in web_html))
+            self.assertTrue(in_web_or_scenes, f"Marquee option {key!r} missing from phone web remote / scenes.py")
+
+        # Every news preset + hn/local/custom/off is in both MarqueeSettings.qml and scenes.py (which phone loads)
+        for src in (*NEWS_FEEDS, "hn", "local", "custom", "off"):
+            self.assertIn(f'"{src}"', mq_qml, f"News source {src!r} missing from MarqueeSettings.qml")
+            self.assertIn(f'"{src}"', scenes_py, f"News source {src!r} missing from scenes.py (used by phone remote)")
+
+        # Phone remote pulls marquee options dynamically from /api/scenes
+        self.assertIn('sceneMeta("marquee")', web_html)
+        self.assertIn("buildOptRows", web_html)
+        self.assertRegex(web_html, re.compile(r'bindOv\("marquee"'))
+
+        # merge_panel_config preserves PC location/feed_url when panel omits them, and adopts phone edits
+        host_doc = {
+            "selection": {"scene": "fire", "overlays": {"marquee": {"location": "78620", "feed_url": "https://a/rss", "news": "bbc"}}},
+        }
+        panel_edit_other = {
+            "selection": {"scene": "fire", "overlays": {"marquee": {"news": "npr", "card_step": 50}}},
+        }
+        m1 = merge_panel_config(host_doc, panel_edit_other)
+        self.assertEqual(m1["selection"]["overlays"]["marquee"]["location"], "78620")
+        self.assertEqual(m1["selection"]["overlays"]["marquee"]["feed_url"], "https://a/rss")
+        self.assertEqual(m1["selection"]["overlays"]["marquee"]["news"], "npr")
+
+        panel_edit_phone = {
+            "selection": {"scene": "fire", "overlays": {"marquee": {"location": "10001", "feed_url": "https://b/rss", "news": "custom"}}},
+        }
+        m2 = merge_panel_config(host_doc, panel_edit_phone)
+        self.assertEqual(m2["selection"]["overlays"]["marquee"]["location"], "10001")
+        self.assertEqual(m2["selection"]["overlays"]["marquee"]["feed_url"], "https://b/rss")
 
 
 if __name__ == "__main__":
@@ -791,3 +903,158 @@ class NewsSourcesTests(unittest.TestCase):
 
     def test_em_dash_spaced(self):
         self.assertEqual(fold_ascii("hate\u2014it's"), "hate - it's")
+
+    def test_rss_fixes_bom_doctype_xhtml_gzip_autodiscover_and_location(self):
+        import gzip
+        from lumitron_host.marquee_feeds import _decompress_bounded, split_feed_urls
+
+        # UTF-8 BOM + benign DOCTYPE (no ENTITY / internal subset) + Atom xhtml title
+        atom_xhtml = (
+            b'\xef\xbb\xbf  <?xml version="1.0" encoding="utf-8"?>\n'
+            b'<!DOCTYPE feed PUBLIC "-//W3C//DTD Atom//EN" "http://example.com/atom.dtd">\n'
+            b'<feed xmlns="http://www.w3.org/2005/Atom">'
+            b'<entry><title type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">XHTML <b>Bold</b> Story</div></title></entry>'
+            b'</feed>'
+        )
+        self.assertEqual(parse_rss_or_atom(atom_xhtml), ["XHTML Bold Story"])
+
+        # Gzip decompression + bounded cap
+        gz = gzip.compress(_RSS_SAMPLE)
+        self.assertEqual(_decompress_bounded(gz, "gzip", MAX_FEED_BYTES), _RSS_SAMPLE)
+        self.assertEqual(_decompress_bounded(gz, "", MAX_FEED_BYTES), _RSS_SAMPLE)
+        with self.assertRaises(ValueError):
+            _decompress_bounded(gz, "gzip", 20)
+
+        # feed:// scheme normalized to https://
+        self.assertEqual(split_feed_urls("feed://example.com/rss.xml"), ["https://example.com/rss.xml"])
+
+        # HTML page autodiscovery follows <link rel="alternate" type="application/rss+xml">
+        html_page = b'<html><head><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head></html>'
+        seen: list[str] = []
+
+        def fetch(url: str, *_a) -> bytes:
+            seen.append(url)
+            if url == "https://blog.example/":
+                return html_page
+            if url == "https://blog.example/feed.xml":
+                return self._feed("Blog", "Discovered")
+            raise AssertionError(url)
+
+        self.assertEqual(fetch_news("custom", "https://blog.example/", fetch), ["Discovered one", "Discovered two"])
+        self.assertEqual(seen, ["https://blog.example/", "https://blog.example/feed.xml"])
+
+        # Comma-separated location fallback ("London, UK")
+        def geo_fetch(url: str, *_a) -> bytes:
+            if "London%2C%20UK" in url:
+                return json.dumps({"results": []}).encode()
+            if "name=London&count=10" in url:
+                return json.dumps({
+                    "results": [
+                        {"name": "London", "admin1": "Ontario", "country_code": "CA", "country": "Canada",
+                         "latitude": 42.98, "longitude": -81.24, "timezone": "America/Toronto"},
+                        {"name": "London", "admin1": "England", "country_code": "GB", "country": "United Kingdom",
+                         "latitude": 51.51, "longitude": -0.13, "timezone": "Europe/London"},
+                    ]
+                }).encode()
+            raise AssertionError(url)
+
+        loc = resolve_location("London, UK", geo_fetch)
+        self.assertEqual(loc.country_code, "GB")
+        self.assertEqual(loc.name, "London, England")
+
+        # Ambiguous 5-digit postal code (e.g. 78620 in France & Texas) prefers the host locale country
+        def zip_multi_fetch(url: str, *_a) -> bytes:
+            return json.dumps({
+                "results": [
+                    {"name": "L'Étang-la-Ville", "admin1": "Île-de-France Region", "country_code": "FR",
+                     "latitude": 48.87, "longitude": 2.06, "timezone": "Europe/Paris"},
+                    {"name": "Dripping Springs", "admin1": "Texas", "country_code": "US",
+                     "latitude": 30.19, "longitude": -98.09, "timezone": "America/Chicago"},
+                ]
+            }).encode()
+
+        self.assertEqual(resolve_location("78620", zip_multi_fetch, prefer_country="US").name, "Dripping Springs, Texas")
+        self.assertEqual(resolve_location("78620", zip_multi_fetch, prefer_country="FR").name, "L'Étang-la-Ville, Île-de-France Region")
+
+        # Local news propagates location resolution error instead of staying idle
+        mgr = MarqueeFeedManager(http_fetch=lambda *_a: json.dumps({"results": []}).encode(), clock=lambda: 100.0)
+        p = {"weather": True, "location": "NoSuchPlace", "units": "auto", "news": "local", "feed_url": ""}
+        mgr.refresh(p, active=True)
+        self.assertEqual(mgr.get_status(p)["news"]["status"], "error")
+        self.assertIn("NoSuchPlace", mgr.get_status(p)["news"]["error"])
+
+
+class MarqueeOverlayHostTests(unittest.IsolatedAsyncioTestCase):
+    def test_overlay_config_compile_merge_and_validation(self) -> None:
+        from lumitron_host.lumitron_config import apply_marquee_patch, merge_panel_config, validate_marquee
+
+        self.assertEqual(validate_marquee({"anchor": "bottom", "style": "ticker", "news": "bbc"}, strict=True), [])
+        self.assertTrue(validate_marquee({"anchor": "sideways"}, strict=True))
+        self.assertTrue(validate_marquee({"bogus": 1}, strict=True))
+
+        new, errs = apply_marquee_patch({"anchor": "bottom"}, {"news": "bbc", "location": "78701", "style": "wave"})
+        self.assertEqual(errs, [])
+        self.assertEqual(new, {"anchor": "bottom", "news": "bbc", "location": "78701", "style": "wave"})
+
+        doc = {
+            "selection": {
+                "scene": "forest",
+                "overlays": {
+                    "marquee": {"location": "78701", "feed_url": "https://x.test/rss", "news": "custom", "anchor": "top"},
+                },
+            },
+            "scenes": {
+                "fire": {"marquee": {"location": "90210", "style": "wave"}},
+            },
+        }
+        self.assertEqual(validate_config(doc), [])
+        compiled = compile_panel_config(doc)
+        self.assertEqual(compiled["selection"]["overlays"]["marquee"], {"news": "custom", "anchor": "top"})
+        self.assertEqual(compiled["scenes"]["fire"]["marquee"], {"style": "wave"})
+
+        # Stripping all keys from selection.overlays.marquee still leaves {} (keeps overlay enabled!)
+        only_host = {"selection": {"scene": "forest", "overlays": {"marquee": {"location": "78701"}}}}
+        self.assertEqual(compile_panel_config(only_host)["selection"]["overlays"]["marquee"], {})
+
+        # Phone config merge preserves host-only location and feed_url on overlays and scene overrides
+        panel_doc = {
+            "selection": {"scene": "forest", "overlays": {"marquee": {"news": "custom", "anchor": "bottom"}}},
+            "scenes": {"fire": {"marquee": {"style": "drum"}}},
+        }
+        merged = merge_panel_config(doc, panel_doc)
+        self.assertEqual(merged["selection"]["overlays"]["marquee"]["location"], "78701")
+        self.assertEqual(merged["selection"]["overlays"]["marquee"]["feed_url"], "https://x.test/rss")
+        self.assertEqual(merged["selection"]["overlays"]["marquee"]["anchor"], "bottom")
+        self.assertEqual(merged["scenes"]["fire"]["marquee"]["location"], "90210")
+
+    async def test_controller_wants_marquee_for_overlay_and_rest_api(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = Path(d) / "lumitron.json"
+            state_path = Path(d) / "state.json"
+            cfg_path.write_text('{"selection": {"scene": "forest", "overlays": {"marquee": {"news": "bbc"}}}}',
+                                encoding="utf-8")
+            ctl = LumitronController(
+                lambda: Inputs(), config_path=cfg_path, state_path=state_path, udp_port=0, tcp_port=0,
+            )
+            ctl.host = "127.0.0.1"
+            ctl.panel = {"scene": "forest", "overlays": {"marquee": True}}
+            self.assertTrue(ctl.wants_marquee())
+
+            # Overlay off -> wants_marquee is False on forest
+            await ctl.select_overlay("marquee", False)
+            ctl.panel = {"scene": "forest", "overlays": {}}
+            self.assertFalse(ctl.wants_marquee())
+
+            # Turn back on -> preserves previous marquee config (news: "bbc")
+            st = await ctl.select_overlay("marquee", True)
+            self.assertEqual(st["desired"]["selection"]["overlays"]["marquee"]["news"], "bbc")
+            self.assertTrue(ctl.wants_marquee())
+
+            # Patch global and per-scene marquee overlay options
+            code, st2 = await ctl.marquee_put({"anchor": "top", "location": "78701"})
+            self.assertEqual(code, 200)
+            self.assertEqual(st2["desired"]["selection"]["overlays"]["marquee"]["anchor"], "top")
+            code, st3 = await ctl.marquee_put({"scene": "forest", "style": "wave"})
+            self.assertEqual(code, 200)
+            self.assertEqual(st3["desired"]["settings"]["scenes"]["forest"]["marquee"]["style"], "wave")
+            self.assertEqual(st3["desired"]["settings"]["scenes"]["forest"]["marquee"]["anchor"], "top")

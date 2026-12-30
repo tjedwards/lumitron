@@ -961,10 +961,10 @@ RANDOM_DEFAULT_S = 30
 
 
 def random_pool():
-    """Scenes "random" cycles through: every ambient and clock scene but blank and itself. Live scenes (screen
-    mirror, mouse) need the PC streaming to them, and notify scenes are never selectable."""
+    """Scenes "random" cycles through: every ambient and clock scene but blank, marquee and itself.
+    Live scenes (screen mirror, mouse) need the PC streaming to them, and notify scenes are never selectable."""
     return [n for n, e in SCENES.items()
-            if e.get("kind") in ("ambient", "clock") and n not in ("blank", RANDOM_SCENE)]
+            if e.get("kind") in ("ambient", "clock") and n not in ("blank", "marquee", RANDOM_SCENE)]
 
 # Built-in "blank" scene (module == "scenes"): black frames through Output so overlays still draw.
 TITLE = "BLANK"

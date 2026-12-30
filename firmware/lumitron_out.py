@@ -349,6 +349,10 @@ class Overlay:
         """True if the overlay would look different now (event-driven scenes re-present)."""
         return False
 
+    def frame_ms(self):
+        """Desired frame interval in ms while this overlay is animating, or None."""
+        return None
+
     def draw(self, out):
         pass
 
@@ -458,6 +462,16 @@ class Output:
         # scene scale (lut_key) stays the same (blank scene, held frames, rel x global unchanged)
         return tuple(self._ov_shown(ov) for ov in self.overlays) + (int(self.ov_master * 4000),)
 
+    def overlay_frame_ms(self):
+        """Minimum requested frame interval (ms) across visible overlays, or None."""
+        best = None
+        for ov in self.overlays:
+            if self._ov_shown(ov):
+                ms = ov.frame_ms()
+                if ms is not None and (best is None or ms < best):
+                    best = ms
+        return best
+
     def needs_refresh(self):
         """True when a re-present would change the output: fade/dim level, overlay content or
         visibility, or a power-rail change / over-budget frame (event-driven scenes that hold
@@ -504,18 +518,7 @@ class Output:
 
     def ov_set(self, px, r, g, b):
         """Set visible pixel px (row-major y * cols + x) to PWM (r, g, b)."""
-        o = self.idxb[px]
-        nb = self.nb
-        offs = self._ov_offs
-        old = self._ov_old
-        d = 0
-        for k, v in ((self.ro, r), (self.go, g), (self.bo, b)):
-            i = o + k
-            offs.append(i)
-            old.append(nb[i])
-            d += v - nb[i]
-            nb[i] = v
-        self._ov_delta += d
+        self.ov_blend(px, r, g, b, 256)
 
     def ov_dim(self, px, k_q8):
         """Darken visible pixel px to k_q8 / 256 of its current output."""
@@ -530,6 +533,23 @@ class Output:
             old.append(v)
             nv = (v * k_q8) >> 8
             d += nv - v
+            nb[i] = nv
+        self._ov_delta += d
+
+    def ov_blend(self, px, r, g, b, alpha_q8):
+        """Blend PWM (r, g, b) over visible pixel px at alpha_q8 / 256 in linear light."""
+        if alpha_q8 <= 0:
+            return
+        o, nb, offs, old, d = self.idxb[px], self.nb, self._ov_offs, self._ov_old, 0
+        full = alpha_q8 >= 256
+        ia = 0 if full else 256 - alpha_q8
+        for k, v in ((self.ro, r), (self.go, g), (self.bo, b)):
+            i = o + k
+            cur = nb[i]
+            offs.append(i)
+            old.append(cur)
+            nv = v if full else ((v * alpha_q8 + cur * ia) >> 8)
+            d += nv - cur
             nb[i] = nv
         self._ov_delta += d
 

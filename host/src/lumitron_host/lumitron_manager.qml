@@ -402,12 +402,24 @@ ApplicationWindow {
                         }
                         Rectangle { Layout.fillWidth: true; Layout.topMargin: 6; height: 1; color: "#14FFFFFF" }
                         SectionLabel { text: "Overlays" }
-                        SceneTile {      // first click selects the clock (turning it on if off); a click on the selected tile toggles it
-                            item: Store.clockItem; active: Store.clockOn; inspected: Store.inspectedKey === "overlay:clock"
-                            onClicked: {
-                                if (inspected) { Store.setClock(!Store.clockOn); return; }
-                                Store.inspectedKey = "overlay:clock";
-                                if (!Store.clockOn) Store.setClock(true);
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            SceneTile {      // first click selects the clock (turning it on if off); a click on the selected tile toggles it
+                                item: Store.clockItem; active: Store.clockOn; inspected: Store.inspectedKey === "overlay:clock"
+                                onClicked: {
+                                    if (inspected) { Store.setClock(!Store.clockOn); return; }
+                                    Store.inspectedKey = "overlay:clock";
+                                    if (!Store.clockOn) Store.setClock(true);
+                                }
+                            }
+                            SceneTile {      // marquee overlay: scrolling messages, weather, alerts and news over any scene
+                                item: Store.marqueeItem; active: Store.marqueeOn; inspected: Store.inspectedKey === "overlay:marquee"
+                                onClicked: {
+                                    if (inspected) { Store.setMarquee(!Store.marqueeOn); return; }
+                                    Store.inspectedKey = "overlay:marquee";
+                                    if (!Store.marqueeOn) Store.setMarquee(true);
+                                }
                             }
                         }
                         SharePaste { Layout.fillWidth: true; Layout.topMargin: 6 }

@@ -14,8 +14,10 @@ from typing import Any
 from . import oslayer
 from .lumitron_config import (
     LUMITRON_CONFIG_PATH,
+    MARQUEE_KEYS,
     ConfigUnreadable,
     apply_clock_patch,
+    apply_marquee_patch,
     apply_settings_patch,
     compile_panel_config,
     load_lumitron_file,
@@ -31,7 +33,10 @@ STATE_PATH = oslayer.current().paths.state_dir / "lumitron_state.json"  # Linux:
 ASSETS_DIR = Path(__file__).resolve().parent / "lumitron_assets"
 TOKEN_MASK = "********"
 PUSH_DEBOUNCE_S = 1.0
-OVERLAY_DEFAULTS: dict[str, dict[str, Any]] = {"clock": {"layout": "row"}}
+OVERLAY_DEFAULTS: dict[str, dict[str, Any]] = {
+    "clock": {"layout": "row"},
+    "marquee": {"anchor": "bottom", "style": "ticker"},
+}
 REPORTED_KEYS = (
     "scene", "playing", "scene_seq", "pending", "scene_error", "selection", "config_hash",
     "boot_id", "dim", "rail", "led", "overlays", "clock", "time_valid", "orientation",
@@ -568,6 +573,15 @@ class LumitronApiMixin:
         top_ov = cfg.get("overlays") if isinstance(cfg.get("overlays"), dict) else {}
         cached = (self.cache.get("overlay_cfg") or {}).get(name)
         fallback = next((v for v in (top_ov.get(name), cached) if isinstance(v, dict)), None)
+        if fallback is None and name == "marquee":
+            # Carry over any legacy scenes.marquee.params the first time the marquee overlay is enabled.
+            sc = cfg.get("scenes") if isinstance(cfg.get("scenes"), dict) else {}
+            mq_sc = sc.get("marquee") if isinstance(sc.get("marquee"), dict) else {}
+            lp = mq_sc.get("params") if isinstance(mq_sc.get("params"), dict) else None
+            if lp:
+                carried = {k: copy.deepcopy(v) for k, v in lp.items() if k in MARQUEE_KEYS and v is not None}
+                if carried:
+                    fallback = {**OVERLAY_DEFAULTS["marquee"], **carried}
         return sel, ov, fallback
 
     async def select_overlay(self, overlay: str, show: bool) -> dict[str, Any]:
@@ -651,6 +665,63 @@ class LumitronApiMixin:
                 return 422, {"errors": errors}
             self._commit(cfg)
         logger.info("Lumitron clock options for %s: %s", scene, "updated" if own is not None else "customized")
+        return 200, self.get_state()
+
+    async def marquee_put(self, patch: Any) -> tuple[int, dict[str, Any]]:
+        """Partial marquee overlay patch. ``"scene": name`` edits that scene's own options
+        (``scenes.<name>.marquee``); without it: global ``selection.overlays.marquee``."""
+        scene = None
+        if isinstance(patch, dict) and "scene" in patch:
+            patch = dict(patch)
+            scene = patch.pop("scene")
+            names = self.scene_names()
+            if not isinstance(scene, str) or not scene:
+                return 422, {"errors": [{"where": "scene", "error": "must be a scene name"}]}
+            if names is not None and scene not in names:
+                return 422, {"errors": [{"where": "scene", "error": f"the panel has no {scene!r} scene"}]}
+        async with self._config_lock:
+            try:
+                cfg = self.store.load_writable()
+            except ConfigUnreadable as e:
+                return 409, {"error": f"{e}: fix lumitron.json by hand first"}
+            sel, ov, fallback = self._overlay_state(cfg, "marquee")
+            cur = ov.get("marquee")
+            on = isinstance(cur, dict)
+            base = cur if on else (
+                fallback if cur is None else ((self.cache.get("overlay_cfg") or {}).get("marquee") or {})
+            )
+            if scene is not None:
+                return self._scene_marquee_put(cfg, scene, base if isinstance(base, dict) else {}, patch)
+            new, errors = apply_marquee_patch(base if isinstance(base, dict) else {}, patch)
+            if errors:
+                return 422, {"errors": errors}
+            if on:
+                if new != cur:
+                    ov["marquee"] = new
+                    sel["overlays"] = ov
+                    cfg["selection"] = sel
+                    self._commit(cfg)
+            else:
+                self.cache.setdefault("overlay_cfg", {})["marquee"] = new
+                save_state_cache(self.cache, self.state_path)
+        return 200, self.get_state()
+
+    def _scene_marquee_put(self, cfg: dict[str, Any], scene: str, glob: dict[str, Any],
+                           patch: Any) -> tuple[int, dict[str, Any]]:
+        scenes = copy.deepcopy(cfg["scenes"]) if isinstance(cfg.get("scenes"), dict) else {}
+        entry = scenes[scene] if isinstance(scenes.get(scene), dict) else {}
+        own = entry.get("marquee")
+        new, errors = apply_marquee_patch(own if isinstance(own, dict) else glob, patch)
+        if errors:
+            return 422, {"errors": [{**e, "where": f"scenes.{scene}.{e['where']}" if e["where"] else e["where"]}
+                                    for e in errors]}
+        if new != own:
+            scenes[scene] = {**entry, "marquee": new}
+            cfg["scenes"] = scenes
+            if errors := validate_config(cfg):
+                return 422, {"errors": errors}
+            self._commit(cfg)
+        logger.info("Lumitron marquee options for %s: %s", scene, "updated" if own is not None else "customized")
         return 200, self.get_state()
 
     async def save_pairing(self, device_id: str, token: str) -> None:

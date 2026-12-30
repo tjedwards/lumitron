@@ -131,14 +131,17 @@ QtObject {
     readonly property bool clockOn: overlays.clock !== undefined ? Boolean(overlays.clock) : Boolean(obj(reported.overlays).clock)
     readonly property var clockItem: ({ "name": "clock", "title": "Clock", "kind": "overlay", "isOverlay": true,
                                         "thumb": "lumitron_assets/clock.png", "color": "#ffaa5a" })
-    // the scene on the panel now (or the one it is switching to): the clock's "this scene" layer
-    // (not the hidden full-screen "clock" scene, which hides the overlay, nor the hidden
-    // share-code "picture" scene, which isn't in the scene list)
+    readonly property bool marqueeOn: overlays.marquee !== undefined ? Boolean(overlays.marquee) : Boolean(obj(reported.overlays).marquee)
+    readonly property var marqueeItem: ({ "name": "marquee", "title": "Marquee", "kind": "overlay", "isOverlay": true,
+                                          "thumb": "lumitron_assets/marquee.png", "color": "#ffb43c" })
+    // the scene on the panel now (or the one it is switching to): overlays' "this scene" layer
+    // (not the hidden full-screen "clock" / "marquee" scenes, nor the hidden "picture" scene)
     readonly property string playingScene: {
         var s = switching.status === "switching" && switching.target ? switching.target : (reported.scene || st.selection || "");
-        return (s === "clock" || s === "picture") ? "" : s;
+        return (s === "clock" || s === "marquee" || s === "picture") ? "" : s;
     }
     readonly property var inspected: inspectedKey === "overlay:clock" ? clockItem
+        : inspectedKey === "overlay:marquee" ? marqueeItem
         : (scenes.find((s) => s.name === inspectedKey) || scenes[0] || null)
     readonly property string status: push.error ? "Push failed: " + push.error
         : !apiUp ? "Lumitron offline"
@@ -224,7 +227,7 @@ QtObject {
         if (fail && fail !== lastFail) failed(sw.error);      // each failure is toasted once
         if (fail || sw.status !== "failed") lastFail = fail;  // a new switch re-arms it
         var cur = obj(body.reported).scene || body.selection || "";
-        if (inspectedKey === "" && cur && cur !== "clock") inspectedKey = cur;
+        if (inspectedKey === "" && cur && cur !== "clock" && cur !== "marquee") inspectedKey = cur;
         var uf = obj(body.ui_focus);
         var fseq = Number(uf.seq || 0);
         if (fseq > lastFocusSeq) {
@@ -267,7 +270,7 @@ QtObject {
     function loadScenes() {
         request("GET", "/lumitron/scenes", null, function(code, body) {
             if (code !== 200 || !body) return;
-            var list = (body.scenes || []).filter((s) => s && s.name && s.name !== "clock");
+            var list = (body.scenes || []).filter((s) => s && s.name && s.name !== "clock" && s.name !== "marquee");
             var sig = JSON.stringify(list.map((s) => [s.name, s.title, s.kind, s.thumb, s.hdr, s.color, s.options]));
             if (sig !== scenesSig) { scenesSig = sig; scenes = list; }  // rebuild the grid only on a change
             if (inspectedKey === "" && list.length > 0) inspectedKey = list[0].name;
@@ -400,6 +403,14 @@ QtObject {
     function sceneClock(name) {          // a scene's own clock options, or null (it uses the global ones)
         var c = obj(obj(settings.scenes)[name]).clock;
         return c !== null && typeof c === "object" ? c : null;
+    }
+    function setMarquee(show) { send("POST", "/lumitron/select", { "overlay": "marquee", "show": show }, true); }
+    function patchMarquee(changes, scene) {
+        send("PUT", "/lumitron/overlay/marquee", scene ? Object.assign({ "scene": scene }, changes) : changes, true);
+    }
+    function sceneMarquee(name) {        // a scene's own marquee overlay options, or null
+        var m = obj(obj(settings.scenes)[name]).marquee;
+        return m !== null && typeof m === "object" ? m : null;
     }
     function sceneTitle(name) { var s = scenes.find((x) => x.name === name); return s ? s.title || name : name; }
     function setOverride(name, key, val) { send("PUT", "/lumitron/settings", { "scenes": { [name]: { [key]: val } } }, false); }

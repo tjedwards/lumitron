@@ -31,16 +31,35 @@ ColumnLayout {
     onTargetChanged: { send(); local = ({}); picker.close(); }  // a layer switch never carries edits across
 
     function get(key) {
-        if (local[key] !== undefined) return local[key];
+        if (local[key] !== undefined) return local[key] !== null ? local[key] : defaults[key];
         if (key === "opacity" && clock && (clock.opacity === undefined || clock.opacity === null)
                 && typeof clock.box_pct === "number")
             return 100 - clock.box_pct;   // the legacy form
         return clock && clock[key] !== undefined && clock[key] !== null ? clock[key] : defaults[key];
     }
+    readonly property string nudgeKey: get("layout") + ":" + get("anchor")
+    function effectiveOffsets() {
+        var out = Object.assign({}, (clock && clock.offsets) || {});
+        if (local.offsets) {
+            for (var k in local.offsets) {
+                if (local.offsets[k] === null) delete out[k];
+                else out[k] = local.offsets[k];
+            }
+        }
+        return out;
+    }
+    function currentOffset() {
+        var offs = effectiveOffsets();
+        if (offs[nudgeKey] !== undefined) return offs[nudgeKey];
+        if (Object.keys(offs).length > 0) return [0, 0];
+        return get("offset");
+    }
+    readonly property var curOffset: currentOffset()
     function rgbOf(key) { return (local.colors || {})[key] || (clock && clock.colors && clock.colors[key]) || [255, 196, 140]; }
-    function merged(o, changes) {       // a new object; colors merge per key, like the daemon does
+    function merged(o, changes) {       // a new object; colors & offsets merge per key, like the daemon does
         var r = Object.assign({}, o, changes);
         if (changes.colors) r.colors = Object.assign({}, o.colors, changes.colors);
+        if (changes.offsets) r.offsets = Object.assign({}, o.offsets, changes.offsets);
         return r;
     }
     function edit(changes) {
@@ -60,6 +79,10 @@ ColumnLayout {
                 var bc = b.colors || {}, c = {};
                 for (var ck in globalChanges.colors) c[ck] = bc[ck] !== undefined ? bc[ck] : null;
                 p.colors = c;
+            } else if (k === "offsets") {
+                var bo = b.offsets || {}, om = {};
+                for (var ok in globalChanges.offsets) om[ok] = bo[ok] !== undefined ? bo[ok] : null;
+                p.offsets = om;
             } else if (k === "opacity" && (b.opacity === undefined || b.opacity === null) && typeof b.box_pct === "number") {
                 p.box_pct = b.box_pct;      // the legacy form it was stored in
             } else {
@@ -88,9 +111,16 @@ ColumnLayout {
         pending = ({});
         if (Object.keys(p).length) Store.patchClock(p, pendingTarget);
     }
+    function setNudge(val) {
+        var ch = { "offsets": { [nudgeKey]: val } };
+        if (clock && clock.offset !== undefined && clock.offset !== null) ch.offset = null;
+        edit(ch);
+    }
     function nudge(dx, dy) {
-        var o = get("offset");
-        edit({ "offset": [Math.max(-10, Math.min(10, o[0] + dx)), Math.max(-10, Math.min(10, o[1] + dy))] });
+        var o = currentOffset();
+        var nx = Math.max(-10, Math.min(10, o[0] + dx));
+        var ny = Math.max(-10, Math.min(10, o[1] + dy));
+        setNudge(nx === 0 && ny === 0 ? null : [nx, ny]);
     }
     Timer { id: flush; interval: 220; onTriggered: cs.send() }
 
@@ -202,8 +232,9 @@ ColumnLayout {
                 }
             }
             Column {
-                spacing: 4
-                Text { text: "Nudge  " + cs.get("offset")[0] + ", " + cs.get("offset")[1]; color: Theme.dim; font.pixelSize: 11 }
+                spacing: 3
+                Text { text: "Nudge  " + cs.curOffset[0] + ", " + cs.curOffset[1]; color: Theme.dim; font.pixelSize: 11 }
+                Text { text: cs.get("layout") + " · " + cs.get("anchor"); color: Theme.faint; font.pixelSize: 10 }
                 Grid {
                     columns: 3; spacing: 3
                     Repeater {
@@ -212,7 +243,7 @@ ColumnLayout {
                             required property var modelData
                             width: 24; height: 22; size: 9
                             text: modelData[0]; opacity: text ? 1 : 0; enabled: text !== ""
-                            onClicked: text === "●" ? cs.edit({ "offset": [0, 0] }) : cs.nudge(modelData[1], modelData[2])
+                            onClicked: text === "●" ? cs.setNudge(null) : cs.nudge(modelData[1], modelData[2])
                         }
                     }
                 }

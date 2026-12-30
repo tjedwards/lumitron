@@ -2820,7 +2820,8 @@ def check_picture():
           and st == {"w": 21, "h": 31, "frames": 4, "badge": True} and lp._badge in c.out.overlays,
           "picture: show() leases the hidden scene and lights the badge (%s)" % st)
     check("picture" in scenes.SCENES and scenes.SCENES["picture"]["kind"] == "notify"
-          and lp.HIDE_OVERLAYS == ("picture", "clock"), "picture: hidden notify scene hides its badge and the clock")
+          and lp.HIDE_OVERLAYS == ("picture", "clock", "marquee"),
+          "picture: hidden notify scene hides its badge, clock and marquee overlays")
     c.apply_pushed_config({"selection": {"scene": "fire"}, "wifi": False, "control": False})
     check(lp._badge in c.out.overlays, "picture: a lit badge survives a config apply")
     c.switch_to = "picture"                           # queued behind the old scene's fade-out
@@ -4497,13 +4498,13 @@ def check_marquee():
     check(entry.get("module") == "demo_marquee" and entry.get("kind") == "ambient" and entry.get("title") == "Marquee"
           and entry.get("needs_pc") is False and entry.get("hdr") is False
           and abs(entry.get("max_brightness", 0) - demo_marquee.BRIGHTNESS) < 1e-9 and demo_marquee.BRIGHTNESS == 0.18
-          and demo_marquee.FRAME_MS == 33 and demo_marquee.HIDE_OVERLAYS == ("clock",)
+          and demo_marquee.FRAME_MS == 33 and demo_marquee.HIDE_OVERLAYS == ("clock", "marquee")
           and scenes.DEFAULT_SCENE != "marquee",
-          "marquee scene registered: ambient, no HDR, no PC needed, 0.18, 30 FPS, hides the clock overlay")
+          "marquee scene registered: ambient, no HDR, no PC needed, 0.18, 30 FPS, hides clock and marquee overlays")
     names = list(scenes.SCENES)
     check(names.index("marquee") == names.index("aurora") + 1 and names.index("marquee") < names.index("screen")
-          and "marquee" in scenes.random_pool(),
-          "marquee sits right after aurora (before screen) and is in the random pool")
+          and "marquee" not in scenes.random_pool(),
+          "marquee sits right after aurora (before screen) and stays out of random_pool (overlay is primary)")
     opts = {o["key"]: o for o in entry["options"]}
     check(list(opts) == ["message", "show_time", "clock_24h", "weather", "location", "units", "news", "feed_url", "style",
                          "dashboard", "orientation", "font", "theme", "color", "smooth", "speed", "hold"],
@@ -4825,6 +4826,214 @@ def check_marquee():
           "playlist: nothing to show -> LUMITRON; no valid RTC -> no clock/date items")
     ctx, _ = msh.run_scene("21x32", {}, frames=30, feed=msh.FEED)
     check(msh.FakeLink.last is not None and msh.FakeLink.last.closed, "marquee: the link is closed when the scene stops")
+
+    # --- ov_marquee overlay: validation, all styles/anchors/blockings, blending, coordinator integration
+    import lumitron_mock
+    import ov_marquee
+    from lumitron_out import Output
+    check(ov_marquee.validate_settings({"message": "Hi {sun}", "anchor": "bottom", "style": "ticker",
+                                        "blocking": "box", "opacity": 75, "news": "bbc"}) is None,
+          "ov_marquee: valid overlay settings accepted")
+    check(ov_marquee.validate_settings({"anchor": "diagonal"}) is not None
+          and ov_marquee.validate_settings({"style": "bogus"}) is not None
+          and ov_marquee.validate_settings({"opacity": 120}) is not None
+          and ov_marquee.validate_settings({"message": "x" * 201}) is not None
+          and ov_marquee.validate_settings({"offset": [1, 2, 3]}) is not None,
+          "ov_marquee: invalid overlay settings rejected")
+
+    # Render overlay over a lit scene across all 7 styles, 3 anchors, and 3 blockings
+    cfg_21 = devices.get_device_config("21x31")
+    idx_21 = devices.build_index_table(cfg_21)
+    ov_bad = []
+    for st in ov_marquee.STYLES:
+        for an in ("top", "middle", "bottom"):
+            for blk in ("none", "box", "shadow"):
+                np_m = lumitron_mock.MockNeoPixel(None, cfg_21["num_leds"], cfg=cfg_21, title="OV")
+                pwr_m = Power(cfg_21)
+                out_m = Output(cfg_21, idx_21, np_m, pwr_m, brightness=0.20)
+                for k in range(0, len(out_m.fb), 3):
+                    out_m.fb[k], out_m.fb[k + 1], out_m.fb[k + 2] = 40, 80, 120
+                fl = msh.FakeLink(msh.FEED)
+                ov = ov_marquee.MarqueeOverlay(
+                    cfg_21,
+                    {"message": "Hello {sun}", "style": st, "anchor": an, "blocking": blk, "opacity": 70, "news": "bbc"},
+                    link=fl,
+                )
+                out_m.overlays.append(ov)
+                base_frame = bytearray(out_m.nb)
+                try:
+                    for _ in range(3):
+                        out_m.present()
+                    # Advance item_t0 so scrolling text enters the visible canvas (at 200 ms cards are sliding in)
+                    ov._item_t0 = ov_marquee.ticks_ms() - (200 if st in ("cards", "departure") else 900)
+                    out_m.present()
+                    if out_m.overlay_frame_ms() != demo_marquee.FRAME_MS:
+                        ov_bad.append((st, an, blk, "frame_ms=%r" % (out_m.overlay_frame_ms(),)))
+                except Exception as e:
+                    ov_bad.append((st, an, blk, repr(e)))
+                # Output restored cleanly after present() (no ghosts in raw scene buffer)
+                if out_m._ov_offs:
+                    ov_bad.append((st, an, blk, "unrestored"))
+    check(not ov_bad, "ov_marquee: 7 styles x 3 anchors x 3 blockings composite cleanly over live scene %s" % (ov_bad[:3],))
+
+    # Coordinator integration: selection.overlays.marquee, per-scene override, UDP link lifecycle, PIN hide
+    co_m = _coord_1a()
+    co_m.apply_pushed_config({
+        "selection": {"scene": "fire", "overlays": {"marquee": {"anchor": "bottom", "news": "bbc"}}},
+        "scenes": {"matrix": {"marquee": {"anchor": "top", "style": "wave"}}},
+        "wifi": False, "control": False,
+    })
+    mq_ov = co_m._find_overlay("marquee")
+    check(mq_ov is not None and mq_ov.anchor == "bottom" and co_m.overlay_states().get("marquee") is True
+          and co_m._marquee_link is not None,
+          "ov_marquee: coordinator creates marquee overlay + UDP 5011 link from config")
+    co_m._sync_clock("matrix")
+    mq_ov2 = co_m._find_overlay("marquee")
+    check(mq_ov2 is mq_ov and mq_ov2.anchor == "top" and mq_ov2.style == "wave"
+          and mq_ov2.link is co_m._marquee_link,
+          "ov_marquee: per-scene scenes.<name>.marquee override updates in place keeping instance and UDP link")
+    # Config push preserves marquee playback state (item_no, playlist index, scroll progress)
+    mq_ov.sc.feed = [("n", 0, "Headline %d" % k) for k in range(6)]
+    mq_ov.sc.playlist.rebuild(mq_ov.mcfg, mq_ov.sc.feed, True)
+    mq_ov.sc.playlist.i = 3
+    mq_ov.sc.item_no = 5
+    mq_ov._item_t0 = ov_marquee.ticks_ms() - 2000
+    co_m.apply_pushed_config({
+        "selection": {"scene": "fire", "overlays": {"marquee": {"anchor": "top", "news": "bbc", "speed": 2.0, "opacity": 50}}},
+        "wifi": False, "control": False,
+    })
+    mq_ov3 = co_m._find_overlay("marquee")
+    el_after = ov_marquee.ticks_diff(ov_marquee.ticks_ms(), mq_ov3._item_t0)
+    check(mq_ov3 is mq_ov and mq_ov3.sc.playlist.i == 3 and mq_ov3.sc.item_no == 5
+          and mq_ov3.opacity == 50 and 700 <= el_after <= 1300,
+          "ov_marquee: config push preserves playlist index and rescales scroll position (el=%d, i=%d)" % (el_after, mq_ov3.sc.playlist.i))
+    co_m.set_pin_overlay("1234")
+    check(co_m._find_overlay("marquee").visible is False, "ov_marquee: hidden while pairing PIN is shown")
+    co_m.set_pin_overlay(None)
+    check(co_m._find_overlay("marquee").visible is True, "ov_marquee: restored when pairing PIN clears")
+    co_m.apply_pushed_config({"selection": {"scene": "fire", "overlays": {"marquee": False}},
+                              "wifi": False, "control": False})
+    check(co_m._find_overlay("marquee") is None and co_m._marquee_link is None,
+          "ov_marquee: turning overlay off removes it and closes UDP 5011 link")
+
+    # Per-mode offsets & style-specific sub-options (clock + marquee)
+    import ov_clock
+    check(ov_clock.validate_settings({"offsets": {"row:tr": [2, -1], "large:center": [0, 3]}}) is None
+          and ov_clock.validate_settings({"offsets": {"row:tr": [99, 0]}}) is not None
+          and ov_clock.validate_settings({"offsets": "bad"}) is not None,
+          "ov_clock: validates per-mode offsets map")
+    clk_a = ov_clock.ClockOverlay(cfg_21, {"layout": "row", "anchor": "tr", "offset": [5, 5],
+                                           "offsets": {"row:tr": [2, -1], "large:center": [0, 3]}})
+    clk_b = ov_clock.ClockOverlay(cfg_21, {"layout": "large", "anchor": "center", "offset": [5, 5],
+                                           "offsets": {"row:tr": [2, -1], "large:center": [0, 3]}})
+    clk_c = ov_clock.ClockOverlay(cfg_21, {"layout": "stack", "anchor": "bl", "offset": [5, 5],
+                                           "offsets": {"row:tr": [2, -1]}})
+    clk_leg = ov_clock.ClockOverlay(cfg_21, {"layout": "stack", "anchor": "bl", "offset": [5, 5]})
+    check(clk_a.offset == (2, -1) and clk_b.offset == (0, 3) and clk_c.offset == (0, 0) and clk_leg.offset == (5, 5),
+          "ov_clock: resolves per-mode offsets and falls back to legacy offset only when offsets is absent")
+
+    check(ov_marquee.validate_settings({"align": "left", "wave_amp": 4, "diag_angle": -30, "drum_mag": 3.0,
+                                        "offsets": {"stacked:upright:tiny:left": [-1, 0]}}) is None
+          and ov_marquee.validate_settings({"align": "justify"}) is not None
+          and ov_marquee.validate_settings({"wave_amp": 7}) is not None
+          and ov_marquee.validate_settings({"diag_angle": 60}) is not None
+          and ov_marquee.validate_settings({"drum_mag": 4.0}) is not None
+          and ov_marquee.validate_settings({"offsets": {"k": [99, 0]}}) is not None,
+          "ov_marquee: validates align, wave_amp, diag_angle, drum_mag and per-mode offsets")
+    mq_s1 = ov_marquee.MarqueeOverlay(cfg_21, {
+        "style": "stacked", "orientation": "upright", "font": "tiny", "align": "left", "offset": [9, 9],
+        "offsets": {"stacked:upright:tiny:left": [-1, 0], "ticker:upright:classic:bottom": [0, 3]},
+    })
+    mq_s2 = ov_marquee.MarqueeOverlay(cfg_21, {
+        "style": "ticker", "orientation": "upright", "font": "classic", "anchor": "bottom", "offset": [9, 9],
+        "offsets": {"stacked:upright:tiny:left": [-1, 0], "ticker:upright:classic:bottom": [0, 3]},
+    })
+    mq_s3 = ov_marquee.MarqueeOverlay(cfg_21, {
+        "style": "cards", "orientation": "upright", "font": "tiny", "anchor": "top", "offset": [9, 9],
+        "offsets": {"stacked:upright:tiny:left": [-1, 0]},
+    })
+    mq_leg = ov_marquee.MarqueeOverlay(cfg_21, {"style": "cards", "offset": [4, -2]})
+    check((mq_s1.sc.dx, mq_s1.sc.dy) == (-1, 0) and (mq_s2.sc.dx, mq_s2.sc.dy) == (0, 3)
+          and (mq_s3.sc.dx, mq_s3.sc.dy) == (0, 0) and (mq_leg.sc.dx, mq_leg.sc.dy) == (4, -2),
+          "ov_marquee: resolves per-mode offsets and falls back to legacy offset only when offsets is absent")
+    # Style sub-options affect rendered parameters (align, wave_amp, diag_angle, drum_mag)
+    mq_w = ov_marquee.MarqueeOverlay(cfg_21, {"style": "wave", "wave_amp": 5, "font": "tiny"})
+    mq_dp = ov_marquee.MarqueeOverlay(cfg_21, {"style": "diagonal", "diag_angle": 30, "font": "tiny"})
+    mq_dn = ov_marquee.MarqueeOverlay(cfg_21, {"style": "diagonal", "diag_angle": -30, "font": "tiny"})
+    mq_dr1 = ov_marquee.MarqueeOverlay(cfg_21, {"style": "drum", "drum_mag": 1.2, "font": "tiny"})
+    mq_dr2 = ov_marquee.MarqueeOverlay(cfg_21, {"style": "drum", "drum_mag": 3.2, "font": "tiny"})
+    check(mq_w.sc.amp == 5 and mq_dp.sc.diag_slope > 0 and mq_dn.sc.diag_slope < 0
+          and mq_dr1.sc._drum_geo()[0] > mq_dr2.sc._drum_geo()[0],
+          "ov_marquee: wave_amp, diag_angle (+/-) and drum_mag drive rendering geometry")
+    # Stacked left vs right aligns pixels to opposite sides of the panel
+    xs_align = {}
+    for al in ("left", "center", "right"):
+        ov_al = ov_marquee.MarqueeOverlay(cfg_21, {"style": "stacked", "align": al, "font": "tiny", "message": "A"})
+        ov_al.sc.prep_run(("custom", "A"))
+        ov_al.sc.draw(700, 700)
+        xs = [i % ov_al.sc.VW for i in ov_al.sc.touched]
+        xs_align[al] = sum(xs) / float(len(xs)) if xs else -1
+    check(0 <= xs_align["left"] < xs_align["center"] < xs_align["right"] < 21,
+          "ov_marquee: stacked align left < center < right (%r)" % (xs_align,))
+
+    # Cards sub-options: card_step (partial vertical overlap scroll) & card_pan (keep words whole + horizontal pan)
+    check(ov_marquee.validate_settings({"card_step": 50, "card_pan": True}) is None
+          and ov_marquee.validate_settings({"card_step": 10}) is not None
+          and ov_marquee.validate_settings({"card_step": 120}) is not None
+          and ov_marquee.validate_settings({"card_pan": "yes"}) is not None,
+          "ov_marquee: validates card_step (25..100) and card_pan (bool)")
+    # Short single-page item: no partial scroll and no pan even when both are enabled
+    ov_fit = ov_marquee.MarqueeOverlay(cfg_21, {"style": "cards", "font": "tiny", "card_step": 50, "card_pan": True})
+    ov_fit.sc.prep_run(("custom", "{sun} 72{deg}F Clear"))
+    check(ov_fit.sc.stops is None and ov_fit.sc.page_over == [0],
+          "ov_marquee cards: short item that fits uses normal single card without partial scroll or pan")
+    # Multi-page item with card_step=50 creates overlapping vertical stops and finishes cleanly
+    headline = "BBC: International summit reaches agreement on climate targets today"
+    ov_step = ov_marquee.MarqueeOverlay(cfg_21, {"style": "cards", "font": "tiny", "card_step": 50, "hold": 0.5})
+    ov_step.sc.prep_run(("news", headline))
+    stops = ov_step.sc.stops
+    check(stops is not None and len(stops) >= 3 and stops[1][1] < stops[0][2],
+          "ov_marquee cards: card_step=50 builds overlapping scroll stops (%r)" % (stops[:3] if stops else stops,))
+    done_step = False
+    for tm in range(0, 60000, 150):
+        for i in ov_step.sc.touched:
+            ov_step.sc.cov[i] = 0
+        del ov_step.sc.touched[:]
+        d, _ = ov_step.sc.draw(tm, tm)
+        if d:
+            done_step = True
+            break
+    check(done_step, "ov_marquee cards: card_step=50 completes full scroll timeline cleanly")
+    # card_pan=True keeps wide words intact and pans only over-wide lines horizontally
+    ov_pan = ov_marquee.MarqueeOverlay(cfg_21, {"style": "cards", "font": "tiny", "card_pan": True, "hold": 0.5})
+    ov_pan.sc.prep_run(("custom", "Hi Lumitron"))
+    check(len(ov_pan.sc.lines) == 2 and ov_pan.sc.page_over[0] > 0,
+          "ov_marquee cards: card_pan=True keeps wide word whole on one line (over=%r)" % (ov_pan.sc.page_over,))
+    ov_pan.sc.draw(600, 600)   # lead pause (left-aligned)
+    snap_lead = bytes(ov_pan.sc.cov)
+    for i in ov_pan.sc.touched:
+        ov_pan.sc.cov[i] = 0
+    del ov_pan.sc.touched[:]
+    ov_pan.sc.draw(2200, 2200)  # panned left to end of word
+    snap_end = bytes(ov_pan.sc.cov)
+    check(snap_lead != snap_end and any(snap_end),
+          "ov_marquee cards: card_pan=True pans over-wide line horizontally during hold")
+    # Both card_step=50 and card_pan=True together render and complete cleanly
+    ov_both = ov_marquee.MarqueeOverlay(cfg_21, {"style": "cards", "font": "tiny", "card_step": 50,
+                                                 "card_pan": True, "hold": 0.5})
+    ov_both.sc.prep_run(("news", headline))
+    done_both = False
+    for tm in range(0, 60000, 150):
+        for i in ov_both.sc.touched:
+            ov_both.sc.cov[i] = 0
+        del ov_both.sc.touched[:]
+        d, _ = ov_both.sc.draw(tm, tm)
+        if d:
+            done_both = True
+            break
+    check(ov_both.sc.stops is not None and any(s[4] > 0 for s in ov_both.sc.stops) and done_both,
+          "ov_marquee cards: card_step=50 + card_pan=True combine cleanly")
+
     lumitron_time.time_valid, lumitron_time.local_time = saved_time
 
 

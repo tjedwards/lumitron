@@ -243,6 +243,11 @@ class MarqueeLinkSender:
         """Wake the sender loop immediately (e.g. after a settings change or scene_seq bump)."""
         self._wake.set()
 
+    def force_resend(self) -> None:
+        """Force an immediate full resend on the next tick (e.g. after config push or panel reboot)."""
+        self._last_send_at = None
+        self._wake.set()
+
     async def start(self, host: str) -> None:
         """Start streaming to ``host`` (idempotent; updates target host if already running)."""
         if not self.config_enabled or not host:

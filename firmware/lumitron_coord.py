@@ -106,7 +106,8 @@ KEEP_MODULES = (
     "devices", "scenes", "local_secrets", "lumitron_coord", "lumitron_run", "lumitron_out",
     "lumitron_power", "lumitron_net", "lumitron_time", "lumitron_font", "lumitron_mock",
     "lumitron_control", "lumitron_http", "lumitron_mdns", "lumitron_picture", "lumitron_led",
-    "lumitron_diag", "ov_clock", "ov_orient", "ov_pin", "json", "math", "random", "array", "socket",
+    "lumitron_diag", "ov_clock", "ov_marquee", "ov_orient", "ov_pin", "lumitron_glyphs",
+    "lumitron_marquee_link", "json", "math", "random", "array", "socket",
     "struct", "select", "errno", "updater", "slotboot", "ota_ed25519",
 )
 # Scene modules with viper / native functions: kept after their first import. MicroPython on the ESP32 puts native
@@ -336,6 +337,7 @@ class Coordinator:
         self.phone_override = False
         self._override_presence = None
         self._pin_ov = None        # active 4-digit pairing PIN overlay (ov_pin.PinOverlay)
+        self._marquee_link = None  # coordinator-owned UDP 5011 receiver while marquee overlay is on
         self.http_image = None     # (bytes sRGB top-row-first, seq) pushed via HTTP POST /api/image
         self._http_img_seq = 0
         self._tasks = []
@@ -428,6 +430,14 @@ class Coordinator:
             if err:
                 return err
             ov_clock.ClockOverlay(self.cfg, clock)
+        mq = ov.get("marquee")
+        if mq is not None and not isinstance(mq, bool):
+            if not isinstance(mq, dict):
+                return "overlays.marquee must be an object, boolean, or null"
+            import ov_marquee
+            err = ov_marquee.validate_settings(mq)
+            if err:
+                return err
         return None
 
     def validate_config(self, obj):
@@ -513,6 +523,14 @@ class Coordinator:
                         if err:
                             return "scenes.%s.%s" % (sname, err)
                         ov_clock.ClockOverlay(self.cfg, ck)
+                    mq = scfg.get("marquee")
+                    if mq is not None:
+                        if not isinstance(mq, dict):
+                            return "scenes.%s.marquee must be an object or null" % sname
+                        import ov_marquee
+                        err = ov_marquee.validate_settings(mq)
+                        if err:
+                            return "scenes.%s.%s" % (sname, err)
                     pr = scfg.get("params")
                     if pr is not None:
                         if not isinstance(pr, dict):
@@ -583,16 +601,19 @@ class Coordinator:
             self._dim_ms = 0
         else:
             self._set_dim_target(self._wanted_dim(), self.fade_ms)
+        prev_mq = self._find_overlay("marquee")
         self.out.overlays = []
-        self._setup_overlays(self._overlay_conf().get("clock"))
+        ov_conf = self._overlay_conf()
+        self._setup_overlays(ov_conf.get("clock"), ov_conf.get("marquee"), prev_mq=prev_mq)
         pic = sys.modules.get("lumitron_picture")
         if pic is not None:
             pic.keep_badge(self)    # a lit share-code badge survives the overlay rebuild
         if self._pin_ov is not None:
             self.out.overlays.append(self._pin_ov)
-            clk = self._find_overlay("clock")
-            if clk is not None:
-                clk.visible = False
+            for hide_name in ("clock", "marquee"):
+                ov = self._find_overlay(hide_name)
+                if ov is not None:
+                    ov.visible = False
         now = ticks_ms()
         for name in list(self._ov_leases):   # live PC overlay leases stay on top
             show, until = self._ov_leases[name]
@@ -806,15 +827,17 @@ class Coordinator:
                     self.out.overlays.remove(self._pin_ov)
                 self._pin_ov = None
                 self._restore_overlay("clock")
+                self._restore_overlay("marquee")
             return
         import ov_pin
         if self._pin_ov is not None:
             while self._pin_ov in self.out.overlays:
                 self.out.overlays.remove(self._pin_ov)
         self._pin_ov = ov_pin.PinOverlay(self.cfg, pin)
-        clk = self._find_overlay("clock")
-        if clk is not None:
-            clk.visible = False
+        for hide_name in ("clock", "marquee"):
+            ov = self._find_overlay(hide_name)
+            if ov is not None:
+                ov.visible = False
         self.out.overlays.append(self._pin_ov)
 
     def pc_connected(self, now=None):
@@ -899,15 +922,45 @@ class Coordinator:
         glob = self._overlay_conf().get("clock")
         return glob if isinstance(glob, dict) else {}
 
+    def _marquee_options(self, scene=None):
+        """Effective marquee overlay options for `scene`: scenes.<scene>.marquee replaces
+        selection.overlays.marquee (global switch)."""
+        sc = scene if scene is not None else (self.current or self.selection)
+        sc_cfg = self.config.get("scenes")
+        own = sc_cfg.get(sc) if isinstance(sc_cfg, dict) else None
+        own = own.get("marquee") if isinstance(own, dict) else None
+        if isinstance(own, dict):
+            return own
+        glob = self._overlay_conf().get("marquee")
+        return glob if isinstance(glob, dict) else {}
+
+    def _ensure_marquee_link(self, want):
+        if want:
+            if self._marquee_link is None and self.current != "marquee":
+                import lumitron_marquee_link
+                self._marquee_link = lumitron_marquee_link.MarqueeReceiver()
+            return self._marquee_link
+        if self._marquee_link is not None:
+            self._marquee_link.close()
+            self._marquee_link = None
+        return None
+
     def _new_clock(self, settings, from_config=True):
         import ov_clock
         ov = ov_clock.ClockOverlay(self.cfg, settings)
         ov.src = settings if from_config else None   # None: a PC cfg, not followed on scene starts
         return ov
 
-    def _setup_overlays(self, clock):
-        """Overlays persist across scenes (Output keeps them through reset_scene). `clock` is the
-        global switch: None / False = no clock, else the scene's options (_clock_options)."""
+    def _new_marquee(self, settings, from_config=True):
+        import ov_marquee
+        link = self._ensure_marquee_link(True)
+        ov = ov_marquee.MarqueeOverlay(self.cfg, settings, link=link)
+        ov.src = settings if from_config else None
+        return ov
+
+    def _setup_overlays(self, clock, marquee=None, prev_mq=None):
+        """Overlays persist across scenes (Output keeps them through reset_scene). `clock` /
+        `marquee` are global switches: None / False = off, else the scene's options."""
         if clock is not None and clock is not False:
             import ov_clock
             if ov_clock.supported(self.cfg):
@@ -916,20 +969,39 @@ class Coordinator:
                 print("[coord] clock overlay on (%s)" % (settings or "defaults"))
             else:
                 print("[coord] clock overlay skipped: 21-column panels only")
+        if marquee is not None and marquee is not False:
+            import ov_marquee
+            if ov_marquee.supported(self.cfg):
+                settings = self._marquee_options()
+                if prev_mq is not None:
+                    prev_mq.link = prev_mq.sc.link = self._ensure_marquee_link(True)
+                    prev_mq.update(settings)
+                    prev_mq.src = settings
+                    prev_mq.visible = True
+                    self.out.overlays.append(prev_mq)
+                else:
+                    self.out.overlays.append(self._new_marquee(settings))
+                print("[coord] marquee overlay on (%s)" % (settings or "defaults"))
+        else:
+            self._ensure_marquee_link(False)
 
     def _sync_clock(self, scene):
-        """A scene starts: rebuild the config clock when this scene's options differ (keeps its
-        visibility and place; equal options keep the clock, so periodic timing carries on)."""
+        """A scene starts: rebuild/update config overlays when this scene's options differ
+        (keeps visibility, feed, and marquee playback position)."""
         ov = self._find_overlay("clock")
-        if ov is None or getattr(ov, "src", None) is None:
-            return
-        want = self._clock_options(scene)
-        if want == ov.src:
-            return
-        new = self._new_clock(want)
-        new.visible = ov.visible
-        ovs = self.out.overlays
-        ovs[ovs.index(ov)] = new
+        if ov is not None and getattr(ov, "src", None) is not None:
+            want = self._clock_options(scene)
+            if want != ov.src:
+                new = self._new_clock(want)
+                new.visible = ov.visible
+                ovs = self.out.overlays
+                ovs[ovs.index(ov)] = new
+        mq = self._find_overlay("marquee")
+        if mq is not None and getattr(mq, "src", None) is not None:
+            want = self._marquee_options(scene)
+            if want != mq.src:
+                mq.update(want)
+                mq.src = want
 
     # --- boot ---------------------------------------------------------------------
     async def boot(self):
@@ -1100,6 +1172,7 @@ class Coordinator:
                 self.mdns.close()
             if self.control is not None:
                 self.control.close()
+            self._ensure_marquee_link(False)
 
     # --- one scene -------------------------------------------------------------------
     def _record_error(self, name, err):
@@ -1142,6 +1215,8 @@ class Coordinator:
         # A scene may hide overlays it makes redundant (the big clock hides the small one);
         # kept apart from the overlays' own visibility (PC commands / leases)
         self.out.scene_hidden = tuple(getattr(mod, "HIDE_OVERLAYS", ()))
+        if name == "marquee":
+            self._ensure_marquee_link(False)  # let legacy full-screen marquee scene bind UDP 5011
         ctx = self._ctx(getattr(mod, "TITLE", name), getattr(mod, "FRAME_MS", 40), entry["params"])
 
         def _on_first_frame():
@@ -1221,6 +1296,10 @@ class Coordinator:
             self._fade_target = None
             self._dur = None
             self._fading_out = False
+            if name == "marquee":
+                mq = self._find_overlay("marquee")
+                if mq is not None:
+                    mq.link = mq.sc.link = self._ensure_marquee_link(True)
         if failed[0]:
             self._record_error(name, failed[1] or "scene crashed")
             self._fail(name)
@@ -1493,17 +1572,23 @@ class Coordinator:
         return None
 
     def _show_overlay(self, name, show):
-        """Set an overlay's visibility, creating the clock (with the base config's clock
-        settings) when it must show and is missing. Hiding one that does not exist is
-        fine. False = this overlay cannot exist on this panel."""
+        """Set an overlay's visibility, creating clock / marquee (with base config settings)
+        when it must show and is missing. Hiding one that does not exist is fine.
+        False = this overlay cannot exist on this panel."""
         ov = self._find_overlay(name)
-        if ov is None and name != "clock":
+        if ov is None and name not in ("clock", "marquee"):
             return False
         if ov is None and show:
-            import ov_clock
-            if not ov_clock.supported(self.cfg):
-                return False
-            ov = self._new_clock(self._clock_options())
+            if name == "clock":
+                import ov_clock
+                if not ov_clock.supported(self.cfg):
+                    return False
+                ov = self._new_clock(self._clock_options())
+            else:
+                import ov_marquee
+                if not ov_marquee.supported(self.cfg):
+                    return False
+                ov = self._new_marquee(self._marquee_options())
             self.out.overlays.append(ov)
         if ov is not None:
             ov.visible = bool(show)
@@ -1517,7 +1602,17 @@ class Coordinator:
             self.out.overlays.remove(ov)
             ov = self._find_overlay(name)
         if name == "clock":
-            self._setup_overlays(want)
+            if want is not None and want is not False:
+                import ov_clock
+                if ov_clock.supported(self.cfg):
+                    self.out.overlays.append(self._new_clock(self._clock_options()))
+        elif name == "marquee":
+            if want is not None and want is not False:
+                import ov_marquee
+                if ov_marquee.supported(self.cfg):
+                    self.out.overlays.append(self._new_marquee(self._marquee_options()))
+            else:
+                self._ensure_marquee_link(False)
 
     def _expire_leases(self, now):
         """PC leases (dim, overlays) that ran out go back to the config."""
@@ -1536,16 +1631,22 @@ class Coordinator:
     def set_overlay(self, name, show=None, cfg=None, for_s=None):
         """PC overlay command. show with for_s = a lease on top of the config
         (renewing it extends it); show without for_s = until the next config reload.
-        cfg (clock only) re-creates the clock with new settings, keeping its visibility.
+        cfg (clock / marquee) re-creates the overlay with new settings, keeping its visibility.
         Returns False when the overlay is not available on this panel."""
         ov = self._find_overlay(name)
         if cfg is not None:
-            if name != "clock":
+            if name not in ("clock", "marquee"):
                 return False
-            import ov_clock
-            if not ov_clock.supported(self.cfg):
-                return False
-            new = self._new_clock(cfg if isinstance(cfg, dict) else {}, from_config=False)
+            if name == "clock":
+                import ov_clock
+                if not ov_clock.supported(self.cfg):
+                    return False
+                new = self._new_clock(cfg if isinstance(cfg, dict) else {}, from_config=False)
+            else:
+                import ov_marquee
+                if not ov_marquee.supported(self.cfg):
+                    return False
+                new = self._new_marquee(cfg if isinstance(cfg, dict) else {}, from_config=False)
             if ov is not None:
                 new.visible = ov.visible
                 self.out.overlays.remove(ov)

@@ -389,6 +389,11 @@ class Control:
                 err = ov_clock.validate_settings(cfg)
                 if err:
                     raise ValueError(err)
+            elif name == "marquee":
+                import ov_marquee
+                err = ov_marquee.validate_settings(cfg)
+                if err:
+                    raise ValueError(err)
         for_s = _lease(req)
         if for_s is not None and self.coord.phone_override:
             return None

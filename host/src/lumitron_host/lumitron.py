@@ -104,6 +104,7 @@ class LumitronController(LumitronApiMixin):
         self.on_telemetry_want: Callable[[bool], Awaitable[None]] | None = None
         self.on_audio_want: Callable[[bool], Awaitable[None]] | None = None
         self.on_marquee_want: Callable[[bool], Awaitable[None]] | None = None
+        self.on_marquee_sync: Callable[[], None] | None = None
         self._tcp_lock, self._config_lock = asyncio.Lock(), asyncio.Lock()
         self._tcp_tasks: set[asyncio.Future[Any]] = set()
         self._sleep_cancelled: set[asyncio.Future[Any]] = set()
@@ -374,12 +375,19 @@ class LumitronController(LumitronApiMixin):
             and self.active_scene() in AUDIO_SCENES
         )
 
+    def marquee_overlay_on(self) -> bool:
+        ov = self.file.selection_overlays.get("marquee")
+        if ov is not None:
+            return bool(ov)
+        rep_ov = self.panel.get("overlays")
+        return bool(isinstance(rep_ov, dict) and rep_ov.get("marquee"))
+
     def wants_marquee(self) -> bool:
         return bool(
             self.pc.enabled
             and not self.suspended
             and self.host is not None
-            and self.active_scene() in MARQUEE_SCENES
+            and (self.marquee_overlay_on() or self.active_scene() in MARQUEE_SCENES)
         )
 
     async def _sync_mouse(self) -> None:
@@ -533,12 +541,16 @@ class LumitronController(LumitronApiMixin):
             )
         boot = st.get("boot_id")
         rebooted = self.boot_id is not None and boot != self.boot_id
+        prev_ov_mq = bool((self.panel.get("overlays") or {}).get("marquee")) if isinstance(self.panel, dict) else False
         if rebooted:
             logger.info("Lumitron rebooted (boot %s -> %s): resume + re-sending leases", self.boot_id, boot)
             self._prev_seen = self._seen_scene(self.boot_id)
             self._reset_session()
         self.boot_id = boot if isinstance(boot, int) else None
         self.panel, self._state_at = st, now
+        cur_ov_mq = bool((st.get("overlays") or {}).get("marquee")) if isinstance(st.get("overlays"), dict) else False
+        if (rebooted or (cur_ov_mq and not prev_ov_mq)) and self.on_marquee_sync is not None:
+            self.on_marquee_sync()
         # A switch still marked busy across a reboot belonged to the old boot (switch.check aborts it below)
         self._last_seen = {"boot_id": self.boot_id, "scene": st.get("playing") or st.get("scene"),
                            "pending": st.get("pending"),
@@ -771,6 +783,8 @@ class LumitronController(LumitronApiMixin):
         self.keeper.mark_released("scene")
         self._hold["scene"] = now + POST_PUSH_HOLD_S
         self._next_poll = min(self._next_poll, now + POST_PUSH_HOLD_S)
+        if self.on_marquee_sync is not None:
+            self.on_marquee_sync()
         logger.info("Pushed %s to Lumitron %s (hash %s)", self.config_path.name, dev, r.get("hash"))
 
     async def _pull_panel_config(self, host: str, dev: str, panel_hash: str, now: float) -> bool:
@@ -812,6 +826,8 @@ class LumitronController(LumitronApiMixin):
         self.cache.setdefault("pushed", {})[dev] = {"sha": self.file.sha, "hash": got_hash}
         save_state_cache(self.cache, self.state_path)
         self.panel["config_hash"] = got_hash
+        if self.on_marquee_sync is not None:
+            self.on_marquee_sync()
         logger.info("Pulled config changes from Lumitron %s (hash %s)", dev, got_hash)
         return True
 
