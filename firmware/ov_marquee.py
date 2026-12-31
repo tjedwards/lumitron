@@ -175,6 +175,11 @@ class MarqueeOverlay(Overlay):
         self._static_until = 0
         self._had_feed = False
         self._need_next = True
+        self._csig = demo_marquee.content_sig(self.mcfg)
+        self._pl_dirty = True
+        self._pl_fver = None
+        self._pl_tv = None
+        self._pl_feed = None
 
     def _apply_ov_opts(self, raw):
         bv = raw.get("blocking")
@@ -216,8 +221,15 @@ class MarqueeOverlay(Overlay):
             self._static_until = 0
         else:
             sc.cfg = new_cfg
-        if demo_marquee.content_sig(new_cfg) != demo_marquee.content_sig(old_cfg):
-            sc.playlist.rebuild(new_cfg, sc.feed, lumitron_time.time_valid())
+        csig = demo_marquee.content_sig(new_cfg)
+        if csig != self._csig:
+            self._csig = csig
+            tv = lumitron_time.time_valid()
+            sc.playlist.rebuild(new_cfg, sc.feed, tv)
+            self._pl_dirty = False
+            self._pl_fver = sc.fver
+            self._pl_tv = tv
+            self._pl_feed = sc.feed
 
     def _alpha(self, now):
         if not self.periodic:
@@ -264,7 +276,13 @@ class MarqueeOverlay(Overlay):
         sc = self.sc
         demo_marquee.poll_link(sc, now)
         self._had_feed = bool(sc.feed)
-        sc.playlist.rebuild(self.mcfg, sc.feed, lumitron_time.time_valid())
+        tv = lumitron_time.time_valid()
+        if self._pl_dirty or sc.fver != self._pl_fver or tv != self._pl_tv or sc.feed is not self._pl_feed:
+            sc.playlist.rebuild(self.mcfg, sc.feed, tv)
+            self._pl_dirty = False
+            self._pl_fver = sc.fver
+            self._pl_tv = tv
+            self._pl_feed = sc.feed
         first = sc.playlist.next()
         self._cur_first = first
         sc.item_no += 1

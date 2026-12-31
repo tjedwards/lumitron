@@ -19,47 +19,19 @@ IS_MICROPYTHON = lumitron_run.IS_MICROPYTHON
 
 SIN_LUT = array("i", [int(round(math.sin(i * 2.0 * math.pi / 256.0) * 256.0)) for i in range(256)])
 
-# Phase tuple:
-# 0:sun_col 1:halo_col 2:cloud_top 3:cloud_lit 4:cloud_vis 5:star_vis
-# 6:deep_col 7:glint_col 8:glint_str 9:foam_col 10:stops
-SKY_PHASES = (
-    (  # 0: Golden Sunset
-        (255, 220, 95), (255, 110, 45), (125, 48, 88), (255, 165, 85), 0.65, 0.0,
-        (16, 22, 58), (255, 215, 110), 0.85, (255, 210, 175),
-        ((0.0, (245, 130, 32)), (0.20, (215, 68, 42)), (0.46, (135, 30, 82)),
-         (0.74, (68, 20, 88)), (1.0, (28, 14, 62))),
-    ),
-    (  # 1: Purple Twilight
-        (255, 130, 80), (210, 65, 95), (55, 24, 72), (195, 85, 115), 0.50, 0.42,
-        (12, 18, 48), (245, 145, 115), 0.55, (205, 175, 215),
-        ((0.0, (175, 62, 58)), (0.22, (118, 36, 82)), (0.50, (62, 24, 88)),
-         (0.78, (26, 18, 66)), (1.0, (12, 12, 42))),
-    ),
-    (  # 2: Starlit Midnight
-        (235, 245, 255), (85, 130, 205), (18, 28, 56), (85, 118, 175), 0.28, 1.0,
-        (6, 16, 42), (205, 232, 255), 0.78, (155, 205, 235),
-        ((0.0, (36, 56, 108)), (0.24, (20, 34, 76)), (0.54, (12, 20, 52)),
-         (0.80, (8, 12, 34)), (1.0, (4, 6, 20))),
-    ),
-    (  # 3: Pre-Dawn Glow
-        (255, 165, 92), (225, 95, 110), (62, 34, 78), (235, 130, 115), 0.55, 0.35,
-        (12, 24, 54), (255, 180, 120), 0.60, (225, 195, 205),
-        ((0.0, (205, 98, 54)), (0.24, (145, 58, 92)), (0.52, (74, 38, 96)),
-         (0.78, (30, 28, 76)), (1.0, (14, 20, 54))),
-    ),
-    (  # 4: Golden Sunrise
-        (255, 240, 135), (255, 155, 70), (120, 88, 125), (255, 198, 135), 0.68, 0.0,
-        (14, 42, 78), (255, 238, 145), 0.85, (255, 235, 210),
-        ((0.0, (250, 178, 58)), (0.22, (220, 115, 75)), (0.48, (135, 86, 125)),
-         (0.76, (56, 92, 152)), (1.0, (26, 62, 128))),
-    ),
-    (  # 5: Coastal Day
-        (255, 250, 200), (175, 225, 245), (205, 230, 245), (255, 252, 240), 0.72, 0.0,
-        (12, 68, 118), (255, 252, 215), 0.72, (225, 250, 255),
-        ((0.0, (185, 215, 210)), (0.24, (110, 188, 218)), (0.52, (54, 148, 212)),
-         (0.78, (30, 108, 195)), (1.0, (20, 74, 165))),
-    ),
+# 6 sky phases packed into flat bytes (44 bytes each):
+# 0..20: 7 RGB triples (sun, halo, cloud_top, cloud_lit, deep, glint, foam)
+# 21..23: cloud_vis, star_vis, glint_str (0..100)
+# 24..43: 5 gradient stops x 4 bytes (pos_pct, r, g, b)
+_PHASE_BYTES = (
+    b"\xff\xdc\x5f\xff\x6e\x2d\x7d\x30\x58\xff\xa5\x55\x10\x16\x3a\xff\xd7\x6e\xff\xd2\xaf\x41\x00\x55\x00\xf5\x82\x20\x14\xd7\x44\x2a\x2e\x87\x1e\x52\x4a\x44\x14\x58\x64\x1c\x0e\x3e"  # 0: Golden Sunset
+    b"\xff\x82\x50\xd2\x41\x5f\x37\x18\x48\xc3\x55\x73\x0c\x12\x30\xf5\x91\x73\xcd\xaf\xd7\x32\x2a\x37\x00\xaf\x3e\x3a\x16\x76\x24\x52\x32\x3e\x18\x58\x4e\x1a\x12\x42\x64\x0c\x0c\x2a"  # 1: Purple Twilight
+    b"\xeb\xf5\xff\x55\x82\xcd\x12\x1c\x38\x55\x76\xaf\x06\x10\x2a\xcd\xe8\xff\x9b\xcd\xeb\x1c\x64\x4e\x00\x24\x38\x6c\x18\x14\x22\x4c\x36\x0c\x14\x34\x50\x08\x0c\x22\x64\x04\x06\x14"  # 2: Starlit Midnight
+    b"\xff\xa5\x5c\xe1\x5f\x6e\x3e\x22\x4e\xeb\x82\x73\x0c\x18\x36\xff\xb4\x78\xe1\xc3\xcd\x37\x23\x3c\x00\xcd\x62\x36\x18\x91\x3a\x5c\x34\x4a\x26\x60\x4e\x1e\x1c\x4c\x64\x0e\x14\x36"  # 3: Pre-Dawn Glow
+    b"\xff\xf0\x87\xff\x9b\x46\x78\x58\x7d\xff\xc6\x87\x0e\x2a\x4e\xff\xee\x91\xff\xeb\xd2\x44\x00\x55\x00\xfa\xb2\x3a\x16\xdc\x73\x4b\x30\x87\x56\x7d\x4c\x38\x5c\x98\x64\x1a\x3e\x80"  # 4: Golden Sunrise
+    b"\xff\xfa\xc8\xaf\xe1\xf5\xcd\xe6\xf5\xff\xfc\xf0\x0c\x44\x76\xff\xfc\xd7\xe1\xfa\xff\x48\x00\x48\x00\xb9\xd7\xd2\x18\x6e\xbc\xda\x34\x36\x94\xd4\x4e\x1e\x6c\xc3\x64\x14\x4a\xa5"  # 5: Coastal Day
 )
+_N_PHASES = 6
 
 PHASE_MAP = {
     "sunset": 0.0,
@@ -78,18 +50,21 @@ def _lerp_rgb(c1, c2, t):
     )
 
 
-def _sample_stops(stops, pos):
-    if pos <= 0.0:
-        return stops[0][1]
-    if pos >= 1.0:
-        return stops[-1][1]
-    for i in range(len(stops) - 1):
-        p0, c0 = stops[i]
-        p1, c1 = stops[i + 1]
-        if pos <= p1:
-            t = (pos - p0) / (p1 - p0) if p1 > p0 else 0.0
-            return _lerp_rgb(c0, c1, t)
-    return stops[-1][1]
+def _sample_stops(base, pos100):
+    pb = _PHASE_BYTES
+    for i in range(4):
+        o0 = base + (i << 2)
+        o1 = o0 + 4
+        p0, p1 = pb[o0], pb[o1]
+        if pos100 <= p1:
+            t = (pos100 - p0) / (p1 - p0) if p1 > p0 else 0.0
+            return (
+                int(pb[o0 + 1] + (pb[o1 + 1] - pb[o0 + 1]) * t + 0.5),
+                int(pb[o0 + 2] + (pb[o1 + 2] - pb[o0 + 2]) * t + 0.5),
+                int(pb[o0 + 3] + (pb[o1 + 3] - pb[o0 + 3]) * t + 0.5),
+            )
+    o = base + 16
+    return (pb[o + 1], pb[o + 2], pb[o + 3])
 
 
 def _orb_vis(oy, rad):
@@ -115,24 +90,30 @@ def _horizon_half_w(oy, rad, px_per_norm):
 
 
 def _compute_phase_state(phase_pos, sky_r, sky_g, sky_b, cols, sky_rows, center_x, hi):
-    n = len(SKY_PHASES)
-    idx0 = int(phase_pos) % n
-    idx1 = (idx0 + 1) % n
+    pb = _PHASE_BYTES
+    idx0 = int(phase_pos) % _N_PHASES
+    idx1 = (idx0 + 1) % _N_PHASES
     frac = phase_pos - int(phase_pos)
     t = 0.5 * (1.0 - math.cos(math.pi * frac))
 
-    p1 = SKY_PHASES[idx0]
-    p2 = SKY_PHASES[idx1]
-    s1 = p1[10]
-    s2 = p2[10]
-    inv_m = 1.0 / float(SKY_LUT_SIZE - 1)
+    b1 = idx0 * 44
+    b2 = idx1 * 44
+    inv_m = 100.0 / float(SKY_LUT_SIZE - 1)
 
     for i in range(SKY_LUT_SIZE):
-        pos = i * inv_m
-        r, g, b = _lerp_rgb(_sample_stops(s1, pos), _sample_stops(s2, pos), t)
+        pos100 = i * inv_m
+        r, g, b = _lerp_rgb(_sample_stops(b1 + 24, pos100), _sample_stops(b2 + 24, pos100), t)
         sky_r[i] = r
         sky_g[i] = g
         sky_b[i] = b
+
+    def _c(off):
+        o1, o2 = b1 + off, b2 + off
+        return (
+            int(pb[o1] + (pb[o2] - pb[o1]) * t + 0.5),
+            int(pb[o1 + 1] + (pb[o2 + 1] - pb[o1 + 1]) * t + 0.5),
+            int(pb[o1 + 2] + (pb[o2 + 2] - pb[o1 + 2]) * t + 0.5),
+        )
 
     day_ang = (phase_pos - 3.35) * (math.pi / 3.0)
     s_sin = math.sin(day_ang)
@@ -157,7 +138,7 @@ def _compute_phase_state(phase_pos, sky_r, sky_g, sky_b, cols, sky_rows, center_
 
     aspect_x = float(cols) / float(max(1, sky_rows))
     px_per_norm = center_x / max(0.1, 0.5 * aspect_x)
-    base_glint = p1[8] + (p2[8] - p1[8]) * t
+    base_glint = (pb[b1 + 23] + (pb[b2 + 23] - pb[b1 + 23]) * t) * 0.01
     if sun_vis >= moon_vis:
         refl_x = sun_x
         refl_str = base_glint * sun_vis
@@ -169,17 +150,14 @@ def _compute_phase_state(phase_pos, sky_r, sky_g, sky_b, cols, sky_rows, center_
 
     return (
         sun_x, sun_y, sun_rad, sun_vis, sun_sliced,         # 0..4
-        _lerp_rgb(p1[0], p2[0], t),                         # 5: sun_col
-        _lerp_rgb(p1[1], p2[1], t),                         # 6: halo_col
+        _c(0), _c(3),                                       # 5: sun_col, 6: halo_col
         moon_x, moon_y, moon_rad, moon_vis,                 # 7..10
-        _lerp_rgb(p1[2], p2[2], t),                         # 11: cloud_top
-        _lerp_rgb(p1[3], p2[3], t),                         # 12: cloud_lit
-        p1[4] + (p2[4] - p1[4]) * t,                        # 13: cloud_vis
-        p1[5] + (p2[5] - p1[5]) * t,                        # 14: star_vis
-        _lerp_rgb(p1[6], p2[6], t),                         # 15: deep_col
-        _lerp_rgb(p1[7], p2[7], t),                         # 16: glint_col
+        _c(6), _c(9),                                       # 11: cloud_top, 12: cloud_lit
+        (pb[b1 + 21] + (pb[b2 + 21] - pb[b1 + 21]) * t) * 0.01,  # 13: cloud_vis
+        (pb[b1 + 22] + (pb[b2 + 22] - pb[b1 + 22]) * t) * 0.01,  # 14: star_vis
+        _c(12), _c(15),                                     # 15: deep_col, 16: glint_col
         refl_str, refl_x, refl_half_w,                      # 17..19
-        _lerp_rgb(p1[9], p2[9], t),                         # 20: foam_col
+        _c(18),                                             # 20: foam_col
     )
 
 
@@ -187,24 +165,24 @@ def _render_sky_base(st, sky_r, sky_g, sky_b, base_r, base_g, base_b,
                      cols, sky_rows, horizon, center_x, cx_norm_tbl, sky_norm_tbl,
                      sky_lut_idx_tbl, aspect_x, y_start=0, y_end=None):
     sun_x, sun_y, sun_rad, sun_vis, sun_sliced = st[0], st[1], st[2], st[3], st[4]
-    sr_c, sg_c, sb_c = st[5]
-    hr_c, hg_c, hb_c = st[6]
     moon_x, moon_y, moon_rad, moon_vis = st[7], st[8], st[9], st[10]
-
     inv_cx = 1.0 / max(1.0, center_x)
-    sun_x_norm = (sun_x - center_x) * inv_cx
-    moon_x_norm = (moon_x - center_x) * inv_cx
-
-    sun_hdr = 3.8 * sun_vis
-    moon_hdr = 3.0 * moon_vis
-    inv_srad = 1.0 / max(0.05, sun_rad)
-    inv_shalo2 = 1.0 / max(0.04, (sun_rad * 2.4) ** 2)
-    inv_mrad = 1.0 / max(0.05, moon_rad)
-    inv_mhalo2 = 1.0 / max(0.04, (moon_rad * 2.4) ** 2)
+    orbs = []
+    if sun_vis > 0.01:
+        orbs.append((
+            (sun_x - center_x) * inv_cx, sun_y, 1.0 / max(0.05, sun_rad),
+            1.0 / max(0.04, (sun_rad * 2.4) ** 2), sun_vis, 3.8 * sun_vis,
+            0.52, 0.68, 0.52, 0.70, st[5], st[6], True,
+        ))
+    if moon_vis > 0.01:
+        orbs.append((
+            (moon_x - center_x) * inv_cx, moon_y, 1.0 / max(0.05, moon_rad),
+            1.0 / max(0.04, (moon_rad * 2.4) ** 2), moon_vis, 3.0 * moon_vis,
+            0.42, 0.55, 0.35, 0.75, (235, 245, 255), (85, 130, 210), False,
+        ))
     exp = math.exp
     sqrt = math.sqrt
     half_ax = 0.5 * aspect_x
-
     if y_end is None:
         y_end = sky_rows
     p = y_start * cols
@@ -213,73 +191,38 @@ def _render_sky_base(st, sky_r, sky_g, sky_b, base_r, base_g, base_b,
         li = sky_lut_idx_tbl[si]
         br, bg, bb = sky_r[li], sky_g[li], sky_b[li]
         ny = sky_norm_tbl[si]
-
-        s_dy = ny - sun_y
-        s_dy2 = s_dy * s_dy
-        m_dy = ny - moon_y
-        m_dy2 = m_dy * m_dy
-
-        slice_mask = 1.0
-        if sun_sliced > 0.15 and s_dy < 0.0 and (r_abs & 1) == 0:
-            depth = min(1.0, (-s_dy) * inv_srad)
-            slice_mask = 1.0 - sun_sliced * (0.65 * depth)
-
         for c in range(cols):
             cn = cx_norm_tbl[c]
             pr, pg, pb = float(br), float(bg), float(bb)
-
-            if sun_vis > 0.01:
-                dx = (cn - sun_x_norm) * half_ax
-                d2 = dx * dx + s_dy2
-                halo = exp(-d2 * inv_shalo2) * sun_vis
+            for ox, oy, inv_r, inv_h2, vis, ohdr, hk, hcap, hadd_k, ck, oc, hc, can_slice in orbs:
+                dy = ny - oy
+                dx = (cn - ox) * half_ax
+                d2 = dx * dx + dy * dy
+                halo = exp(-d2 * inv_h2) * vis
                 if halo > 0.01:
-                    h_sdr = 0.68 if halo * 0.52 > 0.68 else halo * 0.52
+                    h_sdr = halo * hk
+                    if h_sdr > hcap:
+                        h_sdr = hcap
                     ih = 1.0 - h_sdr
-                    h_add = h_sdr + halo * 0.52
-                    pr = pr * ih + hr_c * h_add
-                    pg = pg * ih + hg_c * h_add
-                    pb = pb * ih + hb_c * h_add
-                d = sqrt(d2) * inv_srad
+                    h_add = h_sdr + halo * hadd_k
+                    pr = pr * ih + hc[0] * h_add
+                    pg = pg * ih + hc[1] * h_add
+                    pb = pb * ih + hc[2] * h_add
+                d = sqrt(d2) * inv_r
                 if d < 1.15:
                     if d <= 0.72:
                         core = 1.0
                     else:
                         core = (1.15 - d) / 0.43
-                        if core < 0.0:
-                            core = 0.0
-                        core = core * core * (3.0 - 2.0 * core)
-                    gain = core * sun_hdr * slice_mask
-                    ic = 1.0 - core * 0.7
-                    pr = pr * ic + sr_c * gain
-                    pg = pg * ic + sg_c * gain
-                    pb = pb * ic + sb_c * gain
-
-            if moon_vis > 0.01:
-                dx = (cn - moon_x_norm) * half_ax
-                d2 = dx * dx + m_dy2
-                halo = exp(-d2 * inv_mhalo2) * moon_vis
-                if halo > 0.01:
-                    h_sdr = 0.55 if halo * 0.42 > 0.55 else halo * 0.42
-                    ih = 1.0 - h_sdr
-                    h_add = h_sdr + halo * 0.35
-                    pr = pr * ih + 85.0 * h_add
-                    pg = pg * ih + 130.0 * h_add
-                    pb = pb * ih + 210.0 * h_add
-                d = sqrt(d2) * inv_mrad
-                if d < 1.15:
-                    if d <= 0.72:
-                        core = 1.0
-                    else:
-                        core = (1.15 - d) / 0.43
-                        if core < 0.0:
-                            core = 0.0
-                        core = core * core * (3.0 - 2.0 * core)
-                    gain = core * moon_hdr
-                    ic = 1.0 - core * 0.75
-                    pr = pr * ic + 235.0 * gain
-                    pg = pg * ic + 245.0 * gain
-                    pb = pb * ic + 255.0 * gain
-
+                        core = 0.0 if core < 0.0 else core * core * (3.0 - 2.0 * core)
+                    sm = 1.0
+                    if can_slice and sun_sliced > 0.15 and dy < 0.0 and (r_abs & 1) == 0:
+                        sm = 1.0 - sun_sliced * (0.65 * min(1.0, (-dy) * inv_r))
+                    gain = core * ohdr * sm
+                    ic = 1.0 - core * ck
+                    pr = pr * ic + oc[0] * gain
+                    pg = pg * ic + oc[1] * gain
+                    pb = pb * ic + oc[2] * gain
             ir = int(pr + 0.5)
             ig = int(pg + 0.5)
             ib = int(pb + 0.5)
@@ -633,22 +576,23 @@ def _build_ocean():
         return _render_ocean_py, "python"
 
 
-_render_ocean, KERNEL_NAME = _build_ocean()
-
-
-def _composite_sky(st, base_r, base_g, base_b, stars, clouds, show_clouds, meteor,
-                   sim_t, cols, rows, horizon, fb, hdr):
-    sky_px = (rows - horizon) * cols
-    base_p_off = horizon * cols
-    hdr_peak = HDR_PEAK_PWM
-
+def _composite_sky_py(par, bufs):
+    sky_px = par[0]
+    base_p_off = par[1]
+    hdr_peak = par[2]
+    base_r, base_g, base_b, fb, hdr_buf = bufs
     o = base_p_off * 3
+    ho = 0
     for p in range(sky_px):
         rr = base_r[p]
         rg = base_g[p]
         rb = base_b[p]
         if rr > 255 or rg > 255 or rb > 255:
-            hdr.append((base_p_off + p, (rr * hdr_peak) >> 10, (rg * hdr_peak) >> 10, (rb * hdr_peak) >> 10))
+            hdr_buf[ho] = base_p_off + p
+            hdr_buf[ho + 1] = (rr * hdr_peak) >> 10
+            hdr_buf[ho + 2] = (rg * hdr_peak) >> 10
+            hdr_buf[ho + 3] = (rb * hdr_peak) >> 10
+            ho += 4
             fb[o] = 255 if rr > 255 else rr
             fb[o + 1] = 255 if rg > 255 else rg
             fb[o + 2] = 255 if rb > 255 else rb
@@ -657,13 +601,105 @@ def _composite_sky(st, base_r, base_g, base_b, stars, clouds, show_clouds, meteo
             fb[o + 1] = rg
             fb[o + 2] = rb
         o += 3
+    return ho >> 2
+
+
+def _build_sky():
+    if not IS_MICROPYTHON:
+        return _composite_sky_py
+    try:
+        import micropython
+
+        @micropython.viper
+        def _composite_sky_viper(par_o, bufs) -> int:
+            par = ptr32(par_o)  # noqa: F821
+            sky_px = int(par[0])
+            base_p_off = int(par[1])
+            hdr_peak = int(par[2])
+            base_r = ptr16(bufs[0])  # noqa: F821
+            base_g = ptr16(bufs[1])  # noqa: F821
+            base_b = ptr16(bufs[2])  # noqa: F821
+            fb = ptr8(bufs[3])  # noqa: F821
+            hdr_buf = ptr16(bufs[4])  # noqa: F821
+            o = base_p_off * 3
+            ho = 0
+            p = 0
+            while p < sky_px:
+                rr = int(base_r[p])
+                rg = int(base_g[p])
+                rb = int(base_b[p])
+                is_h = 0
+                if rr > 255:
+                    is_h = 1
+                if rg > 255:
+                    is_h = 1
+                if rb > 255:
+                    is_h = 1
+                if is_h != 0:
+                    hdr_buf[ho] = base_p_off + p
+                    hdr_buf[ho + 1] = (rr * hdr_peak) >> 10
+                    hdr_buf[ho + 2] = (rg * hdr_peak) >> 10
+                    hdr_buf[ho + 3] = (rb * hdr_peak) >> 10
+                    ho += 4
+                    if rr > 255:
+                        fb[o] = 255
+                    else:
+                        fb[o] = rr
+                    if rg > 255:
+                        fb[o + 1] = 255
+                    else:
+                        fb[o + 1] = rg
+                    if rb > 255:
+                        fb[o + 2] = 255
+                    else:
+                        fb[o + 2] = rb
+                else:
+                    fb[o] = rr
+                    fb[o + 1] = rg
+                    fb[o + 2] = rb
+                o += 3
+                p += 1
+            return ho >> 2
+
+        br = array("H", (10, 300, 120, 900))
+        bg = array("H", (20, 100, 400, 500))
+        bb = array("H", (30, 50, 200, 1023))
+        fv, fp = bytearray(18), bytearray(18)
+        hv, hp = array("H", (0,) * 16), array("H", (0,) * 16)
+        tp = array("i", (4, 2, HDR_PEAK_PWM))
+        nv = _composite_sky_viper(tp, (br, bg, bb, fv, hv))
+        np_ = _composite_sky_py(tp, (br, bg, bb, fp, hp))
+        if nv != np_ or fv != fp or hv[:nv * 4] != hp[:np_ * 4]:
+            raise ValueError()
+        return _composite_sky_viper
+    except Exception as e:
+        print("[demo_skycolor] viper sky:", e)
+        return _composite_sky_py
+
+
+_render_ocean, KERNEL_NAME = _build_ocean()
+_composite_sky_base = _build_sky()
+
+
+def _composite_sky(st, base_r, base_g, base_b, stars, clouds, show_clouds, meteor,
+                   sim_t, cols, rows, horizon, fb, hdr, sky_par, hdr_buf):
+    hdr_peak = HDR_PEAK_PWM
+    hn = _composite_sky_base(sky_par, (base_r, base_g, base_b, fb, hdr_buf))
+    if hn:
+        j = 0
+        end = hn << 2
+        while j < end:
+            hdr.append((hdr_buf[j], hdr_buf[j + 1], hdr_buf[j + 2], hdr_buf[j + 3]))
+            j += 4
 
     star_vis = st[14]
     if star_vis > 0.03:
         sin_lut = SIN_LUT
-        for sx, sy, ph, spd, sr, sg, sb in stars:
-            tw = sin_lut[(ph + int(sim_t * spd * 40.0)) & 255]
-            gain_q8 = int((220 + ((tw * 290) >> 8)) * star_vis)
+        st_q8 = int(star_vis * 256.0 + 0.5)
+        t_q4 = int(sim_t * 16.0) & 65535
+        for sx, sy, ph, spd_q4, sr, sg, sb in stars:
+            tw = sin_lut[(ph + ((t_q4 * spd_q4) >> 8)) & 255]
+            gain_q8 = ((220 + ((tw * 290) >> 8)) * st_q8) >> 8
             if gain_q8 > 16:
                 sp = (sy - horizon) * cols + sx
                 rr = base_r[sp] + ((sr * gain_q8) >> 8)
@@ -689,18 +725,32 @@ def _composite_sky(st, base_r, base_g, base_b, stars, clouds, show_clouds, meteo
         cl_r, cl_g, cl_b = st[12]
         vis_q8 = int(c_vis * 200.0)
         for cx, cy, rx, ry, _ in clouds:
-            x0 = max(0, int(cx - rx - 1))
-            x1 = min(cols - 1, int(cx + rx + 1))
-            y0 = max(horizon + 1, int(cy - ry - 1))
-            y1 = min(rows - 1, int(cy + ry + 1))
-            inv_rx = 1.0 / rx
-            inv_ry = 1.0 / ry
+            x0 = int(cx - rx - 1.0)
+            if x0 < 0:
+                x0 = 0
+            x1 = int(cx + rx + 1.0)
+            if x1 >= cols:
+                x1 = cols - 1
+            y0 = int(cy - ry - 1.0)
+            if y0 <= horizon:
+                y0 = horizon + 1
+            y1 = int(cy + ry + 1.0)
+            if y1 >= rows:
+                y1 = rows - 1
+            cx_q8 = int(cx * 256.0 + 0.5)
+            cy_q8 = int(cy * 256.0 + 0.5)
+            inv_rx_q8 = int(256.0 / rx + 0.5)
+            inv_ry_q8 = int(256.0 / ry + 0.5)
             for y in range(y0, y1 + 1):
-                ny = (y - cy) * inv_ry
-                ny2 = ny * ny
-                if ny2 >= 1.0:
+                ny_q8 = (((y << 8) - cy_q8) * inv_ry_q8) >> 8
+                ny2_q8 = (ny_q8 * ny_q8) >> 8
+                if ny2_q8 >= 256:
                     continue
-                under = int(max(0.0, min(1.0, 0.5 - ny * 0.65)) * 256.0)
+                under = 128 - ((ny_q8 * 166) >> 8)
+                if under < 0:
+                    under = 0
+                elif under > 256:
+                    under = 256
                 i_u = 256 - under
                 cr_c = (ct_r * i_u + cl_r * under) >> 8
                 cg_c = (ct_g * i_u + cl_g * under) >> 8
@@ -708,10 +758,10 @@ def _composite_sky(st, base_r, base_g, base_b, stars, clouds, show_clouds, meteo
                 sp_row = (y - horizon) * cols
                 px_row = y * cols
                 for x in range(x0, x1 + 1):
-                    nx = (x - cx) * inv_rx
-                    d2 = nx * nx + ny2
-                    if d2 < 1.0:
-                        w = int((1.0 - d2) * vis_q8)
+                    nx_q8 = (((x << 8) - cx_q8) * inv_rx_q8) >> 8
+                    d2_q8 = ((nx_q8 * nx_q8) >> 8) + ny2_q8
+                    if d2_q8 < 256:
+                        w = ((256 - d2_q8) * vis_q8) >> 8
                         if w > 8:
                             sp = sp_row + x
                             br0, bg0, bb0 = base_r[sp], base_g[sp], base_b[sp]
@@ -812,7 +862,8 @@ async def run(ctx):
     ocean_params = array("i", [0] * 19)
     ocean_params[0] = ocean_rows
     ocean_params[1] = cols
-    hdr_buf = array("H", [0] * (ocean_rows * cols * 4))
+    sky_params = array("i", [sky_px, horizon * cols, HDR_PEAK_PWM])
+    hdr_buf = array("H", [0] * (max(ocean_rows, sky_rows) * cols * 4))
     ocean_bufs = (row_tbl, col_tbl, sky_r, sky_g, sky_b, SIN_LUT, fb, hdr_buf)
     ocean_bufs_stg = (row_tbl, col_tbl, stg_sky_r, stg_sky_g, stg_sky_b, SIN_LUT, fb, hdr_buf)
     render_ocean = _render_ocean
@@ -831,7 +882,8 @@ async def run(ctx):
             continue
         used.add((sx, sy))
         tint = random.choice(((255, 255, 255), (210, 232, 255), (255, 240, 210)))
-        stars.append((sx, sy, random.randint(0, 255), random.uniform(0.7, 1.8), tint[0], tint[1], tint[2]))
+        stars.append((sx, sy, random.randint(0, 255), int(round(random.uniform(0.7, 1.8) * 640.0)),
+                      tint[0], tint[1], tint[2]))
 
     # Drifting clouds
     if hi:
@@ -858,7 +910,7 @@ async def run(ctx):
     nxt_st = None
     stg_row = sky_rows
     # Start auto cycle right entering Golden Sunset (phase ~5.82 -> 0.0..0.16 in first 8s)
-    auto_offset_s = DAY_CYCLE_S * (5.82 / len(SKY_PHASES))
+    auto_offset_s = DAY_CYCLE_S * (5.82 / _N_PHASES)
 
     while True:
         now = ctx.now_ms()
@@ -900,7 +952,7 @@ async def run(ctx):
                 phase_pos = locked
             else:
                 day_s = (sky_t + auto_offset_s) % DAY_CYCLE_S
-                phase_pos = (day_s / DAY_CYCLE_S) * len(SKY_PHASES)
+                phase_pos = (day_s / DAY_CYCLE_S) * _N_PHASES
             st = _compute_phase_state(phase_pos, sky_r, sky_g, sky_b, cols, sky_rows, center_x, hi)
             _render_sky_base(
                 st, sky_r, sky_g, sky_b, base_r, base_g, base_b,
@@ -911,7 +963,7 @@ async def run(ctx):
             if stg_row >= sky_rows and sky_accum >= SKY_REFRESH_S:
                 sky_accum = 0.0
                 day_s = (sky_t + auto_offset_s) % DAY_CYCLE_S
-                phase_pos = (day_s / DAY_CYCLE_S) * len(SKY_PHASES)
+                phase_pos = (day_s / DAY_CYCLE_S) * _N_PHASES
                 nxt_st = _compute_phase_state(
                     phase_pos, stg_sky_r, stg_sky_g, stg_sky_b, cols, sky_rows, center_x, hi
                 )
@@ -961,7 +1013,7 @@ async def run(ctx):
 
         hdr = []
         _composite_sky(st, base_r, base_g, base_b, stars, clouds, show_clouds, meteor,
-                       sim_t, cols, rows, horizon, fb, hdr)
+                       sim_t, cols, rows, horizon, fb, hdr, sky_params, hdr_buf)
 
         dr, dg, db = st[15]
         gr, gg, gb = st[16]

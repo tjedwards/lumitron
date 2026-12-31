@@ -13,8 +13,11 @@ FRAME_MS = 30
 MOOD_DURATION_S = 60.0
 MOOD_TRANSITION_S = 8.0
 HDR_CAP = 28
+IS_MICROPYTHON = lumitron_run.IS_MICROPYTHON
 
-_BEAM_LUT = array("f", [((i / 300.0) ** 1.6) for i in range(256)])
+_RAD_U8 = 256.0 / 6.283185307179586
+SIN_LUT = array("i", [int(round(math.sin(i * 6.283185307179586 / 256.0) * 256.0)) for i in range(256)])
+_BEAM_Q8 = bytearray(min(255, int(round(((i / 300.0) ** 1.6) * 256.0))) for i in range(256))
 
 # Master RGB palette (index 0 = transparent, 1 = true black eye/cave, 64..71 = HDR-tagged)
 _PAL = bytes((
@@ -346,6 +349,242 @@ _SWIM_SPR = (
 )
 
 
+def _water_pass_py(par, bufs):
+    rows = par[0]
+    cols = par[1]
+    t1 = par[2]
+    t2 = par[3]
+    t_men = par[4]
+    c_amp = par[5]
+    s2r = par[6]
+    s2g = par[7]
+    s2b = par[8]
+    fb, mood, surf_i, sand_h, sand_top, col_tbl, row_tbl, sin_lut, beam, hdr_px = bufs
+    nhdr = 0
+    for r in range(rows):
+        rb = r << 2
+        yn = row_tbl[rb]
+        if yn <= 128:
+            u = yn << 1
+            br = mood[9] + (((mood[6] - mood[9]) * u) >> 8)
+            bg = mood[10] + (((mood[7] - mood[10]) * u) >> 8)
+            bb = mood[11] + (((mood[8] - mood[11]) * u) >> 8)
+        else:
+            u = (yn - 128) << 1
+            br = mood[6] + (((mood[3] - mood[6]) * u) >> 8)
+            bg = mood[7] + (((mood[4] - mood[7]) * u) >> 8)
+            bb = mood[8] + (((mood[5] - mood[8]) * u) >> 8)
+        dw_amp = (row_tbl[rb + 1] * c_amp) >> 8
+        a1 = (row_tbl[rb + 2] + t1) & 255
+        sinB = sin_lut[a1]
+        cosB = sin_lut[(a1 + 64) & 255]
+        a2 = (row_tbl[rb + 3] + t2) & 255
+        sinD = sin_lut[a2]
+        cosD = sin_lut[(a2 + 64) & 255]
+        row_off = r * cols
+        o = row_off * 3
+        for c in range(cols):
+            si = surf_i[c]
+            if r > si:
+                vr, vg, vb = mood[0], mood[1], mood[2]
+            elif r == si:
+                cb = c * 5
+                cr_q8 = 128 + (sin_lut[(col_tbl[cb + 4] + t_men) & 255] >> 1)
+                mm = 108 + ((cr_q8 * 102) >> 8)
+                om = 256 - mm
+                vr = (mood[3] * om + mood[18] * mm) >> 8
+                vg = (mood[4] * om + mood[19] * mm) >> 8
+                vb = (mood[5] * om + mood[20] * mm) >> 8
+                if cr_q8 > 230 and nhdr < 6:
+                    hdr_px[nhdr] = row_off + c
+                    nhdr += 1
+            elif r < sand_h[c]:
+                if r == sand_h[c] - 1:
+                    cb = c * 5
+                    w1 = (col_tbl[cb] * cosB + col_tbl[cb + 1] * sinB) >> 8
+                    ca = (w1 * 36) >> 8 if w1 > 0 else 0
+                    if sand_top[c]:
+                        vr, vg, vb = mood[12], mood[13], mood[14]
+                    else:
+                        vr = (mood[12] + mood[15]) >> 1
+                        vg = (mood[13] + mood[16]) >> 1
+                        vb = (mood[14] + mood[17]) >> 1
+                    vr += (mood[18] * ca) >> 8
+                    vg += (mood[19] * ca) >> 8
+                    vb += (mood[20] * ca) >> 8
+                elif ((c + r) & 1) == 0:
+                    vr, vg, vb = mood[15], mood[16], mood[17]
+                else:
+                    vr, vg, vb = s2r, s2g, s2b
+            else:
+                cb = c * 5
+                w1 = (col_tbl[cb] * cosB + col_tbl[cb + 1] * sinB) >> 8
+                w2 = (col_tbl[cb + 3] * cosD - col_tbl[cb + 2] * sinD) >> 8
+                bm = (166 * w1 + 90 * w2) >> 8
+                if bm > 38:
+                    bi = ((bm - 38) * 300) >> 8
+                    if bi > 255:
+                        bi = 255
+                    ca = (beam[bi] * dw_amp) >> 8
+                else:
+                    ca = 0
+                if r == si - 1:
+                    ca += 36
+                vr = br + ((mood[18] * ca) >> 8)
+                vg = bg + ((mood[19] * ca) >> 8)
+                vb = bb + ((mood[20] * ca) >> 8)
+            fb[o] = 255 if vr > 255 else vr
+            fb[o + 1] = 255 if vg > 255 else vg
+            fb[o + 2] = 255 if vb > 255 else vb
+            o += 3
+    return nhdr
+
+
+def _build_water():
+    if not IS_MICROPYTHON:
+        return _water_pass_py, "python"
+    try:
+        import micropython
+
+        @micropython.viper
+        def _water_pass_viper(par_o, bufs) -> int:
+            par = ptr32(par_o)  # noqa: F821
+            rows = int(par[0])
+            cols = int(par[1])
+            fb = ptr8(bufs[0])  # noqa: F821
+            mood = ptr8(bufs[1])  # noqa: F821
+            surf_i = ptr8(bufs[2])  # noqa: F821
+            sand_h = ptr8(bufs[3])  # noqa: F821
+            sand_top = ptr8(bufs[4])  # noqa: F821
+            col_tbl = ptr32(bufs[5])  # noqa: F821
+            row_tbl = ptr32(bufs[6])  # noqa: F821
+            sin_lut = ptr32(bufs[7])  # noqa: F821
+            beam = ptr8(bufs[8])  # noqa: F821
+            hdr_px = ptr16(bufs[9])  # noqa: F821
+            nhdr = 0
+            r = 0
+            while r < rows:
+                rb = r << 2
+                yn = int(row_tbl[rb])
+                if yn <= 128:
+                    u = yn << 1
+                    br = int(mood[9]) + (((int(mood[6]) - int(mood[9])) * u) >> 8)
+                    bg = int(mood[10]) + (((int(mood[7]) - int(mood[10])) * u) >> 8)
+                    bb = int(mood[11]) + (((int(mood[8]) - int(mood[11])) * u) >> 8)
+                else:
+                    u = (yn - 128) << 1
+                    br = int(mood[6]) + (((int(mood[3]) - int(mood[6])) * u) >> 8)
+                    bg = int(mood[7]) + (((int(mood[4]) - int(mood[7])) * u) >> 8)
+                    bb = int(mood[8]) + (((int(mood[5]) - int(mood[8])) * u) >> 8)
+                dw_amp = (int(row_tbl[rb + 1]) * int(par[5])) >> 8
+                a1 = (int(row_tbl[rb + 2]) + int(par[2])) & 255
+                sinB = int(sin_lut[a1])
+                cosB = int(sin_lut[(a1 + 64) & 255])
+                a2 = (int(row_tbl[rb + 3]) + int(par[3])) & 255
+                sinD = int(sin_lut[a2])
+                cosD = int(sin_lut[(a2 + 64) & 255])
+                row_off = r * cols
+                o = row_off * 3
+                c = 0
+                while c < cols:
+                    si = int(surf_i[c])
+                    sh = int(sand_h[c])
+                    if r > si:
+                        vr = int(mood[0])
+                        vg = int(mood[1])
+                        vb = int(mood[2])
+                    elif r == si:
+                        cb = c * 5
+                        cr_q8 = 128 + (int(sin_lut[(int(col_tbl[cb + 4]) + int(par[4])) & 255]) >> 1)
+                        mm = 108 + ((cr_q8 * 102) >> 8)
+                        om = 256 - mm
+                        vr = (int(mood[3]) * om + int(mood[18]) * mm) >> 8
+                        vg = (int(mood[4]) * om + int(mood[19]) * mm) >> 8
+                        vb = (int(mood[5]) * om + int(mood[20]) * mm) >> 8
+                        if cr_q8 > 230:
+                            if nhdr < 6:
+                                hdr_px[nhdr] = row_off + c
+                                nhdr += 1
+                    elif r < sh:
+                        if r == sh - 1:
+                            cb = c * 5
+                            w1 = (int(col_tbl[cb]) * cosB + int(col_tbl[cb + 1]) * sinB) >> 8
+                            ca = 0
+                            if w1 > 0:
+                                ca = (w1 * 36) >> 8
+                            if int(sand_top[c]) != 0:
+                                vr = int(mood[12])
+                                vg = int(mood[13])
+                                vb = int(mood[14])
+                            else:
+                                vr = (int(mood[12]) + int(mood[15])) >> 1
+                                vg = (int(mood[13]) + int(mood[16])) >> 1
+                                vb = (int(mood[14]) + int(mood[17])) >> 1
+                            vr += (int(mood[18]) * ca) >> 8
+                            vg += (int(mood[19]) * ca) >> 8
+                            vb += (int(mood[20]) * ca) >> 8
+                        elif ((c + r) & 1) == 0:
+                            vr = int(mood[15])
+                            vg = int(mood[16])
+                            vb = int(mood[17])
+                        else:
+                            vr = int(par[6])
+                            vg = int(par[7])
+                            vb = int(par[8])
+                    else:
+                        cb = c * 5
+                        w1 = (int(col_tbl[cb]) * cosB + int(col_tbl[cb + 1]) * sinB) >> 8
+                        w2 = (int(col_tbl[cb + 3]) * cosD - int(col_tbl[cb + 2]) * sinD) >> 8
+                        bm = (166 * w1 + 90 * w2) >> 8
+                        ca = 0
+                        if bm > 38:
+                            bi = ((bm - 38) * 300) >> 8
+                            if bi > 255:
+                                bi = 255
+                            ca = (int(beam[bi]) * dw_amp) >> 8
+                        if r == si - 1:
+                            ca += 36
+                        vr = br + ((int(mood[18]) * ca) >> 8)
+                        vg = bg + ((int(mood[19]) * ca) >> 8)
+                        vb = bb + ((int(mood[20]) * ca) >> 8)
+                    if vr > 255:
+                        vr = 255
+                    if vg > 255:
+                        vg = 255
+                    if vb > 255:
+                        vb = 255
+                    fb[o] = vr
+                    fb[o + 1] = vg
+                    fb[o + 2] = vb
+                    o += 3
+                    c += 1
+                r += 1
+            return nhdr
+
+        # Self-test covering sky, meniscus+HDR, sand top/sub, midwater caustics, subsurface sheen
+        tr, tc = 6, 4
+        tm = bytearray(_MOOD_RGB[:24])
+        tsi = bytearray((4, 4, 5, 4))
+        tsh = bytearray((2, 2, 1, 2))
+        tst = bytearray((1, 0, 1, 0))
+        tct = array("i", (0, 256, 0, 256, 64, 150, 200, 120, 220, 64, 240, 80, 200, 150, 10, -120, 220, -80, 240, 64))
+        trt = array("i", (0, 46, 30, 15, 64, 90, 20, 10, 128, 150, 10, 5, 192, 210, 5, 2, 256, 256, 0, 0, 256, 256, 0, 0))
+        tp = array("i", (tr, tc, 0, 0, 0, 80, 170, 130, 80))
+        fv, fp = bytearray(72), bytearray(72)
+        hv, hp = array("H", (0,) * 6), array("H", (0,) * 6)
+        nv = _water_pass_viper(tp, (fv, tm, tsi, tsh, tst, tct, trt, SIN_LUT, _BEAM_Q8, hv))
+        np_ = _water_pass_py(tp, (fp, tm, tsi, tsh, tst, tct, trt, SIN_LUT, _BEAM_Q8, hp))
+        if nv != np_ or fv != fp or hv[:nv] != hp[:np_]:
+            raise ValueError()
+        return _water_pass_viper, "viper"
+    except Exception as e:
+        print("[demo_aquarium] viper:", e)
+        return _water_pass_py, "python"
+
+
+_water_pass, KERNEL_NAME = _build_water()
+
+
 def _set_px(fb, cols, rows, x, y, r, g, b):
     if 0 <= x < cols and 0 <= y < rows:
         o = (y * cols + x) * 3
@@ -357,15 +596,16 @@ def _set_px(fb, cols, rows, x, y, r, g, b):
 def _blend_px(fb, cols, rows, x, y, r, g, b, alpha, additive):
     if 0 <= x < cols and 0 <= y < rows:
         o = (y * cols + x) * 3
+        aq = int(alpha * 256.0 + 0.5)
         if additive:
-            nr = fb[o] + int(r * alpha)
-            ng = fb[o + 1] + int(g * alpha)
-            nb = fb[o + 2] + int(b * alpha)
+            nr = fb[o] + ((r * aq) >> 8)
+            ng = fb[o + 1] + ((g * aq) >> 8)
+            nb = fb[o + 2] + ((b * aq) >> 8)
         else:
-            inv = 1.0 - alpha
-            nr = int(fb[o] * inv + r * alpha)
-            ng = int(fb[o + 1] * inv + g * alpha)
-            nb = int(fb[o + 2] * inv + b * alpha)
+            inv = 256 - aq
+            nr = (fb[o] * inv + r * aq) >> 8
+            ng = (fb[o + 1] * inv + g * aq) >> 8
+            nb = (fb[o + 2] * inv + b * aq) >> 8
         fb[o] = 255 if nr > 255 else (0 if nr < 0 else nr)
         fb[o + 1] = 255 if ng > 255 else (0 if ng < 0 else ng)
         fb[o + 2] = 255 if nb > 255 else (0 if nb < 0 else nb)
@@ -383,8 +623,8 @@ def _blit(fb, hdr, cols, rows, spr, frame, x0, y0, flip=False,
     off = frame * w * h
     pal = _PAL
     hdr_boost = _HDR_BOOST
-    has_tint = tint_mix > 0.01
-    inv_t = 1.0 - tint_mix
+    tm_q8 = int(tint_mix * 256.0 + 0.5)
+    inv_t = 256 - tm_q8
     for sr in range(h):
         py = y0 + h - 1 - sr
         if py < 0 or py >= rows:
@@ -403,10 +643,10 @@ def _blit(fb, hdr, cols, rows, spr, frame, x0, y0, flip=False,
             r = pal[po]
             g = pal[po + 1]
             b = pal[po + 2]
-            if has_tint and ci != 1 and ci < _HDR_START:
-                r = int(r * inv_t + ar * tint_mix)
-                g = int(g * inv_t + ag * tint_mix)
-                b = int(b * inv_t + ab * tint_mix)
+            if tm_q8 > 2 and ci != 1 and ci < _HDR_START:
+                r = (r * inv_t + ar * tm_q8) >> 8
+                g = (g * inv_t + ag * tm_q8) >> 8
+                b = (b * inv_t + ab * tm_q8) >> 8
             o = (row_px + px) * 3
             fb[o] = r
             fb[o + 1] = g
@@ -784,25 +1024,33 @@ async def run(ctx):
     surf_base = (rows - 4.2) if hi else (rows - 2.0)
     wave_amp = 1.0 if hi else 0.55
 
-    # Precomputed per-column & per-row trig tables for zero-trig inner render loop
+    # Precomputed per-column & per-row integer Q8 tables for viper water pass
     col_x1 = tuple(c * 0.45 for c in range(cols))
     col_x2 = tuple(c * 0.90 for c in range(cols))
-    sinA = tuple(math.sin(c * 0.62) for c in range(cols))
-    cosA = tuple(math.cos(c * 0.62) for c in range(cols))
-    sinC = tuple(math.sin(c * 0.47) for c in range(cols))
-    cosC = tuple(math.cos(c * 0.47) for c in range(cols))
+    col_tbl = array("i", [0] * (cols * 5))
+    for c in range(cols):
+        cb = c * 5
+        col_tbl[cb] = int(round(math.sin(c * 0.62) * 256.0))
+        col_tbl[cb + 1] = int(round(math.cos(c * 0.62) * 256.0))
+        col_tbl[cb + 2] = int(round(math.sin(c * 0.47) * 256.0))
+        col_tbl[cb + 3] = int(round(math.cos(c * 0.47) * 256.0))
+        col_tbl[cb + 4] = int(round(c * 0.90 * _RAD_U8)) & 255
 
     inv_wb = 1.0 / max(1.0, surf_base - 2.0)
-    row_s1 = tuple((rows - r) * 0.298 for r in range(rows))
-    row_s2 = tuple((rows - r) * 0.176 for r in range(rows))
-    row_dw = tuple(0.18 + 0.82 * max(0.0, min(1.0, (r - 2.0) * inv_wb)) for r in range(rows))
+    row_tbl = array("i", [0] * (rows * 4))
+    for r in range(rows):
+        yn = max(0.0, min(1.0, (r - 2.0) * inv_wb))
+        rb = r << 2
+        row_tbl[rb] = int(round(yn * 256.0))
+        row_tbl[rb + 1] = int(round((0.18 + 0.82 * yn) * 256.0))
+        row_tbl[rb + 2] = int(round((rows - r) * 0.298 * _RAD_U8)) & 255
+        row_tbl[rb + 3] = int(round((rows - r) * 0.176 * _RAD_U8)) & 255
 
-    # Rippled sand contour (integer top row per column) & pebble speckle
     if hi:
-        sand_h = tuple(2 + (1 if ((c + 1) % 6) in (1, 2, 3) else 0) for c in range(cols))
+        sand_h = bytearray(2 + (1 if ((c + 1) % 6) in (1, 2, 3) else 0) for c in range(cols))
     else:
-        sand_h = tuple(1 + (1 if (c % 4) in (1, 2) else 0) for c in range(cols))
-    sand_rib = tuple(((c * 5 + 1) % 3) == 0 for c in range(cols))
+        sand_h = bytearray(1 + (1 if (c % 4) in (1, 2) else 0) for c in range(cols))
+    sand_top = bytearray(1 if (((c * 5 + 1) % 3) == 0 or (c & 1) == 0) else 0 for c in range(cols))
 
     # Kelp layouts per decor preset: (base_col, height, phase, sway_amp)
     if hi:
@@ -877,9 +1125,13 @@ async def run(ctx):
     prev_feeding = None
     prev_surprises = None
 
-    mood_rgb = [0] * 24
+    mood_rgb = bytearray(24)
     surf_y = [0.0] * cols
-    surf_i = [0] * cols
+    surf_i = bytearray(cols)
+    hdr_px = array("H", [0] * 6)
+    w_par = array("i", [rows, cols, 0, 0, 0, 0, 0, 0, 0])
+    w_bufs = (fb, mood_rgb, surf_i, sand_h, sand_top, col_tbl, row_tbl, SIN_LUT, _BEAM_Q8, hdr_px)
+    water_pass = _water_pass
     sin = math.sin
     cos = math.cos
     last_ms = ctx.now_ms()
@@ -1320,111 +1572,18 @@ async def run(ctx):
         # =====================================================================
         # RENDER PASS 1: Sky, Water Column, Diagonal Sunbeams, Meniscus & Sand
         # =====================================================================
-        skr, skg, skb = mood_rgb[0], mood_rgb[1], mood_rgb[2]
-        sr, sg, sb = mood_rgb[3], mood_rgb[4], mood_rgb[5]
-        mr, mg, mb = mood_rgb[6], mood_rgb[7], mood_rgb[8]
-        dr, dg, db = mood_rgb[9], mood_rgb[10], mood_rgb[11]
-        shr, shg, shb = mood_rgb[12], mood_rgb[13], mood_rgb[14]
-        slr, slg, slb = mood_rgb[15], mood_rgb[16], mood_rgb[17]
-        cr0, cg0, cb0 = mood_rgb[18], mood_rgb[19], mood_rgb[20]
         ar, ag, ab = mood_rgb[21], mood_rgb[22], mood_rgb[23]
-
-        t1 = -sim_t * 0.90
-        t2 = sim_t * 0.62
-        beam_lut = _BEAM_LUT
+        w_par[2] = int(-sim_t * 0.90 * _RAD_U8) & 255
+        w_par[3] = int(sim_t * 0.62 * _RAD_U8) & 255
+        w_par[4] = int(sim_t * 2.3 * _RAD_U8) & 255
+        w_par[5] = int(caustic_amp * 256.0 + 0.5)
+        w_par[6] = (mood_rgb[12] + mood_rgb[15] * 2) // 3
+        w_par[7] = (mood_rgb[13] + mood_rgb[16] * 2) // 3
+        w_par[8] = (mood_rgb[14] + mood_rgb[17] * 2) // 3
+        nhdr = water_pass(w_par, w_bufs)
         hdr = []
-
-        for r in range(rows):
-            yn = (r - 2.0) * inv_wb
-            if yn < 0.0:
-                yn = 0.0
-            elif yn > 1.0:
-                yn = 1.0
-            if yn <= 0.50:
-                u = yn * 2.0
-                br = int(dr + (mr - dr) * u)
-                bg = int(dg + (mg - dg) * u)
-                bb = int(db + (mb - db) * u)
-            else:
-                u = (yn - 0.50) * 2.0
-                br = int(mr + (sr - mr) * u)
-                bg = int(mg + (sg - mg) * u)
-                bb = int(mb + (sb - mb) * u)
-
-            dw_amp = row_dw[r] * caustic_amp
-            a1 = row_s1[r] + t1
-            sinB = sin(a1)
-            cosB = cos(a1)
-            a2 = row_s2[r] + t2
-            sinD = sin(a2)
-            cosD = cos(a2)
-
-            row_off = r * cols
-            o = row_off * 3
-            for c in range(cols):
-                si = surf_i[c]
-                if r > si:
-                    # Sky sliver above undulating water
-                    fb[o] = skr
-                    fb[o + 1] = skg
-                    fb[o + 2] = skb
-                elif r == si:
-                    # Bright shimmering meniscus line
-                    crest = 0.5 + 0.5 * sin(col_x2[c] + sim_t * 2.3)
-                    m_mix = 0.42 + 0.40 * crest
-                    om = 1.0 - m_mix
-                    vr = int(sr * om + cr0 * m_mix)
-                    vg = int(sg * om + cg0 * m_mix)
-                    vb = int(sb * om + cb0 * m_mix)
-                    fb[o] = 255 if vr > 255 else vr
-                    fb[o + 1] = 255 if vg > 255 else vg
-                    fb[o + 2] = 255 if vb > 255 else vb
-                    if crest > 0.90 and len(hdr) < 6:
-                        hdr.append((row_off + c, 55, 85, 95))
-                elif r < sand_h[c]:
-                    # Rippled sand seabed with subtle top-row caustic dance
-                    is_top = (r == sand_h[c] - 1)
-                    if is_top:
-                        w1 = sinA[c] * cosB + cosA[c] * sinB
-                        ca = 0.14 * w1 if w1 > 0.0 else 0.0
-                        sr_c = shr if (sand_rib[c] or (c & 1) == 0) else ((shr + slr) >> 1)
-                        sg_c = shg if (sand_rib[c] or (c & 1) == 0) else ((shg + slg) >> 1)
-                        sb_c = shb if (sand_rib[c] or (c & 1) == 0) else ((shb + slb) >> 1)
-                        vr = int(sr_c + cr0 * ca)
-                        vg = int(sg_c + cg0 * ca)
-                        vb = int(sb_c + cb0 * ca)
-                        fb[o] = 255 if vr > 255 else vr
-                        fb[o + 1] = 255 if vg > 255 else vg
-                        fb[o + 2] = 255 if vb > 255 else vb
-                    else:
-                        if ((c + r) & 1) == 0:
-                            fb[o] = slr
-                            fb[o + 1] = slg
-                            fb[o + 2] = slb
-                        else:
-                            fb[o] = (shr + slr * 2) // 3
-                            fb[o + 1] = (shg + slg * 2) // 3
-                            fb[o + 2] = (shb + slb * 2) // 3
-                else:
-                    # Midwater + diagonal light shafts
-                    w1 = sinA[c] * cosB + cosA[c] * sinB
-                    w2 = cosC[c] * cosD - sinC[c] * sinD
-                    beam = 0.65 * w1 + 0.35 * w2
-                    if beam > 0.15:
-                        bi = int((beam - 0.15) * 300.0)
-                        ca = beam_lut[255 if bi > 255 else bi] * dw_amp
-                    else:
-                        ca = 0.0
-                    # Gentle subsurface sheen 1px below meniscus
-                    if r == si - 1:
-                        ca += 0.14
-                    vr = int(br + cr0 * ca)
-                    vg = int(bg + cg0 * ca)
-                    vb = int(bb + cb0 * ca)
-                    fb[o] = 255 if vr > 255 else vr
-                    fb[o + 1] = 255 if vg > 255 else vg
-                    fb[o + 2] = 255 if vb > 255 else vb
-                o += 3
+        for i in range(nhdr):
+            hdr.append((hdr_px[i], 55, 85, 95))
 
         # Subtle twinkling stars in dark sky rows (midnight / abyss)
         if is_dark > 0.5 and hi:

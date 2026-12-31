@@ -108,22 +108,15 @@ def _build_pal_lut(pal_idx, out_r, out_g, out_b):
 
 
 def _blend_lut(r1, g1, b1, r2, g2, b2, st_q8, out_r, out_g, out_b):
-    if st_q8 <= 0:
-        for i in range(_LUT_SIZE):
-            out_r[i] = r1[i]
-            out_g[i] = g1[i]
-            out_b[i] = b1[i]
-    elif st_q8 >= 256:
-        for i in range(_LUT_SIZE):
-            out_r[i] = r2[i]
-            out_g[i] = g2[i]
-            out_b[i] = b2[i]
-    else:
-        inv_st = 256 - st_q8
-        for i in range(_LUT_SIZE):
-            out_r[i] = (r1[i] * inv_st + r2[i] * st_q8 + 128) >> 8
-            out_g[i] = (g1[i] * inv_st + g2[i] * st_q8 + 128) >> 8
-            out_b[i] = (b1[i] * inv_st + b2[i] * st_q8 + 128) >> 8
+    if st_q8 < 0:
+        st_q8 = 0
+    elif st_q8 > 256:
+        st_q8 = 256
+    inv_st = 256 - st_q8
+    for i in range(_LUT_SIZE):
+        out_r[i] = (r1[i] * inv_st + r2[i] * st_q8 + 128) >> 8
+        out_g[i] = (g1[i] * inv_st + g2[i] * st_q8 + 128) >> 8
+        out_b[i] = (b1[i] * inv_st + b2[i] * st_q8 + 128) >> 8
 
 
 def _render_fb(fb, row_p, col_p, lut_r, lut_g, lut_b, cols, rows):
@@ -272,67 +265,36 @@ async def run(ctx):
         else:
             # Full 6-stage choreography
             elapsed = sim_t - stage_start
-            if stage == 0 and elapsed >= 14.0:
-                stage = 1
+            dur = (14.0, 3.0, 5.0, 14.0, 3.0, 5.0)[stage]
+            if elapsed >= dur:
+                stage = (stage + 1) % 6
                 stage_start = sim_t
                 elapsed = 0.0
-            elif stage == 1 and elapsed >= 3.0:
-                stage = 2
-                stage_start = sim_t
-                elapsed = 0.0
-                spin_start = 0.0
-                spin_target = _HALF_PI * suite[3]
-            elif stage == 2 and elapsed >= 5.0:
-                stage = 3
-                stage_start = sim_t
-                elapsed = 0.0
-                angle = spin_target
-            elif stage == 3 and elapsed >= 14.0:
-                stage = 4
-                stage_start = sim_t
-                elapsed = 0.0
-            elif stage == 4 and elapsed >= 3.0:
-                stage = 5
-                stage_start = sim_t
-                elapsed = 0.0
-                spin_start = spin_target
-                spin_target = 0.0
-            elif stage == 5 and elapsed >= 5.0:
-                stage = 0
-                stage_start = sim_t
-                elapsed = 0.0
-                angle = 0.0
-                suite_idx = (suite_idx + 1) % len(_SUITES)
-                suite = _SUITES[suite_idx]
+                if stage == 2:
+                    spin_start, spin_target = 0.0, _HALF_PI * suite[3]
+                elif stage == 3:
+                    angle = spin_target
+                elif stage == 5:
+                    spin_start, spin_target = spin_target, 0.0
+                elif stage == 0:
+                    angle = 0.0
+                    suite_idx = (suite_idx + 1) % len(_SUITES)
+                    suite = _SUITES[suite_idx]
 
-            if stage == 0:
-                angle = 0.0
+            if stage == 0 or stage == 3:
+                v0 = stage == 0
+                angle = 0.0 if v0 else spin_target
                 bell = math.sin(math.pi * min(1.0, elapsed / 14.0))
-                phi_base = (phi_base + 0.50 * suite[0] * bell * dt_sim) % 1.0
+                phi_base = (phi_base + 0.50 * suite[0 if v0 else 4] * bell * dt_sim) % 1.0
                 diff_amp = 0.35 * bell
-                focus_u = suite[1] * col_span
-                span_u = col_span
-                shape = suite[2]
-                flow_axis = 1
-            elif stage == 1:
-                angle = 0.0
-            elif stage == 2:
-                ease = _cosine_ease(elapsed / 5.0)
-                angle = spin_start + (spin_target - spin_start) * ease
-            elif stage == 3:
-                angle = spin_target
-                bell = math.sin(math.pi * min(1.0, elapsed / 14.0))
-                phi_base = (phi_base + 0.50 * suite[4] * bell * dt_sim) % 1.0
-                diff_amp = 0.35 * bell
-                focus_u = suite[5] * row_span
-                span_u = row_span
-                shape = suite[6]
-                flow_axis = 2
-            elif stage == 4:
-                angle = spin_target
+                span_u = col_span if v0 else row_span
+                focus_u = suite[1 if v0 else 5] * span_u
+                shape = suite[2 if v0 else 6]
+                flow_axis = 1 if v0 else 2
+            elif stage == 1 or stage == 4:
+                angle = 0.0 if stage == 1 else spin_target
             else:
-                ease = _cosine_ease(elapsed / 5.0)
-                angle = spin_start + (spin_target - spin_start) * ease
+                angle = spin_start + (spin_target - spin_start) * _cosine_ease(elapsed / 5.0)
 
         base_phase = (phi_base + sim_t * 0.0125) % 1.0
 

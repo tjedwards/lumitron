@@ -18,6 +18,10 @@ over TCP 5008 (`{"cmd": "scenes"}`, see lumitron_control.py); its thumbnails are
 from the same code by tools/export_scene_thumbs.py.
 """
 
+def _spd(hi=2.5, label="Speed"):
+    return {"key": "speed", "label": label, "type": "number", "min": 0.1, "max": hi, "step": 0.05, "unit": "x", "default": 1.0}
+
+
 SCENES = {
     "fire": {
         "module": "demo_fire", "params": {}, "title": "Fire", "kind": "ambient",
@@ -38,7 +42,7 @@ SCENES = {
             {"key": "turbulence", "label": "Turbulence", "type": "number", "min": 0.3, "max": 2.0, "step": 0.1, "unit": "x", "default": 1.0},
             {"key": "wind", "label": "Wind & sway", "type": "number", "min": 0.0, "max": 2.0, "step": 0.1, "unit": "x", "default": 1.0},
             {"key": "embers", "label": "Embers", "type": "number", "min": 0.0, "max": 2.0, "step": 0.1, "unit": "x", "default": 1.0},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(),
         ],
     },
     "matrix": {
@@ -78,7 +82,7 @@ SCENES = {
                 "default": "auto",
             },
             {"key": "fireflies", "label": "Fireflies", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.0, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(2.0),
         ],
     },
     "skycolor": {
@@ -127,7 +131,7 @@ SCENES = {
                 "default": "breeze",
             },
             {"key": "smoke", "label": "Smoke", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.0, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(2.0),
         ],
     },
     "tapestry": {
@@ -164,7 +168,7 @@ SCENES = {
                 "default": "curated",
             },
             {"key": "sheen", "label": "Silk sheen", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(),
         ],
     },
     "burning_paper": {
@@ -269,7 +273,7 @@ SCENES = {
                 "default": "cycle",
             },
             {"key": "trails", "label": "Comet trails", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(),
         ],
     },
     "geometric": {
@@ -306,7 +310,7 @@ SCENES = {
                 ],
                 "default": "auto",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(),
         ],
     },
     "racing_stripes": {
@@ -336,7 +340,7 @@ SCENES = {
                 "default": "all",
             },
             {"key": "flare", "label": "Leading flare", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(),
         ],
     },
     "stripes": {
@@ -371,7 +375,7 @@ SCENES = {
                 ],
                 "default": "medium",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 3.0, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(3.0),
         ],
     },
     "spinlines": {
@@ -411,7 +415,7 @@ SCENES = {
                 ],
                 "default": "medium",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(),
         ],
     },
     "spin": {
@@ -458,7 +462,7 @@ SCENES = {
                 ],
                 "default": "alternating",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(),
         ],
     },
     "zigzag": {
@@ -508,7 +512,7 @@ SCENES = {
                 ],
                 "default": "auto",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(),
         ],
     },
     "papparazzi": {
@@ -601,7 +605,7 @@ SCENES = {
                 "default": "rare",
             },
             {"key": "bubbles", "label": "Bubbles", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.0, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(2.0),
         ],
     },
     "falling": {
@@ -685,7 +689,7 @@ SCENES = {
                 "default": "normal",
             },
             {"key": "bubbles", "label": "Fizz bubbles", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(),
         ],
     },
     "aurora": {
@@ -716,7 +720,7 @@ SCENES = {
             },
             {"key": "reflection", "label": "Water reflection", "type": "bool", "default": True},
             {"key": "stars", "label": "Stars", "type": "bool", "default": True},
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.5, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(),
         ],
     },
     "marquee": {
@@ -904,7 +908,7 @@ SCENES = {
                 ],
                 "default": "cycle",
             },
-            {"key": "speed", "label": "Speed", "type": "number", "min": 0.1, "max": 2.0, "step": 0.05, "unit": "x", "default": 1.0},
+            _spd(2.0),
             {
                 "key": "layout", "label": "Layout", "type": "choice",
                 "choices": [
@@ -974,8 +978,6 @@ FRAME_MS = 100
 
 async def run(ctx):
     """Built-in blank scene: presents black frames through Output so overlays still draw."""
-    from lumitron_run import sleep_ms
-
     ctx.set_brightness(0.0)
     ctx.out.clear()
     await ctx.present()
@@ -983,4 +985,4 @@ async def run(ctx):
         if ctx.virtual_clock or ctx.max_frames or ctx.needs_refresh():
             await ctx.present()
         else:
-            await sleep_ms(FRAME_MS)
+            await ctx.idle_sleep(FRAME_MS)

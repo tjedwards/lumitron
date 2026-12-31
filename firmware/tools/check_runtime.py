@@ -5481,6 +5481,31 @@ def check_frame_stats():
                   and sr["scene_avg_ms"] == 0.0 and sr["out_avg_ms"] == 0.0,
                   "30s report resets histogram and accumulators in-place with zero reallocation")
 
+            # idle_sleep(): long idle wait resets pacing/CPU clocks (no fake hitch or scene CPU spike)
+            orig_sleep_ms = lumitron_run.sleep_ms
+            async def fake_sleep_ms(ms):
+                now_us[0] += int(ms) * 1000
+            lumitron_run.sleep_ms = fake_sleep_ms
+            try:
+                ctx._perf.reset()
+                ctx._deadline_us = None
+                ctx._frame_start = fake_ms()
+                ctx._cpu_t0 = fake_us()
+                for _ in range(3):
+                    now_us[0] += 4000
+                    await ctx.present(pace=True)
+                await ctx.idle_sleep(3000)
+                idle_cleared = (ctx._perf.last_ms is None and ctx._deadline_us is None)
+                for _ in range(3):
+                    now_us[0] += 4000
+                    await ctx.present(pace=True)
+                si = ctx.perf_snapshot()
+                check(idle_cleared and si["hitches"] == 0 and si["overruns"] == 0
+                      and si["max_ms"] == 40 and abs(si["scene_max_ms"] - 4.0) < 1e-3,
+                      "Ctx.idle_sleep() prevents idle waits from counting as frame hitches or scene CPU (%r)" % (si,))
+            finally:
+                lumitron_run.sleep_ms = orig_sleep_ms
+
         asyncio.run(drive())
     finally:
         lumitron_run.ticks_ms = orig_ms
@@ -5666,6 +5691,183 @@ def check_out_primitives():
         lumitron_time.local_time = saved_l
         ov_clock.IS_MICROPYTHON = saved_mp
         ov_clock._t = saved_t
+
+    # 6. Output.ov_lut(scale) bit-for-bit parity with ov_rgb across all 256 levels + edge cases & caching
+    o1.overlays.clear()
+    o2.overlays.clear()
+    lut_cases = (
+        ("normal", 0.18, 1.0, 1.0, 1.0, 1.0, lumitron_out.LED_GAMMA),
+        ("global_zero", 0.18, 1.0, 1.0, 1.0, 0.0, lumitron_out.LED_GAMMA),
+        ("low_dim_lift", 0.18, 1.0, 1.0, 1.0, 0.02, lumitron_out.LED_GAMMA),
+        ("fade_zero", 0.18, 0.0, 1.0, 1.0, 1.0, lumitron_out.LED_GAMMA),
+        ("fade_below_lift", 0.18, 0.05, 1.0, 1.0, 1.0, lumitron_out.LED_GAMMA),
+        ("acl_cut", 0.50, 1.0, 1.0, 0.15, 1.0, lumitron_out.LED_GAMMA),
+        ("gamma_1", 0.25, 1.0, 0.8, 1.0, 0.5, 1.0),
+    )
+    lut_bad = []
+    for cname, sc_v, lv, dm, ac, om, gm in lut_cases:
+        o1.level, o1.dim, o1.acl, o1.ov_master = lv, dm, ac, om
+        lut = o1.ov_lut(sc_v, gm)
+        for v in range(256):
+            exp = o1.ov_rgb((v, v, v), sc_v, gm)[0]
+            if lut[v] != exp:
+                lut_bad.append((cname, v, lut[v], exp))
+                break
+        if cname in ("global_zero", "fade_zero") and any(lut):
+            lut_bad.append((cname, "nonzero"))
+        if cname == "low_dim_lift" and lut[255] < 1:
+            lut_bad.append((cname, "no_lift"))
+    check(not lut_bad, "Output.ov_lut matches ov_rgb bit-for-bit across all 256 levels and edge cases (%r)" % (lut_bad,))
+    o1.level, o1.dim, o1.acl, o1.ov_master = 1.0, 1.0, 1.0, 1.0
+    curve_calls = [0]
+    orig_curve = lumitron_out._curve_q15
+    def spy_curve(g):
+        curve_calls[0] += 1
+        return orig_curve(g)
+    lumitron_out._curve_q15 = spy_curve
+    try:
+        l1 = o1.ov_lut(0.18)
+        l2 = o1.ov_lut(0.18)
+        l3 = o1.ov_lut(0.18)
+    finally:
+        lumitron_out._curve_q15 = orig_curve
+    check(id(l1) == id(l2) == id(l3) and curve_calls[0] == 1,
+          "Output.ov_lut caches in-place with zero rebuilds in steady state (%d builds)" % curve_calls[0])
+
+    # 6b. FILL_LUT / make_lut Q15 integer parity + zero-tuple Output.update_lut/needs_refresh
+    lut_m = bytearray(256)
+    lumitron_out.make_lut(lut_m, 0.30, True, lumitron_out.LED_GAMMA)
+    cf22 = lumitron_out._curve(lumitron_out.LED_GAMMA)
+    pk30 = 255.0 * 0.30
+    exp_m = bytearray(
+        1 if (int(pk30 * cf22[v] + 0.5) == 0 and v >= lumitron_out.SHADOW_LIFT_MIN)
+        else min(255, int(pk30 * cf22[v] + 0.5))
+        for v in range(256)
+    )
+    check(lut_m == exp_m, "make_lut Q15 FILL_LUT matches float reference bit-for-bit at scale=0.30")
+    o3 = lumitron_out.Output(cfg, idx, lumitron_mock.MockNeoPixel(None, cfg["num_leds"], cfg=cfg, title="P3"),
+                             Power(cfg), brightness=0.30)
+    o3.present()
+    check(not o3.needs_refresh(), "Output.needs_refresh is False after present with scalar cache")
+    o3.level = 0.5
+    check(o3.needs_refresh(), "Output.needs_refresh detects scale change with scalar cache")
+
+    # 7. OV_MARQUEE_BATCH / finish_overlay parity across modes 0/1/2, partial cov, icon tint, restore & HDR skip
+    import demo_marquee
+    import ov_marquee
+    o1.level, o1.dim, o1.acl, o1.ov_master = 1.0, 1.0, 1.0, 1.0
+    o2.level, o2.dim, o2.acl, o2.ov_master = 1.0, 1.0, 1.0, 1.0
+    for theme_name, mode_exp, blk_mode in (
+        ("neon", 0, "box"),
+        ("vaporwave", 1, "box"),
+        ("rainbow", 2, "shadow"),
+    ):
+        sc_m = demo_marquee.Marquee(None, None, overlay=True, cols=cfg["cols"], rows=cfg["rows"])
+        sc_m.setup(demo_marquee.read_cfg({"theme": theme_name, "font": "tiny", "style": "ticker"}))
+        # Seed touched pixels: full cov, partial cov, alt flag (0x40), icon tint (tn=1, tn=15), and cov=0 skip
+        pts = [(2, 3, 256, 5, 0), (3, 3, 128, 12, 0x40), (4, 3, 256, 25, 1), (5, 3, 64, 40, 0x40 | 15), (6, 3, 0, 7, 0)]
+        vw = sc_m.VW
+        for vx, vy, cv_v, tg_v, at_v in pts:
+            ii = vy * vw + vx
+            sc_m.cov[ii] = cv_v
+            sc_m.tag[ii] = tg_v
+            sc_m.atr[ii] = at_v
+            sc_m.touched.append(ii)
+        # Compute scalar reference on o2 matching OV_MARQUEE_BATCH
+        class RefOv(lumitron_out.Overlay):
+            def draw(self, o):
+                sc_v = 0.18 * 200 / 256.0
+                k_dim = 256 - ((256 - 64) * 200 >> 8)
+                pmap = sc_m.pmap
+                if blk_mode == "box":
+                    d = sc_m.amp + sc_m.reserve + 1
+                    ya = max(0, sc_m.lane_y - d)
+                    yb = min(sc_m.VH, sc_m.lane_y + sc_m.font.cell + d)
+                    for vy_ in range(ya, yb):
+                        row_ = vy_ * vw
+                        for ii_ in range(row_ + sc_m.cx0, row_ + sc_m.cx1):
+                            if sc_m.cov[ii_] < 256:
+                                o.ov_dim(pmap[ii_], k_dim)
+                elif blk_mode == "shadow":
+                    seen_s = set()
+                    for vx_, vy_, _, _, _ in pts:
+                        ii_ = vy_ * vw + vx_
+                        for dx_, dy_ in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+                            nx_, ny_ = vx_ + dx_, vy_ + dy_
+                            if 0 <= nx_ < vw and 0 <= ny_ < sc_m.VH:
+                                nn_ = ny_ * vw + nx_
+                                if not sc_m.cov[nn_] and nn_ not in seen_s:
+                                    seen_s.add(nn_)
+                                    o.ov_dim(pmap[nn_], k_dim)
+                for vx_, vy_, cv_v, tg_v, at_v in pts:
+                    if not cv_v:
+                        continue
+                    ii_ = vy_ * vw + vx_
+                    if mode_exp == 0:
+                        r, g, b = sc_m.fc2 if (at_v & 0x40) else sc_m.fc
+                    else:
+                        ci = (ii_ if mode_exp == 1 else tg_v) * 3
+                        r, g, b = sc_m.pal[ci], sc_m.pal[ci + 1], sc_m.pal[ci + 2]
+                    tn = at_v & 0x3F
+                    if tn:
+                        ti = (tn - 1) * 3
+                        tq = demo_marquee.TINT_Q8
+                        itq = 256 - tq
+                        r = (r * itq + demo_marquee.ICON_RGB_B[ti] * tq) >> 8
+                        g = (g * itq + demo_marquee.ICON_RGB_B[ti + 1] * tq) >> 8
+                        b = (b * itq + demo_marquee.ICON_RGB_B[ti + 2] * tq) >> 8
+                    rr, gg, bb = o.ov_rgb((r, g, b), sc_v)
+                    if cv_v >= 256:
+                        o.ov_set(pmap[ii_], rr, gg, bb)
+                    else:
+                        o.ov_blend(pmap[ii_], rr, gg, bb, cv_v)
+
+        class BatchMarqueeOv(lumitron_out.Overlay):
+            def draw(self, o):
+                sc_m.finish_overlay(o, 200, 64, 0.18, blk_mode)
+
+        # Ensure neon flicker uses same item_t
+        sc_m.item_t = 1000
+        if theme_name == "neon":
+            sc_m._neon_flicker()
+        cov_px = sc_m.pmap[3 * vw + 2]
+        free_px = sc_m.pmap[0]
+        o1.overlays = [BatchMarqueeOv()]
+        o2.overlays = [RefOv()]
+        cap1.clear()
+        cap2.clear()
+        o1.hdr = [(cov_px, 230, 230, 230), (free_px, 230, 230, 230)]
+        o2.hdr = [(cov_px, 230, 230, 230), (free_px, 230, 230, 230)]
+        # Run o2 first (before finish_overlay clears sc_m.cov!)
+        e2 = o2.present()
+        e1 = o1.present()
+        o_free = o1.idxb[free_px]
+        check(cap1[0] == cap2[0] and abs(e1 - e2) < 1e-9
+              and not any(sc_m.cov) and o1._ov_len == 0 and o1.nb == o2.nb
+              and cap1[0][o_free + o1.ro] > o1.lut[255],
+              "OV_MARQUEE_BATCH/finish_overlay matches scalar ref bit-for-bit (%s mode=%d blk=%s, HDR skip + restore)"
+              % (theme_name, mode_exp, blk_mode))
+
+    # 8. ov_marquee skips redundant playlist.rebuild() when content/fver/time_valid unchanged
+    ov_r = ov_marquee.MarqueeOverlay(cfg, {"message": "A|B|C", "style": "departure", "font": "tiny"})
+    rb_calls = [0]
+    orig_rb = ov_r.sc.playlist.rebuild
+    def spy_rb(*a, **kw):
+        rb_calls[0] += 1
+        return orig_rb(*a, **kw)
+    ov_r.sc.playlist.rebuild = spy_rb
+    ov_r._start_item(1000)
+    ov_r._start_item(2000)
+    ov_r._start_item(3000)
+    c_steady = rb_calls[0]
+    ov_r.sc.fver += 1
+    ov_r._start_item(4000)
+    c_fver = rb_calls[0]
+    ov_r.update({"message": "X|Y", "style": "departure", "font": "tiny"})
+    c_upd = rb_calls[0]
+    check(c_steady == 1 and c_fver == 2 and c_upd == 3,
+          "ov_marquee skips redundant playlist.rebuild() across item transitions (%d -> %d -> %d)"
+          % (c_steady, c_fver, c_upd))
 
 
 def check_step3_pacing_and_events():
@@ -5998,6 +6200,7 @@ def check_step4_scene_optimizations():
     import demo_matrix
     import demo_skycolor
     import demo_spin
+    import demo_spinlines
     import demo_tapestry
     import demo_torch
     import demo_zigzag
@@ -6006,8 +6209,9 @@ def check_step4_scene_optimizations():
     import demo_forests
     from array import array
 
-    check("demo_skycolor" in lumitron_coord.KEEP_NATIVE and "demo_spin" in lumitron_coord.KEEP_NATIVE,
-          "step4: demo_skycolor and demo_spin registered in KEEP_NATIVE")
+    check("demo_skycolor" in lumitron_coord.KEEP_NATIVE and "demo_spin" in lumitron_coord.KEEP_NATIVE
+          and "demo_aquarium" in lumitron_coord.KEEP_NATIVE,
+          "step4: demo_skycolor, demo_spin, and demo_aquarium registered in KEEP_NATIVE")
 
     # 1. demo_skycolor: locked phase skips sky recompute; auto phase amortizes 4 rows/frame
     cfg = devices.get_device_config("21x32")
@@ -6101,12 +6305,45 @@ def check_step4_scene_optimizations():
     check(sum(gen_after) == sum(gen_before) + 1,
           "step4: lumitron_parallax Scene.prewarm_ahead generates 1 upcoming column per step")
 
+    # 4b. demo_skycolor _composite_sky_py SDR + HDR extraction parity
+    s_br = array("H", [10, 300, 120, 900])
+    s_bg = array("H", [20, 100, 400, 500])
+    s_bb = array("H", [30, 50, 200, 1023])
+    s_fb = bytearray(18)
+    s_hb = array("H", [0] * 16)
+    s_hn = demo_skycolor._composite_sky_py(array("i", [4, 2, demo_skycolor.HDR_PEAK_PWM]), (s_br, s_bg, s_bb, s_fb, s_hb))
+    check(s_hn == 3 and s_fb[6:18] == bytearray([10, 20, 30, 255, 100, 50, 120, 255, 200, 255, 255, 255])
+          and s_hb[0] == 3 and s_hb[4] == 4 and s_hb[8] == 5,
+          "step4: demo_skycolor _composite_sky_py copies SDR and extracts HDR cleanly (n=%d)" % s_hn)
+
+    # 4c. demo_aquarium _water_pass_py covers sky, meniscus+HDR, sand, subsurface sheen, caustics
+    aq_m = bytearray(demo_aquarium._MOOD_RGB[:24])
+    aq_si = bytearray((4, 4, 5, 4))
+    aq_sh = bytearray((2, 2, 1, 2))
+    aq_st = bytearray((1, 0, 1, 0))
+    aq_ct = array("i", (0, 256, 0, 256, 64, 150, 200, 120, 220, 64, 240, 80, 200, 150, 10, -120, 220, -80, 240, 64))
+    aq_rt = array("i", (0, 46, 30, 15, 64, 90, 20, 10, 128, 150, 10, 5, 192, 210, 5, 2, 256, 256, 0, 0, 256, 256, 0, 0))
+    aq_fb = bytearray(72)
+    aq_hp = array("H", [0] * 6)
+    aq_nh = demo_aquarium._water_pass_py(
+        array("i", [6, 4, 0, 0, 0, 80, 170, 130, 80]),
+        (aq_fb, aq_m, aq_si, aq_sh, aq_st, aq_ct, aq_rt, demo_aquarium.SIN_LUT, demo_aquarium._BEAM_Q8, aq_hp),
+    )
+    check(aq_nh == 3 and aq_fb[60:63] == aq_m[0:3] and aq_fb[0:3] == aq_m[15:18] and any(aq_fb),
+          "step4: demo_aquarium _water_pass_py renders sky/meniscus+HDR/sand/water cleanly (hdr=%d)" % aq_nh)
+
     # 5. All optimized scenes render cleanly & lit
     for name, mod, params, frames in (
         ("falling", demo_falling, None, 25),
+        ("fire_campfire", demo_fire, {"palette": "campfire"}, 25),
+        ("fire_candle", demo_fire, {"palette": "candle", "speed": 0.4}, 25),
+        ("fire_blue", demo_fire, {"palette": "blue"}, 20),
+        ("fire_green", demo_fire, {"palette": "green"}, 20),
         ("torch", demo_torch, None, 25),
+        ("torch_arcane", demo_torch, {"flame": "arcane"}, 20),
         ("aquarium", demo_aquarium, None, 25),
         ("spin", demo_spin, None, 25),
+        ("spinlines", demo_spinlines, None, 25),
         ("tapestry", demo_tapestry, None, 25),
         ("zigzag_burn", demo_zigzag, {"transition": "burning_paper"}, 90),
         ("zigzag_shatter", demo_zigzag, {"transition": "shatter_drop"}, 90),

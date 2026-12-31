@@ -69,6 +69,8 @@ LIFT_MIN_PEAK = 4.0       # below this LUT peak (deep fades / dims / ACL) the sh
                           # so fades reach true black and the ACL can always scale down
 
 _CURVES = {}              # gamma -> normalized curve ((v - BP) / (255 - BP)) ** gamma
+_CURVES_Q15 = {}          # gamma -> array("H") 0..32768 (1.0 = 32768) for zero-alloc integer LUTs
+_LUT_PAR = array("i", [0, 0, 0])
 
 
 def _curve(gamma):
@@ -82,29 +84,43 @@ def _curve(gamma):
     return c
 
 
+def _curve_q15(gamma):
+    c = _CURVES_Q15.get(gamma)
+    if c is None:
+        cf = _curve(gamma)
+        c = array("H", [0] * 256)
+        for v in range(BLACK_POINT + 1, 256):
+            q = int(cf[v] * 32768.0 + 0.5)
+            c[v] = 32768 if q > 32768 else q
+        _CURVES_Q15[gamma] = c
+    return c
+
+
 def make_lut(lut, scale, lift=True, gamma=LED_GAMMA):
     """Fill a 256-entry sRGB -> linear PWM LUT in place (gamma + black point).
-    The pow() curve is cached per gamma, so rebuilding for a new scale (every frame of a
-    fade) is just 256 multiplies."""
+    Uses a cached Q15 integer curve + viper kernel: zero heap allocation."""
     peak = 255.0 * scale
-    c = _curve(gamma)
-    lift = lift and peak >= LIFT_MIN_PEAK
-    lo = SHADOW_LIFT_MIN
     if peak < 0.0:
         peak = 0.0
-    for v in range(256):
-        o = int(peak * c[v] + 0.5)
-        if o == 0 and lift and v >= lo:
-            o = 1
-        lut[v] = 255 if o > 255 else o
+    elif peak > 255.0:
+        peak = 255.0
+    _LUT_PAR[0] = int(peak * 256.0 + 0.5)
+    _LUT_PAR[1] = 0
+    _LUT_PAR[2] = SHADOW_LIFT_MIN if (lift and peak >= LIFT_MIN_PEAK) else 256
+    FILL_LUT(_LUT_PAR, (_curve_q15(gamma), lut))
 
 
 def lift_zone_hi(scale, gamma=LED_GAMMA):
     """First sRGB level that lights a channel by itself (without the shadow lift)."""
     peak = 255.0 * scale
-    inv = 1.0 / (255 - BLACK_POINT)
+    if peak <= 0.0:
+        return 256
+    if peak > 255.0:
+        peak = 255.0
+    pq = int(peak * 256.0 + 0.5)
+    c = _curve_q15(gamma)
     for v in range(BLACK_POINT + 1, 256):
-        if int(peak * ((v - BLACK_POINT) * inv) ** gamma + 0.5) >= 1:
+        if ((pq * c[v] + 4194304) >> 23) >= 1:
             return v
     return 256
 
@@ -455,10 +471,96 @@ def _compose_lut2_py(par, bufs):
         dst[i] = lut[255 if v > 255 else v]
 
 
+def _ov_marquee_batch_py(par, bufs):
+    cnt = par[0]
+    ro = par[1]
+    go = par[2]
+    bo = par[3]
+    mode = par[4]
+    j = par[5]
+    gen = par[6]
+    tq = par[7]
+    tou, cov, atr, tag, pmap, lut, pal, tint, idxb, nb, offs, old, mark = bufs
+    d = 0
+    for k in range(cnt):
+        i = tou[k]
+        v = cov[i]
+        cov[i] = 0
+        if not v:
+            continue
+        at = atr[i]
+        if mode == 0:
+            if at & 0x40:
+                r, g, b = par[11], par[12], par[13]
+            else:
+                r, g, b = par[8], par[9], par[10]
+        else:
+            ci = (i if mode == 1 else tag[i]) * 3
+            r, g, b = pal[ci], pal[ci + 1], pal[ci + 2]
+        tn = at & 0x3F
+        if tn:
+            ti = (tn - 1) * 3
+            itq = 256 - tq
+            r = (r * itq + tint[ti] * tq) >> 8
+            g = (g * itq + tint[ti + 1] * tq) >> 8
+            b = (b * itq + tint[ti + 2] * tq) >> 8
+        r = lut[r]
+        g = lut[g]
+        b = lut[b]
+        px = pmap[i]
+        mark[px] = gen
+        o = idxb[px]
+        iv = 256 - v
+        oc = o + ro
+        c = nb[oc]
+        offs[j] = oc
+        old[j] = c
+        if v < 256:
+            r = (r * v + c * iv) >> 8
+        nb[oc] = r
+        d += r - c
+        oc = o + go
+        c = nb[oc]
+        offs[j + 1] = oc
+        old[j + 1] = c
+        if v < 256:
+            g = (g * v + c * iv) >> 8
+        nb[oc] = g
+        d += g - c
+        oc = o + bo
+        c = nb[oc]
+        offs[j + 2] = oc
+        old[j + 2] = c
+        if v < 256:
+            b = (b * v + c * iv) >> 8
+        nb[oc] = b
+        d += b - c
+        j += 3
+    par[5] = j
+    return d
+
+
+def _fill_lut_py(par, bufs):
+    pq = par[0]
+    fq = par[1]
+    lo = par[2]
+    cq = bufs[0]
+    lut = bufs[1]
+    for v in range(256):
+        cv = cq[v]
+        o = (pq * cv + 4194304) >> 23
+        if o == 0:
+            if v >= lo or (fq and ((fq * cv + 4194304) >> 23) >= 1):
+                o = 1
+        elif o > 255:
+            o = 255
+        lut[v] = o
+
+
 def _build_ops():
     if not IS_MICROPYTHON:
         return (_clear_py, _scale_py, _restore_ov_py,
-                _ov_dim_batch_py, _ov_set_batch_py, _lerp_py, _compose_lut2_py)
+                _ov_dim_batch_py, _ov_set_batch_py, _lerp_py, _compose_lut2_py, _ov_marquee_batch_py, _fill_lut_py)
     import micropython
 
     def _chk(name, fn):
@@ -676,6 +778,151 @@ def _build_ops():
             raise ValueError()
         return _v
 
+    def _mk_marquee():
+        @micropython.viper
+        def _v(par_o, bufs) -> int:
+            par = ptr32(par_o)  # noqa: F821
+            cnt = int(par[0])
+            j = int(par[5])
+            tou = ptr16(bufs[0])  # noqa: F821
+            cov = ptr16(bufs[1])  # noqa: F821
+            atr = ptr8(bufs[2])  # noqa: F821
+            tag = ptr8(bufs[3])  # noqa: F821
+            pmap = ptr16(bufs[4])  # noqa: F821
+            lut = ptr8(bufs[5])  # noqa: F821
+            pal = ptr8(bufs[6])  # noqa: F821
+            tint = ptr8(bufs[7])  # noqa: F821
+            idxb = ptr16(bufs[8])  # noqa: F821
+            nb = ptr8(bufs[9])  # noqa: F821
+            offs = ptr16(bufs[10])  # noqa: F821
+            old = ptr8(bufs[11])  # noqa: F821
+            mark = ptr8(bufs[12])  # noqa: F821
+            d = 0
+            k = 0
+            while k < cnt:
+                i = int(tou[k])
+                v = int(cov[i])
+                cov[i] = 0
+                if v != 0:
+                    o = int(atr[i])
+                    t = int(par[4])
+                    if t == 0:
+                        if (o & 0x40) != 0:
+                            r = int(par[11])
+                            g = int(par[12])
+                            b = int(par[13])
+                        else:
+                            r = int(par[8])
+                            g = int(par[9])
+                            b = int(par[10])
+                    else:
+                        if t == 1:
+                            t = i * 3
+                        else:
+                            t = int(tag[i]) * 3
+                        r = int(pal[t])
+                        g = int(pal[t + 1])
+                        b = int(pal[t + 2])
+                    t = o & 0x3F
+                    if t != 0:
+                        t = (t - 1) * 3
+                        c = int(par[7])
+                        iv = 256 - c
+                        r = (r * iv + int(tint[t]) * c) >> 8
+                        g = (g * iv + int(tint[t + 1]) * c) >> 8
+                        b = (b * iv + int(tint[t + 2]) * c) >> 8
+                    r = int(lut[r])
+                    g = int(lut[g])
+                    b = int(lut[b])
+                    t = int(pmap[i])
+                    mark[t] = int(par[6])
+                    o = int(idxb[t])
+                    iv = 256 - v
+                    t = o + int(par[1])
+                    c = int(nb[t])
+                    offs[j] = t
+                    old[j] = c
+                    if v < 256:
+                        r = (r * v + c * iv) >> 8
+                    nb[t] = r
+                    d += r - c
+                    t = o + int(par[2])
+                    c = int(nb[t])
+                    offs[j + 1] = t
+                    old[j + 1] = c
+                    if v < 256:
+                        g = (g * v + c * iv) >> 8
+                    nb[t] = g
+                    d += g - c
+                    t = o + int(par[3])
+                    c = int(nb[t])
+                    offs[j + 2] = t
+                    old[j + 2] = c
+                    if v < 256:
+                        b = (b * v + c * iv) >> 8
+                    nb[t] = b
+                    d += b - c
+                    j += 3
+                k += 1
+            par[5] = j
+            return d
+
+        tu = array("H", [0, 1, 2])
+        at = bytearray([0, 0x41, 2])
+        tg = bytearray([1, 0, 2])
+        pm = array("H", [2, 0, 1])
+        ix = array("H", [3, 6, 0])
+        lt = bytearray([(v * 3 + 5) & 255 for v in range(256)])
+        pl = bytearray([20, 40, 60, 80, 100, 120, 140, 160, 180])
+        tn = bytearray([255, 60, 90, 80, 230, 110])
+        for md in (0, 1, 2):
+            cv, cp = array("H", [256, 128, 256]), array("H", [256, 128, 256])
+            nv = bytearray([10, 20, 30, 40, 50, 60, 70, 80, 90])
+            np_ = bytearray(nv)
+            ov, op = array("H", [0] * 12), array("H", [0] * 12)
+            lv, lp = bytearray(12), bytearray(12)
+            mv, mp = bytearray(3), bytearray(3)
+            pv = array("i", [3, 1, 0, 2, md, 1, 7, 159, 250, 180, 40, 50, 225, 255])
+            pp = array("i", pv)
+            dv = _v(pv, (tu, cv, at, tg, pm, lt, pl, tn, ix, nv, ov, lv, mv))
+            dp = _ov_marquee_batch_py(pp, (tu, cp, at, tg, pm, lt, pl, tn, ix, np_, op, lp, mp))
+            if dv != dp or pv[5] != pp[5] or cv != cp or nv != np_ or ov != op or lv != lp or mv != mp:
+                raise ValueError()
+        return _v
+
+    def _mk_fill_lut():
+        @micropython.viper
+        def _v(par_o, bufs):
+            par = ptr32(par_o)  # noqa: F821
+            pq = int(par[0])
+            fq = int(par[1])
+            lo = int(par[2])
+            cq = ptr16(bufs[0])  # noqa: F821
+            lut = ptr8(bufs[1])  # noqa: F821
+            v = 0
+            while v < 256:
+                cv = int(cq[v])
+                o = (pq * cv + 4194304) >> 23
+                if o == 0:
+                    if v >= lo:
+                        o = 1
+                    elif fq != 0:
+                        if ((fq * cv + 4194304) >> 23) >= 1:
+                            o = 1
+                elif o > 255:
+                    o = 255
+                lut[v] = o
+                v += 1
+        tc = _curve_q15(LED_GAMMA)
+        lv, lp = bytearray(256), bytearray(256)
+        for tl in ((12800, 0, SHADOW_LIFT_MIN), (512, 12800, 256), (0, 0, 256)):
+            tp = array("i", tl)
+            _v(tp, (tc, lv))
+            _fill_lut_py(tp, (tc, lp))
+            if lv != lp:
+                raise ValueError()
+        return _v
+
     return (
         _chk("clear", _mk_clear) or _clear_py,
         _chk("scale", _mk_scale) or _scale_py,
@@ -684,10 +931,12 @@ def _build_ops():
         _chk("set", _mk_set) or _ov_set_batch_py,
         _chk("lerp", _mk_lerp) or _lerp_py,
         _chk("comp", _mk_comp) or _compose_lut2_py,
+        _chk("marquee", _mk_marquee) or _ov_marquee_batch_py,
+        _chk("fill_lut", _mk_fill_lut) or _fill_lut_py,
     )
 
 
-CLEARBUF, SCALEBUF, RESTORE_OV, OV_DIM_BATCH, OV_SET_BATCH, LERPBUF, COMPOSE_LUT2 = _build_ops()
+CLEARBUF, SCALEBUF, RESTORE_OV, OV_DIM_BATCH, OV_SET_BATCH, LERPBUF, COMPOSE_LUT2, OV_MARQUEE_BATCH, FILL_LUT = _build_ops()
 
 
 class Overlay:
@@ -754,7 +1003,10 @@ class Output:
         self.emergency_fits = 0       # lit frames re-sent at once because the rail dropped
         self._presenting = False      # inside present(): it re-checks the budget before sending
         power.on_drop = self.emergency_fit  # fast current protection (lumitron_power)
-        self._lut_key = None
+        self._lut_s = -1
+        self._lut_g = -1.0
+        self._lut_l = False
+        self._lut_h = False
         self._ov_cap = self.n * 3
         self._ov_offs = array("H", [0] * self._ov_cap)  # np.buf byte offsets touched by overlays/HDR
         self._ov_old = bytearray(self._ov_cap)           # their original values (restored after write)
@@ -762,8 +1014,12 @@ class Output:
         self._ov_mark = bytearray(self.n)                # per-pixel overlay ownership stamp
         self._ov_gen = 1
         self._ov_delta = 0
-        self._ov_par = array("i", [0, self.ro, self.go, self.bo, 0, 0, 0, 0, 0])
+        self._ov_par = array("i", [0, self.ro, self.go, self.bo, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         self._dim_par = array("i", [0, 0, 0, 0])
+        self._ov_lut = bytearray(256)
+        self._ov_lut_p = -1
+        self._ov_lut_f = -1
+        self._ov_lut_g = 0.0
         self._par = array("i", [self.n, self.ro, self.go, self.bo, SHADOW_LIFT_MIN, 0, HUE_GUARD_Q8])
         self._bufs = (self.fb, self.lut, self.idxb, self.nb)
         self.kernel = KERNEL_NAME
@@ -790,7 +1046,7 @@ class Output:
         idxb = self.idxb
         for i, p in enumerate(idx_flat):
             idxb[i] = p * 3
-        self._lut_key = None
+        self._lut_s = -1
 
     def reset_scene(self, brightness=0.30):
         """Back to defaults before a new scene starts (the coordinator keeps level/overlays)."""
@@ -802,7 +1058,7 @@ class Output:
         self.acl_per_frame = False
         self.acl = 1.0
         self.hdr = []
-        self._lut_key = None
+        self._lut_s = -1
         self.clear()
         CLEARBUF(self.nb, len(self.nb))  # raw scenes write np.buf directly: start them from black too
 
@@ -810,22 +1066,33 @@ class Output:
     def scale(self):
         # Clamp the nominal peak first, then apply the ACL, so the limiter always bites
         # even when brightness * exposure exceeds the LUT ceiling.
-        s = self.brightness * self.rel * self.exposure * self.level * self.dim
+        s = self.brightness
+        if self.rel != 1.0:
+            s *= self.rel
+        if self.exposure != 1.0:
+            s *= self.exposure
+        if self.level != 1.0:
+            s *= self.level
+        if self.dim != 1.0:
+            s *= self.dim
         if s > MAX_LUT_SCALE:
             s = MAX_LUT_SCALE
         elif s < 0.0:
             s = 0.0
-        return s * self.acl
+        return s if self.acl == 1.0 else s * self.acl
 
     def lut_key(self):
         return (int(self.scale() * 4000), self.gamma, self.lift, self.hue_guard)
 
     def update_lut(self):
         """Rebuild the LUT (and hue guard zone) only when the effective scale changed noticeably."""
-        key = self.lut_key()
-        if key != self._lut_key:
-            self._lut_key = key
-            s = self.scale()
+        s = self.scale()
+        si = int(s * 4000)
+        if si != self._lut_s or self.gamma != self._lut_g or self.lift != self._lut_l or self.hue_guard != self._lut_h:
+            self._lut_s = si
+            self._lut_g = self.gamma
+            self._lut_l = self.lift
+            self._lut_h = self.hue_guard
             make_lut(self.lut, s, self.lift, self.gamma)
             if self.hue_guard and self.lift and 255.0 * s >= LIFT_MIN_PEAK:
                 self._par[5] = lift_zone_hi(s, self.gamma)
@@ -862,7 +1129,8 @@ class Output:
         rail = self.power.poll()
         if rail != self._last_rail or self.led_ma > self.power.led_budget_ma():
             return True
-        if self.lut_key() != self._lut_key:
+        if (int(self.scale() * 4000) != self._lut_s or self.gamma != self._lut_g
+                or self.lift != self._lut_l or self.hue_guard != self._lut_h):
             return True
         if self._ov_signature() != self._last_ov_vis:
             return True
@@ -872,40 +1140,63 @@ class Output:
         return False
 
     # --- Overlay helpers (used by Overlay.draw) --------------------------------------
+    def _ov_pq(self, scale):
+        s = scale
+        if self.level != 1.0:
+            s *= self.level
+        if self.dim != 1.0:
+            s *= self.dim
+        if s > MAX_LUT_SCALE:
+            s = MAX_LUT_SCALE
+        elif s < 0.0:
+            s = 0.0
+        full = 255.0 * (s if self.acl == 1.0 else s * self.acl)
+        m = self.ov_master
+        peak = full * (m if m < 1.0 else 1.0) if m > 0.0 else 0.0
+        pq = int(peak * 256.0 + 0.5)
+        fq = int(full * 256.0 + 0.5) if (peak > 0.0 and full >= LIFT_MIN_PEAK) else 0
+        return pq, fq
+
+    def ov_lut(self, scale, gamma=LED_GAMMA):
+        """Cached 256-byte sRGB -> PWM LUT matching ov_rgb() bit-for-bit."""
+        pq, fq = self._ov_pq(scale)
+        lut = self._ov_lut
+        if pq != self._ov_lut_p or fq != self._ov_lut_f or gamma != self._ov_lut_g:
+            self._ov_lut_p = pq
+            self._ov_lut_f = fq
+            self._ov_lut_g = gamma
+            _LUT_PAR[0] = pq
+            _LUT_PAR[1] = fq
+            _LUT_PAR[2] = 256
+            FILL_LUT(_LUT_PAR, (_curve_q15(gamma), lut))
+        return lut
+
     def ov_rgb(self, color, scale, gamma=LED_GAMMA):
         """PWM (r, g, b) for an overlay color at its own peak `scale`, times the global
         brightness (ov_master), fade level, master dim and ACL (no LUT allocation: three
-        lookups in the cached curve).
+        lookups in the cached Q15 curve).
 
         A channel the overlay lights without the global dimmer keeps at least PWM 1 (the
         make_lut shadow lift, gated by the same LIFT_MIN_PEAK on the undimmed peak), so a
         low global brightness dims the clock instead of dropping channels (no hue shift or
         vanishing digits); fades and the ACL still reach black. Global 0 is black."""
-        s = scale * self.level * self.dim
-        if s > MAX_LUT_SCALE:
-            s = MAX_LUT_SCALE
-        elif s < 0.0:
-            s = 0.0
-        full = 255.0 * s * self.acl
-        m = self.ov_master
-        peak = full * (m if m < 1.0 else 1.0) if m > 0.0 else 0.0
-        lift = peak > 0.0 and full >= LIFT_MIN_PEAK
-        c = _curve(gamma)
+        pq, fq = self._ov_pq(scale)
+        c = _curve_q15(gamma)
         c0 = c[color[0]]
-        o0 = int(peak * c0 + 0.5)
-        if o0 == 0 and lift and int(full * c0 + 0.5) >= 1:
+        o0 = (pq * c0 + 4194304) >> 23
+        if o0 == 0 and fq and ((fq * c0 + 4194304) >> 23) >= 1:
             o0 = 1
         elif o0 > 255:
             o0 = 255
         c1 = c[color[1]]
-        o1 = int(peak * c1 + 0.5)
-        if o1 == 0 and lift and int(full * c1 + 0.5) >= 1:
+        o1 = (pq * c1 + 4194304) >> 23
+        if o1 == 0 and fq and ((fq * c1 + 4194304) >> 23) >= 1:
             o1 = 1
         elif o1 > 255:
             o1 = 255
         c2 = c[color[2]]
-        o2 = int(peak * c2 + 0.5)
-        if o2 == 0 and lift and int(full * c2 + 0.5) >= 1:
+        o2 = (pq * c2 + 4194304) >> 23
+        if o2 == 0 and fq and ((fq * c2 + 4194304) >> 23) >= 1:
             o2 = 1
         elif o2 > 255:
             o2 = 255
@@ -1004,14 +1295,15 @@ class Output:
         nb[i2] = n2
         self._ov_delta += (n0 - c0) + (n1 - c1) + (n2 - c2)
 
-    def ov_dim_px(self, px_arr, k_q8):
+    def ov_dim_px(self, px_arr, k_q8, cnt=None):
         """Batch darken logical pixel indices in px_arr (array('H') or sequence) to k_q8 / 256."""
-        cnt = len(px_arr)
+        if cnt is None:
+            cnt = len(px_arr)
         if not cnt:
             return
         if not isinstance(px_arr, array):
-            for p in px_arr:
-                self.ov_dim(p, k_q8)
+            for i in range(cnt):
+                self.ov_dim(px_arr[i], k_q8)
             return
         j = self._ov_len
         need = j + cnt * 3
@@ -1024,6 +1316,33 @@ class Output:
         par[3] = self._ov_gen
         self._ov_delta += OV_DIM_BATCH(par, (px_arr, self.idxb, self.nb, self._ov_offs, self._ov_old, self._ov_mark))
         self._ov_len = par[2]
+
+    def ov_paint_marquee(self, cnt, tou, cov, atr, tag, pmap, lut, pal, tint, mode, fc, fc2, tq):
+        """Batch-paint touched marquee overlay pixels through `lut` into np.buf, clearing `cov`."""
+        if not cnt:
+            return
+        j = self._ov_len
+        need = j + cnt * 3
+        if need > self._ov_cap:
+            self._ov_grow(need)
+        par = self._ov_par
+        par[0] = cnt
+        par[4] = mode
+        par[5] = j
+        par[6] = self._ov_gen
+        par[7] = tq
+        par[8] = fc[0]
+        par[9] = fc[1]
+        par[10] = fc[2]
+        par[11] = fc2[0]
+        par[12] = fc2[1]
+        par[13] = fc2[2]
+        self._ov_delta += OV_MARQUEE_BATCH(
+            par,
+            (tou, cov, atr, tag, pmap, lut, lut if pal is None else pal, tint,
+             self.idxb, self.nb, self._ov_offs, self._ov_old, self._ov_mark),
+        )
+        self._ov_len = par[5]
 
     def ov_set_px(self, px_arr, r, g, b):
         """Batch set logical pixel indices in px_arr (array('H') or sequence) to PWM (r, g, b)."""

@@ -173,6 +173,7 @@ BROADWAY = (255, 226, 170)
 NEON = ((255, 70, 190), (50, 225, 255))
 MATRIX = (110, 255, 130)
 TINT_MIX = 0.62
+TINT_Q8 = int(TINT_MIX * 256 + 0.5)
 
 
 def _hsv(h, s, v):
@@ -183,10 +184,8 @@ def _hsv(h, s, v):
     return int(r * 255), int(g * 255), int(b * 255)
 
 
-HUE = [_hsv(i / 64.0, 0.85, 1.0) for i in range(64)]
-HR = bytes(c[0] for c in HUE)
-HG = bytes(c[1] for c in HUE)
-HB = bytes(c[2] for c in HUE)
+HUE_RGB = bytes(v for i in range(64) for v in _hsv(i / 64.0, 0.85, 1.0))
+ICON_RGB_B = bytes(v for c in glyphs.ICON_RGB for v in (c if c else (0, 0, 0)))
 
 
 def _mix(a, b, f):
@@ -423,9 +422,10 @@ class Marquee:
         self.tag = bytearray(n)
         self.atr = bytearray(n)
         self.touched = []
+        self._tou_arr = array("H", [0] * n)
+        self._dim_arr = array("H", [0] * n)
         self._sh_mark = bytearray(n)
         self._sh_gen = 0
-        self._ov_cache = {}
         self._nb = None
         self._nb_key = None
         self._drum = None
@@ -600,7 +600,7 @@ class Marquee:
         self.cmode = 0
         self.fc = AMBER
         self.fc2 = AMBER
-        self.pr = self.pg = self.pb = None
+        self.pal = None
         self.hue = False
         # alert wash (all themes)
         if bga is not None:
@@ -638,10 +638,13 @@ class Marquee:
                 self._build_rain()
         elif theme == "custom":
             self.fc = cfg["color"]
+        elif theme == "rainbow":
+            self.cmode = 2
+            self.hue = True
+            self.dynamic = True
+            self.pal = HUE_RGB
         else:
-            pr = bytearray(n)
-            pg = bytearray(n)
-            pb = bytearray(n)
+            pal = bytearray(n * 3)
             self.cmode = 1
             for i in range(n):
                 y, x = divmod(i, vw)
@@ -651,17 +654,12 @@ class Marquee:
                     t = (y - g0) / float(g1 - g0)
                     t = 0.0 if t < 0 else (1.0 if t > 1 else t)
                     c = _mix((255, 205, 60), (255, 112, 80), t * 2) if t < 0.5 else _mix((255, 112, 80), (225, 50, 150), t * 2 - 1)
-                elif theme == "vaporwave":
+                else:   # vaporwave
                     t = x / float(max(1, vw - 1))
                     c = _mix((255, 110, 200), (170, 110, 255), t * 2) if t < 0.5 else _mix((170, 110, 255), (90, 230, 255), t * 2 - 1)
-                else:   # rainbow
-                    c = (255, 255, 255)
-                pr[i], pg[i], pb[i] = c
-            self.pr, self.pg, self.pb = pr, pg, pb
-            if theme == "rainbow":
-                self.cmode = 2
-                self.hue = True
-                self.dynamic = True
+                o = i * 3
+                pal[o], pal[o + 1], pal[o + 2] = c
+            self.pal = pal
             if theme == "vaporwave":
                 self.keepout = True
                 if bg is not None:
@@ -770,6 +768,28 @@ class Marquee:
         x0, x1, y0, y1 = self.cx0, self.cx1, self.cy0, self.cy1
         fx = SNAP16[fx]
         fy = SNAP16[fy]
+        if fx == 16:
+            xi += 1
+            fx = 0
+        if fy == 16:
+            yi += 1
+            fy = 0
+        if fx == 0 and fy == 0 and sh == 16:
+            if not (x0 <= xi < x1):
+                return
+            y = yi
+            i = y * vw + xi
+            while m:
+                if (m & 1) and y0 <= y < y1:
+                    if not cov[i]:
+                        tou.append(i)
+                    cov[i] = 256
+                    tag[i] = tg
+                    atr[i] = at
+                m >>= 1
+                y += 1
+                i += vw
+            return
         wa = 16 - fx
         r = 0
         while m:
@@ -822,7 +842,8 @@ class Marquee:
     def finish(self):
         """Colour and write every touched pixel (and the keep-out / halo around them)."""
         tou = self.touched
-        if not tou:
+        ntou = len(tou)
+        if not ntou:
             return
         fb = self.fb
         bg = self.cur_bg
@@ -835,14 +856,17 @@ class Marquee:
             if self.halo and not alert:
                 f, f2 = self.fc, self.fc2
                 halo = bytes(((f[0] + f2[0]) * 20 // 255, (f[1] + f2[1]) * 20 // 255, (f[2] + f2[2]) * 20 // 255))
+            ta = self._tou_arr
+            for k in range(ntou):
+                ta[k] = tou[k]
             hp = self.hpar
-            hp[0] = len(tou)
+            hp[0] = ntou
             hp[1], hp[2], hp[3] = halo[0], halo[1], halo[2]
-            HALO(hp, (array("H", tou), cov, self._nbrs(vw, vh), imap, fb))
+            HALO(hp, (ta, cov, self._nbrs(vw, vh), imap, fb))
         mode = 0 if alert else self.cmode
         fc = ALERT_RGB if alert else self.fc
         fc2 = ALERT_RGB if alert else self.fc2
-        pr, pg, pb = self.pr, self.pg, self.pb
+        pal = self.pal
         tag, atr = self.tag, self.atr
         rgb = glyphs.ICON_RGB
         for i in tou:
@@ -851,11 +875,9 @@ class Marquee:
             at = atr[i]
             if mode == 0:
                 r, g, b = fc2 if (at & 0x40) else fc
-            elif mode == 1:
-                r, g, b = pr[i], pg[i], pb[i]
             else:
-                h = tag[i]
-                r, g, b = HR[h], HG[h], HB[h]
+                ci = (i if mode == 1 else tag[i]) * 3
+                r, g, b = pal[ci], pal[ci + 1], pal[ci + 2]
             tn = at & 0x3F
             if tn:
                 tc = rgb[tn - 1]
@@ -878,7 +900,8 @@ class Marquee:
     def finish_overlay(self, out, alpha_q8, box_q8, scale, blocking):
         """Composite touched marquee pixels + optional backdrop directly onto `out` (no fb write)."""
         tou = self.touched
-        if not tou:
+        ntou = len(tou)
+        if not ntou:
             return
         if self.theme == "neon":
             self._neon_flicker()
@@ -889,7 +912,8 @@ class Marquee:
         eff_blk = "box" if alert and blocking == "none" else blocking
         if eff_blk != "none" and box_q8 < 256:
             k = 256 - ((256 - box_q8) * alpha_q8 >> 8)
-            ov_dim = out.ov_dim
+            dim = self._dim_arr
+            nd = 0
             if eff_blk == "box":
                 st = self.style
                 if st in ("ticker", "wave", "diagonal", "drum"):
@@ -923,7 +947,8 @@ class Marquee:
                     row = vy * vw
                     for ii in range(row + xa, row + xb):
                         if cov[ii] < 256:
-                            ov_dim(pmap[ii], k)
+                            dim[nd] = pmap[ii]
+                            nd += 1
             elif eff_blk == "shadow":
                 mark = self._sh_mark
                 last = vw * vh
@@ -938,66 +963,36 @@ class Marquee:
                     nn = i - vw
                     if nn >= 0 and not cov[nn] and mark[nn] != gen:
                         mark[nn] = gen
-                        ov_dim(pmap[nn], k)
+                        dim[nd] = pmap[nn]
+                        nd += 1
                     nn = i + vw
                     if nn < last and not cov[nn] and mark[nn] != gen:
                         mark[nn] = gen
-                        ov_dim(pmap[nn], k)
+                        dim[nd] = pmap[nn]
+                        nd += 1
                     vx = i % vw
                     if vx and not cov[i - 1] and mark[i - 1] != gen:
                         mark[i - 1] = gen
-                        ov_dim(pmap[i - 1], k)
+                        dim[nd] = pmap[i - 1]
+                        nd += 1
                     if vx < vw1 and not cov[i + 1] and mark[i + 1] != gen:
                         mark[i + 1] = gen
-                        ov_dim(pmap[i + 1], k)
+                        dim[nd] = pmap[i + 1]
+                        nd += 1
+            if nd:
+                out.ov_dim_px(dim, k, nd)
 
-        sc = scale * alpha_q8 / 256.0
+        ta = self._tou_arr
+        for k in range(ntou):
+            ta[k] = tou[k]
+        lut = out.ov_lut(scale * alpha_q8 / 256.0)
         mode = 0 if alert else self.cmode
         fc = ALERT_RGB if alert else self.fc
         fc2 = ALERT_RGB if alert else self.fc2
-        pr, pg, pb = self.pr, self.pg, self.pb
-        tag, atr = self.tag, self.atr
-        rgb = glyphs.ICON_RGB
-        ov_rgb = out.ov_rgb
-        ov_set = out.ov_set
-        ov_blend = out.ov_blend
-        p0 = ov_rgb(fc, sc)
-        p1 = p0 if fc2 == fc else ov_rgb(fc2, sc)
-        cache = None
-        for i in tou:
-            v = cov[i]
-            cov[i] = 0
-            at = atr[i]
-            tn = at & 0x3F
-            if mode == 0 and not tn:
-                rr, gg, bb = p1 if (at & 0x40) else p0
-            else:
-                if cache is None:
-                    cache = self._ov_cache
-                    cache.clear()
-                if mode == 0:
-                    r, g, b = fc2 if (at & 0x40) else fc
-                elif mode == 1:
-                    r, g, b = pr[i], pg[i], pb[i]
-                else:
-                    h = tag[i]
-                    r, g, b = HR[h], HG[h], HB[h]
-                if tn:
-                    tc = rgb[tn - 1]
-                    r = int(r + (tc[0] - r) * TINT_MIX)
-                    g = int(g + (tc[1] - g) * TINT_MIX)
-                    b = int(b + (tc[2] - b) * TINT_MIX)
-                ck = (r << 16) | (g << 8) | b
-                c_pwm = cache.get(ck)
-                if c_pwm is None:
-                    c_pwm = ov_rgb((r, g, b), sc)
-                    cache[ck] = c_pwm
-                rr, gg, bb = c_pwm
-            px = pmap[i]
-            if v >= 256:
-                ov_set(px, rr, gg, bb)
-            else:
-                ov_blend(px, rr, gg, bb, v)
+        out.ov_paint_marquee(
+            ntou, ta, cov, self.atr, self.tag, pmap, lut,
+            None if mode == 0 else self.pal, ICON_RGB_B, mode, fc, fc2, TINT_Q8,
+        )
         del tou[:]
 
     # ---- item preparation ----------------------------------------------------------------------------------------
@@ -1676,9 +1671,11 @@ class Marquee:
                         i = yy * vw + xx
                         o = imap[i]
                         if mode == 1:
-                            cr, cg, cb = self.pr[i], self.pg[i], self.pb[i]
+                            ci = i * 3
+                            cr, cg, cb = self.pal[ci], self.pal[ci + 1], self.pal[ci + 2]
                         elif mode == 2:
-                            cr, cg, cb = HR[(c * 2) & 63], HG[(c * 2) & 63], HB[(c * 2) & 63]
+                            ci = ((c * 2) & 63) * 3
+                            cr, cg, cb = HUE_RGB[ci], HUE_RGB[ci + 1], HUE_RGB[ci + 2]
                         else:
                             cr, cg, cb = fc
                         tn = dattr[c]

@@ -110,81 +110,31 @@ def _build_turb():
 
 
 TURB = _build_turb()
+_RAD_U8 = 256.0 / 6.283185307179586
+SIN_LUT = array("i", [int(round(math.sin(i * 6.283185307179586 / 256.0) * 256.0)) for i in range(256)])
 
-# Palette specs: (heat_stops, spark_stops_3, wisp_lo, wisp_hi)
+# Palette specs: (heat_stops_bytes [h,r,g,b,...], spark_wisp_bytes [sp_lo,sp_mid,sp_hi,wlo,whi])
 # Dark red tips & sparks keep green/blue below SHADOW_LIFT_MIN (24) so WS2812 LEDs stay saturated.
 PALETTE_SPECS = {
     "classic": (
-        (
-            (0, (0, 0, 0)),
-            (11, (0, 0, 0)),
-            (28, (98, 0, 0)),
-            (60, (188, 10, 0)),
-            (102, (245, 44, 0)),
-            (148, (255, 116, 0)),
-            (194, (255, 198, 28)),
-            (232, (255, 240, 128)),
-            (255, (255, 255, 228)),
-        ),
-        ((175, 8, 0), (255, 92, 0), (255, 218, 22)),
-        (138, 6, 0), (242, 62, 0),
+        b"\x00\x00\x00\x00\x0b\x00\x00\x00\x1c\x62\x00\x00\x3c\xbc\x0a\x00\x66\xf5\x2c\x00\x94\xff\x74\x00\xc2\xff\xc6\x1c\xe8\xff\xf0\x80\xff\xff\xff\xe4",
+        b"\xaf\x08\x00\xff\x5c\x00\xff\xda\x16\x8a\x06\x00\xf2\x3e\x00",
     ),
     "campfire": (
-        (
-            (0, (0, 0, 0)),
-            (11, (0, 0, 0)),
-            (30, (106, 0, 0)),
-            (64, (196, 12, 0)),
-            (108, (246, 48, 0)),
-            (154, (255, 120, 0)),
-            (200, (255, 196, 28)),
-            (236, (255, 236, 120)),
-            (255, (255, 252, 212)),
-        ),
-        ((190, 10, 0), (255, 102, 0), (255, 224, 24)),
-        (146, 8, 0), (245, 68, 0),
+        b"\x00\x00\x00\x00\x0b\x00\x00\x00\x1e\x6a\x00\x00\x40\xc4\x0c\x00\x6c\xf6\x30\x00\x9a\xff\x78\x00\xc8\xff\xc4\x1c\xec\xff\xec\x78\xff\xff\xfc\xd4",
+        b"\xbe\x0a\x00\xff\x66\x00\xff\xe0\x18\x92\x08\x00\xf5\x44\x00",
     ),
     "candle": (
-        (
-            (0, (0, 0, 0)),
-            (11, (0, 0, 0)),
-            (32, (116, 8, 0)),
-            (72, (218, 46, 0)),
-            (122, (255, 122, 6)),
-            (174, (255, 196, 40)),
-            (218, (255, 236, 136)),
-            (255, (255, 252, 226)),
-        ),
-        ((180, 14, 0), (255, 116, 0), (255, 226, 42)),
-        (156, 20, 0), (245, 98, 6),
+        b"\x00\x00\x00\x00\x0b\x00\x00\x00\x20\x74\x08\x00\x48\xda\x2e\x00\x7a\xff\x7a\x06\xae\xff\xc4\x28\xda\xff\xec\x88\xff\xff\xfc\xe2",
+        b"\xb4\x0e\x00\xff\x74\x00\xff\xe2\x2a\x9c\x14\x00\xf5\x62\x06",
     ),
     "blue": (
-        (
-            (0, (0, 0, 0)),
-            (11, (0, 0, 0)),
-            (30, (6, 12, 112)),
-            (68, (14, 50, 224)),
-            (118, (24, 122, 255)),
-            (172, (66, 200, 255)),
-            (218, (172, 240, 255)),
-            (255, (244, 252, 255)),
-        ),
-        ((12, 34, 185), (36, 148, 255), (185, 244, 255)),
-        (10, 24, 160), (38, 142, 255),
+        b"\x00\x00\x00\x00\x0b\x00\x00\x00\x1e\x06\x0c\x70\x44\x0e\x32\xe0\x76\x18\x7a\xff\xac\x42\xc8\xff\xda\xac\xf0\xff\xff\xf4\xfc\xff",
+        b"\x0c\x22\xb9\x24\x94\xff\xb9\xf4\xff\x0a\x18\xa0\x26\x8e\xff",
     ),
     "green": (
-        (
-            (0, (0, 0, 0)),
-            (11, (0, 0, 0)),
-            (30, (0, 72, 12)),
-            (68, (6, 152, 24)),
-            (118, (26, 224, 38)),
-            (172, (108, 255, 58)),
-            (218, (198, 255, 148)),
-            (255, (242, 255, 230)),
-        ),
-        ((8, 128, 16), (48, 232, 34), (196, 255, 110)),
-        (4, 98, 14), (42, 224, 42),
+        b"\x00\x00\x00\x00\x0b\x00\x00\x00\x1e\x00\x48\x0c\x44\x06\x98\x18\x76\x1a\xe0\x26\xac\x6c\xff\x3a\xda\xc6\xff\x94\xff\xf2\xff\xe6",
+        b"\x08\x80\x10\x30\xe8\x22\xc4\xff\x6e\x04\x62\x0e\x2a\xe0\x2a",
     ),
 }
 
@@ -197,26 +147,36 @@ def _get_lut(name):
     lut = _LUT_CACHE.get(name)
     if lut is not None:
         return lut
-    stops = PALETTE_SPECS[name][0]
+    st = PALETTE_SPECS[name][0]
     lut = bytearray(256 * 3)
     si = 0
-    last = len(stops) - 1
+    last = (len(st) >> 2) - 1
     for h in range(256):
-        while si + 1 < last and h > stops[si + 1][0]:
+        while si + 1 < last and h > st[(si + 1) << 2]:
             si += 1
-        h0, c0 = stops[si]
-        h1, c1 = stops[si + 1]
+        b0 = si << 2
+        b1 = b0 + 4
+        h0, h1 = st[b0], st[b1]
         t = 0.0 if h1 <= h0 else (h - h0) / float(h1 - h0)
         if t < 0.0:
             t = 0.0
         elif t > 1.0:
             t = 1.0
         o = h * 3
-        lut[o] = int(c0[0] + (c1[0] - c0[0]) * t + 0.5)
-        lut[o + 1] = int(c0[1] + (c1[1] - c0[1]) * t + 0.5)
-        lut[o + 2] = int(c0[2] + (c1[2] - c0[2]) * t + 0.5)
+        lut[o] = int(st[b0 + 1] + (st[b1 + 1] - st[b0 + 1]) * t + 0.5)
+        lut[o + 1] = int(st[b0 + 2] + (st[b1 + 2] - st[b0 + 2]) * t + 0.5)
+        lut[o + 2] = int(st[b0 + 3] + (st[b1 + 3] - st[b0 + 3]) * t + 0.5)
     _LUT_CACHE[name] = lut
     return lut
+
+
+def _max_px(fb, o, r, g, b):
+    if r > fb[o]:
+        fb[o] = 255 if r > 255 else r
+    if g > fb[o + 1]:
+        fb[o + 1] = 255 if g > 255 else g
+    if b > fb[o + 2]:
+        fb[o + 2] = 255 if b > 255 else b
 
 
 # =============================================================================
@@ -570,29 +530,30 @@ def _build_campfire_logs(cols, rows):
                 is_rim = (up_side > 0.28 and d_norm > 0.48) or (in_a and in_b and center_heat > 0.45 and y >= 1)
                 if is_rim:
                     ew = (0.45 + 0.55 * center_heat) * (0.7 + 0.3 * grain)
-                    out.append((y * cols + x, 72, 16, 2, ew, (x * 1.4 + y * 2.3) % 6.283, 1))
+                    out.append((y * cols + x, 72, 16, 2, int(ew * 256.0 + 0.5), int((x * 1.4 + y * 2.3) * _RAD_U8) & 255, 1))
                 else:
                     end_cut = 1.15 if (t_along < 0.12 or t_along > 0.88) else 1.0
                     br = int((46 + 22 * grain) * end_cut)
                     bg = int((21 + 10 * grain) * end_cut)
                     bb = int((9 + 4 * grain) * end_cut)
                     ew = 0.18 * center_heat * (1.0 - d_norm * 0.4)
-                    out.append((y * cols + x, br, bg, bb, ew, (x * 1.1 + y * 1.9) % 6.283, 0))
+                    out.append((y * cols + x, br, bg, bb, int(ew * 256.0 + 0.5), int((x * 1.1 + y * 1.9) * _RAD_U8) & 255, 0))
             elif y <= (1 if rows >= 24 else 0) and abs(x - cx) <= cols * 0.44:
                 c_prox = max(0.0, 1.0 - abs(x - cx) / (cols * 0.46))
                 ew = (0.45 + 0.55 * c_prox) * (1.0 if y == 0 else 0.65)
-                out.append((y * cols + x, 88, 6, 0, ew, (x * 2.1 + y * 1.7) % 6.283, 1))
+                out.append((y * cols + x, 88, 6, 0, int(ew * 256.0 + 0.5), int((x * 2.1 + y * 1.7) * _RAD_U8) & 255, 1))
     return out
 
 
-def _draw_campfire_logs(fb, log_cells, sim_t):
-    sin = math.sin
-    for p, br, bg, bb, ew, ph, blend_fire in log_cells:
+def _draw_campfire_logs(fb, log_cells, sim_ms):
+    sin_lut = SIN_LUT
+    t_u8 = (sim_ms * 121) >> 10
+    for p, br, bg, bb, ew_q8, ph_u8, blend_fire in log_cells:
         o = p * 3
-        pulse = 0.52 + 0.48 * sin(sim_t * 2.9 + ph)
-        glow = ew * pulse
-        r = br + int(165.0 * glow)
-        g = bg + int(40.0 * glow * glow)
+        pulse_q8 = 133 + ((sin_lut[(t_u8 + ph_u8) & 255] * 123) >> 8)
+        glow_q8 = (ew_q8 * pulse_q8) >> 8
+        r = br + ((165 * glow_q8) >> 8)
+        g = bg + ((40 * ((glow_q8 * glow_q8) >> 8)) >> 8)
         b = bb
         if blend_fire:
             r = (r * 3 + fb[o]) >> 2
@@ -603,14 +564,14 @@ def _draw_campfire_logs(fb, log_cells, sim_t):
         fb[o + 2] = 255 if b > 255 else b
 
 
-def _draw_candle_base(fb, cols, rows, sim_t):
+def _draw_candle_base(fb, cols, rows, sim_ms):
     """Draw centered cream wax stub, glowing wick, and rounded sapphire combustion cup."""
-    cx = (cols - 1) * 0.5
+    cx2 = cols - 1
     wax_top = 3 if rows >= 24 else 1
     wick_y = wax_top + (2 if rows >= 24 else 1)
-    wax_hw = 2.3 if cols >= 18 else 1.4
-    flick = 0.90 + 0.10 * math.sin(sim_t * 9.5)
-    cxi = int(round(cx))
+    wax_hw2 = 5 if cols >= 18 else 3
+    flick_q8 = 230 + ((SIN_LUT[((sim_ms * 396) >> 10) & 255] * 26) >> 8)
+    cxi = (cx2 + 1) >> 1
 
     # Rounded sapphire-blue base halo hugging the bright teardrop core above the wick
     for dy in range(4):
@@ -618,36 +579,43 @@ def _draw_candle_base(fb, cols, rows, sim_t):
         if y >= rows:
             break
         row = y * cols
-        wt = 1.0 - dy * 0.28
+        wt = 256 - dy * 72
         for dx in (-2, -1, 0, 1, 2):
             x = cxi + dx
             if 0 <= x < cols:
-                adx = abs(dx)
+                adx = -dx if dx < 0 else dx
                 o = (row + x) * 3
                 if dy == 0 and adx >= 2:
                     fb[o] = fb[o] >> 2
                     fb[o + 1] = fb[o + 1] >> 2
                     fb[o + 2] = fb[o + 2] >> 2
                 if fb[o] > 95 and fb[o + 1] > 45:
-                    k = wt * (0.58 if adx == 1 else (0.34 if adx == 0 else 0.42))
-                    fb[o] = int(fb[o] * (1.0 - k * 0.88))
-                    g2 = int(fb[o + 1] * (1.0 - k * 0.40) + 52.0 * k)
-                    b2 = int(fb[o + 2] * (1.0 - k * 0.12) + 232.0 * k)
+                    k = (wt * (148 if adx == 1 else (87 if adx == 0 else 108))) >> 8
+                    fb[o] = (fb[o] * (256 - ((k * 225) >> 8))) >> 8
+                    g2 = ((fb[o + 1] * (256 - ((k * 102) >> 8))) >> 8) + ((52 * k) >> 8)
+                    b2 = ((fb[o + 2] * (256 - ((k * 31) >> 8))) >> 8) + ((232 * k) >> 8)
                     fb[o + 1] = 255 if g2 > 255 else g2
                     fb[o + 2] = 255 if b2 > 255 else b2
 
     # Warm translucent wax pillar with glowing top rim
+    den_y = wax_top + 1
+    den_x = wax_hw2 + 1
     for y in range(wax_top + 1):
         row = y * cols
-        yt = (y + 1.0) / (wax_top + 1.0)
+        yt_q8 = ((y + 1) << 8) // den_y
+        yb_q8 = 77 + ((179 * ((yt_q8 * yt_q8) >> 8)) >> 8)
+        b_yt = 159 + ((97 * yt_q8) >> 8)
         for x in range(cols):
-            adx = abs(x - cx)
-            if adx <= wax_hw:
-                edge = 1.0 - (adx / (wax_hw + 0.65)) ** 2
-                glow = (0.30 + 0.70 * yt * yt) * edge * flick
-                r = int(208 * glow)
-                g = int(154 * glow)
-                b = int(84 * glow * (0.62 + 0.38 * yt))
+            adx2 = (x << 1) - cx2
+            if adx2 < 0:
+                adx2 = -adx2
+            if adx2 <= wax_hw2:
+                ux = (adx2 << 8) // den_x
+                edge_q8 = 256 - ((ux * ux) >> 8)
+                glow_q8 = (((yb_q8 * edge_q8) >> 8) * flick_q8) >> 8
+                r = (208 * glow_q8) >> 8
+                g = (154 * glow_q8) >> 8
+                b = (((84 * glow_q8) >> 8) * b_yt) >> 8
                 o = (row + x) * 3
                 fb[o] = 255 if r > 255 else r
                 fb[o + 1] = 255 if g > 255 else g
@@ -690,46 +658,85 @@ async def run(ctx):
     noise = bytearray(random.getrandbits(8) for _ in range(NOISE_LEN))
     log_cells = _build_campfire_logs(cols, rows)
 
-    edge_drop = [0.0] * cols
+    edge_drop_q8 = array("i", [0] * cols)
+    inv_x_div = 1.0 / (1.0 + (col_scale - 1.0) * 0.52)
+    xn_t1 = array("i", [0] * cols)
+    xn_t2 = array("i", [0] * cols)
+    xn_t3 = array("i", [0] * cols)
+    w_rad_c = 1.95 * (0.72 + 0.28 * col_scale)
+    inv_wr_c = 1.0 / max(1.0, w_rad_c)
+    candle_dfac = array("H", [0] * cols)
     for x in range(cols):
         u = abs(x - cx) * inv_half_c
-        edge_drop[x] = u * u * u
+        edge_drop_q8[x] = int(round(u * u * u * 256.0))
+        xn = x * inv_x_div
+        xn_t1[x] = int(round(xn * 1.05 * _RAD_U8)) & 255
+        xn_t2[x] = int(round(xn * 1.48 * _RAD_U8)) & 255
+        xn_t3[x] = int(round(xn * 0.56 * _RAD_U8)) & 255
+        uc = abs(x - cx) * inv_wr_c
+        dfc = int((0.88 + uc * uc * 1.48) * 256.0)
+        candle_dfac[x] = 1200 if dfc > 1200 else dfc
 
-    # Preallocated roaming thermal jet slots (staggered phases -> always distinct leaping tongues)
+    rm1 = float(max(1, rows - 1))
+    y_wave_ph = array("i", [int(round((y / rm1) * 5.4 * _RAD_U8)) & 255 for y in range(rows)])
+    y_sway_k = array("i", [int(round((0.35 + 1.15 * (y / rm1)) * 185.0)) for y in range(rows)])
+    y_wave_k = array("i", [int(round((y / rm1) * 185.0)) for y in range(rows)])
+    cx_q8 = int(round(cx * 256.0))
+    candle_inv_br_q8 = int(round(256.0 / (w_rad_c * 1.18)))
+
+    # Preallocated roaming thermal jet slots in Q8 fixed-point (zero per-frame float allocs)
     n_jets = 3 if cols < 16 else MAX_JETS
-    j_x = [0.0] * MAX_JETS
-    j_vx = [0.0] * MAX_JETS
-    j_age = [0.0] * MAX_JETS
-    j_dur = [0.0] * MAX_JETS
-    j_amp = [0.0] * MAX_JETS
-    j_w = [1.4] * MAX_JETS
-    j_env = [0.0] * MAX_JETS
+    j_x = array("i", [0] * MAX_JETS)
+    j_vx = array("i", [0] * MAX_JETS)
+    j_age = array("i", [0] * MAX_JETS)
+    j_dur = array("i", [10] * MAX_JETS)
+    j_amp = array("i", [256] * MAX_JETS)
+    j_w16 = array("i", [512] * MAX_JETS)
+    j_inv_w = array("i", [256] * MAX_JETS)
+    j_env = array("i", [0] * MAX_JETS)
 
-    # Preallocated particle pool: kind 0 = glowing ember spark, kind 1 = detached flame wisp
+    # Preallocated particle pool in Q8 fixed-point: kind 0 = ember spark, kind 1 = flame wisp
     p_active = bytearray(MAX_PARTICLES)
     p_kind = bytearray(MAX_PARTICLES)
-    p_x = [0.0] * MAX_PARTICLES
-    p_y = [0.0] * MAX_PARTICLES
-    p_vx = [0.0] * MAX_PARTICLES
-    p_vy = [0.0] * MAX_PARTICLES
-    p_h = [0.0] * MAX_PARTICLES
-    p_ph = [0.0] * MAX_PARTICLES
+    p_x = array("i", [0] * MAX_PARTICLES)
+    p_y = array("i", [0] * MAX_PARTICLES)
+    p_vx = array("i", [0] * MAX_PARTICLES)
+    p_vy = array("i", [0] * MAX_PARTICLES)
+    p_h = array("i", [0] * MAX_PARTICLES)
+    p_ph = array("i", [0] * MAX_PARTICLES)
 
     cpar = array("i", [cols, rows, 0, 0, 0, 0, 0, 0, 110, tstep])
     rpar = array("i", [cols, rows, 0, 256, FLICKER_MIN_Q8, FLICKER_SPAN_Q8])
 
     fb = ctx.fb
-    rand = random.random
-    uniform = random.uniform
     randint = random.randint
     bits = random.getrandbits
-    sin = math.sin
-    cos = math.cos
+    sin_lut = SIN_LUT
     convect = CONVECT
     render = RENDER
     col_max = cols - 1
     row1 = cols
     spark_vy_scale = 1.0 + (row_scale - 1.0) * 0.42
+    j_camp_lo = int(round((cx - cols * 0.30) * 256.0))
+    j_camp_hi = int(round((cx + cols * 0.30) * 256.0))
+    j_norm_lo = 205
+    j_norm_hi = max(206, int(round((cols - 1.8) * 256.0)))
+    j_vx_lim = max(1, int(round(0.16 * col_scale * 256.0)))
+    j_w_lo = max(128, int(round(1.10 * (0.72 + 0.28 * col_scale) * 256.0)))
+    j_w_hi = max(j_w_lo + 1, int(round(1.85 * (0.72 + 0.28 * col_scale) * 256.0)))
+    j_xmax_q8 = (col_max << 8) - 128
+    p_vx1_lim = max(1, int(round(0.10 * col_scale * 256.0)))
+    p_vy1_lo = int(round(0.28 * spark_vy_scale * 256.0))
+    p_vy1_hi = max(p_vy1_lo + 1, int(round(0.46 * spark_vy_scale * 256.0)))
+    p_vx0_lim = max(1, int(round(0.12 * col_scale * 256.0)))
+    p_vy0_lo = int(round(0.36 * spark_vy_scale * 256.0))
+    p_vy0_hi = max(p_vy0_lo + 1, int(round(0.64 * spark_vy_scale * 256.0)))
+    sway_col_k = int(round(0.09 * col_scale * 256.0))
+    wob_col_k = int(round(0.06 * col_scale * 256.0))
+    cols_q8 = cols << 8
+    rows_q8 = rows << 8
+    min_tip_y = max(3, rows >> 2)
+    cxi_c = int(round(cx))
 
     cur_palette = None
     clut = _get_lut("classic")
@@ -769,7 +776,6 @@ async def run(ctx):
         dmin_q8 = int(base_dmin * 256.0 + 0.5)
         dspan_q8 = int(base_dspan * 256.0 + 0.5)
 
-        rm1 = float(max(1, rows - 1))
         for y in range(rows):
             yn = y / rm1
             dwh[y] = int(w_base + (w_top - w_base) * yn + 0.5)
@@ -785,173 +791,182 @@ async def run(ctx):
 
     def spawn_jet(slot, pal):
         if pal == "campfire":
-            j_x[slot] = cx + uniform(-cols * 0.30, cols * 0.30)
+            j_x[slot] = randint(j_camp_lo, j_camp_hi)
         else:
-            j_x[slot] = uniform(0.8, cols - 1.8)
-        j_vx[slot] = uniform(-0.16, 0.16) * col_scale
-        j_age[slot] = 0.0
-        j_dur[slot] = uniform(10.0, 22.0)
-        j_amp[slot] = uniform(0.92, 1.35)
-        j_w[slot] = uniform(1.10, 1.85) * (0.72 + 0.28 * col_scale)
+            j_x[slot] = randint(j_norm_lo, j_norm_hi)
+        j_vx[slot] = randint(-j_vx_lim, j_vx_lim)
+        j_age[slot] = 0
+        j_dur[slot] = randint(10, 22)
+        j_amp[slot] = randint(235, 346)
+        jw = randint(j_w_lo, j_w_hi)
+        j_w16[slot] = (jw * 410) >> 8
+        j_inv_w[slot] = 65536 // jw
 
-    def spawn_particle(kind, px, py, sway_val):
+    def spawn_particle(kind, px_q8, py_q8, sway_q8):
         for idx in range(MAX_PARTICLES):
             if p_active[idx] == 0:
                 p_active[idx] = 1
                 p_kind[idx] = kind
-                p_x[idx] = px
-                p_y[idx] = py
+                p_x[idx] = px_q8
+                p_y[idx] = py_q8
                 if kind == 1:
-                    p_vx[idx] = uniform(-0.10, 0.10) * col_scale + sway_val * 0.22
-                    p_vy[idx] = uniform(0.28, 0.46) * spark_vy_scale
-                    p_h[idx] = uniform(170.0, 235.0)
+                    p_vx[idx] = randint(-p_vx1_lim, p_vx1_lim) + ((sway_q8 * 56) >> 8)
+                    p_vy[idx] = randint(p_vy1_lo, p_vy1_hi)
+                    p_h[idx] = randint(43520, 60160)
                 else:
-                    p_vx[idx] = uniform(-0.12, 0.12) * col_scale + sway_val * 0.16
-                    p_vy[idx] = uniform(0.36, 0.64) * spark_vy_scale
-                    p_h[idx] = uniform(205.0, 255.0)
-                p_ph[idx] = uniform(0.0, 6.283)
+                    p_vx[idx] = randint(-p_vx0_lim, p_vx0_lim) + ((sway_q8 * 41) >> 8)
+                    p_vy[idx] = randint(p_vy0_lo, p_vy0_hi)
+                    p_h[idx] = randint(52480, 65280)
+                p_ph[idx] = bits(8)
                 return
 
     for j in range(MAX_JETS):
         spawn_jet(j, "classic")
         # Stagger initial phases evenly so multiple tongues are always active
-        j_age[j] = j_dur[j] * ((j + 0.2) / float(MAX_JETS))
+        j_age[j] = (j_dur[j] * (j * 5 + 1)) // (MAX_JETS * 5)
 
-    sim_t = 0.0
-    scroll1 = 0.0
-    scroll2 = 0.0
-    wind_scroll = 0.0
-    sim_acc = 0.0
-    dt_step = FRAME_MS / 1000.0
+    sim_ms = 0
+    scroll1_q8 = 0
+    scroll2_q8 = 0
+    wind_scroll_q8 = 0
+    sim_acc_q8 = 0
     wick_row = (3 if rows >= 24 else 1) + (2 if rows >= 24 else 1)
 
-    def step_sim(pal, h_opt, t_opt, w_opt, e_opt):
-        nonlocal scroll1, scroll2, wind_scroll
-        t = sim_t
+    def step_sim(pal, t_q8, w_q8, e_q8):
+        nonlocal scroll1_q8, scroll2_q8, wind_scroll_q8
+        ms = sim_ms
 
-        gust = sin(t * 1.15) * 0.62 + sin(t * 2.55 + 1.2) * 0.38
-        sway = gust * 0.68 * w_opt
-        inv_rm1 = 1.0 / float(max(1, rows - 1))
-        w_amp = 0.20 + 0.20 * t_opt
-        t_wave = t * 4.4
+        gust_q8 = (sin_lut[((ms * 48) >> 10) & 255] * 159
+                   + sin_lut[(((ms * 106) >> 10) + 49) & 255] * 97) >> 8
+        sway_q8 = (((gust_q8 * 174) >> 8) * w_q8) >> 8
+        w_amp_q8 = 51 + ((51 * t_q8) >> 8)
+        t_wave_u8 = (ms * 184) >> 10
         for y in range(rows):
-            yn = y * inv_rm1
-            wave = sin(yn * 5.4 - t_wave) * w_amp * yn
-            sh_y = -(sway * (0.35 + 1.15 * yn) + wave)
-            sy_q8 = int(sh_y * 185.0)
+            wave_q8 = (sin_lut[(y_wave_ph[y] - t_wave_u8) & 255] * w_amp_q8) >> 8
+            sy_q8 = -(((sway_q8 * y_sway_k[y]) + (wave_q8 * y_wave_k[y])) >> 8)
             if sy_q8 < -195:
                 sy_q8 = -195
             elif sy_q8 > 195:
                 sy_q8 = 195
             swayy[y] = SWAY_BIAS + sy_q8
 
-        rise_mul = 0.85 + 0.25 * t_opt
-        scroll1 = (scroll1 + 0.65 * rise_mul) % 64.0
-        scroll2 = (scroll2 + 1.25 * rise_mul) % 64.0
-        wind_scroll = (wind_scroll + sway * 0.32) % 32.0
+        rise_q8 = 218 + ((64 * t_q8) >> 8)
+        scroll1_q8 = (scroll1_q8 + ((166 * rise_q8) >> 8)) & 16383
+        scroll2_q8 = (scroll2_q8 + ((320 * rise_q8) >> 8)) & 16383
+        wind_scroll_q8 = (wind_scroll_q8 + ((sway_q8 * 82) >> 8)) & 8191
 
         if pal == "candle":
-            w_rad = 1.95 * (0.72 + 0.28 * col_scale)
-            breath = sin(t * 5.1) * 0.08 + sin(t * 8.7 + 0.7) * 0.04
-            inv_wr = 1.0 / max(1.0, w_rad)
+            breath_q8 = (sin_lut[((ms * 213) >> 10) & 255] * 20
+                         + sin_lut[(((ms * 363) >> 10) + 29) & 255] * 10) >> 8
+            b_mul_q8 = 243 + breath_q8
             for x in range(cols):
-                adx = abs(x - cx)
-                u = adx * inv_wr
-                df = 0.88 + u * u * 1.48
-                dfac[x] = int(1200.0 if df * 256.0 > 1200.0 else df * 256.0)
+                dfac[x] = candle_dfac[x]
                 heat[x] = 0
             base_r = wick_row * cols
             above_r = (wick_row + 1) * cols if wick_row + 1 < rows else base_r
-            fcx = cx + sway * 0.24
-            inv_br = 1.0 / (w_rad * 1.18)
+            fcx_q8 = cx_q8 + ((sway_q8 * 61) >> 8)
             for x in range(cols):
-                adx = abs(x - fcx)
-                u = adx * inv_br
-                if u < 1.0:
-                    prof = 1.0 - u * u
-                    hv = int((198.0 + 60.0 * prof) * (0.95 + breath) * prof * 256.0)
+                adx_q8 = (x << 8) - fcx_q8
+                if adx_q8 < 0:
+                    adx_q8 = -adx_q8
+                u_q8 = (adx_q8 * candle_inv_br_q8) >> 8
+                if u_q8 < 256:
+                    prof_q8 = 256 - ((u_q8 * u_q8) >> 8)
+                    hv = ((((198 + ((60 * prof_q8) >> 8)) * b_mul_q8) >> 8) * prof_q8)
                     if hv > 65280:
                         hv = 65280
                     heat[base_r + x] = hv
-                    if u < 0.72:
-                        h1 = int(hv * 0.94)
+                    if u_q8 < 184:
+                        h1 = (hv * 241) >> 8
                         if heat[above_r + x] < h1:
                             heat[above_r + x] = h1
                 else:
                     heat[base_r + x] = 0
         else:
+            sw_j = (sway_q8 * 15) >> 8
             for j in range(n_jets):
-                j_age[j] += 1.0
-                j_x[j] += j_vx[j] + sway * 0.06
-                if j_x[j] < 0.5:
-                    j_x[j] = 0.5
-                    j_vx[j] = abs(j_vx[j])
-                elif j_x[j] > col_max - 0.5:
-                    j_x[j] = col_max - 0.5
-                    j_vx[j] = -abs(j_vx[j])
-                if j_age[j] >= j_dur[j]:
+                ja = j_age[j] + 1
+                jx = j_x[j] + j_vx[j] + sw_j
+                if jx < 128:
+                    jx = 128
+                    if j_vx[j] < 0:
+                        j_vx[j] = -j_vx[j]
+                elif jx > j_xmax_q8:
+                    jx = j_xmax_q8
+                    if j_vx[j] > 0:
+                        j_vx[j] = -j_vx[j]
+                j_x[j] = jx
+                if ja >= j_dur[j]:
                     spawn_jet(j, pal)
-                j_env[j] = sin(3.1415926 * j_age[j] / j_dur[j]) * j_amp[j]
+                    ja = 0
+                else:
+                    j_age[j] = ja
+                j_env[j] = (sin_lut[(ja * 128) // j_dur[j]] * j_amp[j]) >> 8
 
-            t1 = t * 2.15
-            t2 = t * 3.45
-            t3 = t * 1.35
-            inv_x_div = 1.0 / (1.0 + (col_scale - 1.0) * 0.52)
-            turb_mod = 0.52 + 0.48 * t_opt
-            ed_mul = 0.58 if pal == "campfire" else 0.28
+            t1_u8 = (ms * 90) >> 10
+            t2_u8 = ((ms * 144) >> 10) + 57
+            t3_u8 = ((ms * 56) >> 10) + 31
+            turb_mod_q8 = 133 + ((123 * t_q8) >> 8)
+            ed_mul_q8 = 148 if pal == "campfire" else 72
             for x in range(cols):
-                xn = x * inv_x_div
-                wave = (sin(t1 + xn * 1.05) * 0.46
-                        + sin(t2 - xn * 1.48 + 1.4) * 0.36
-                        + cos(t3 + xn * 0.56 - 0.8) * 0.18)
-                jet_boost = 0.0
+                wave_q8 = (sin_lut[(t1_u8 + xn_t1[x]) & 255] * 118
+                           + sin_lut[(t2_u8 - xn_t2[x]) & 255] * 92
+                           + sin_lut[(t3_u8 + xn_t3[x]) & 255] * 46) >> 8
+                jb_q8 = 0
+                xq8 = x << 8
                 for j in range(n_jets):
-                    dx = x - j_x[j]
-                    jw = j_w[j]
-                    if -jw * 1.6 < dx < jw * 1.6:
-                        u = dx / jw
-                        g = 1.0 - u * u * 0.39
-                        if g > 0.0:
-                            jet_boost += j_env[j] * g * g
-                if jet_boost > 1.45:
-                    jet_boost = 1.45
+                    dx = xq8 - j_x[j]
+                    w16 = j_w16[j]
+                    if -w16 < dx < w16:
+                        u = (dx * j_inv_w[j]) >> 8
+                        g = 256 - ((((u * u) >> 8) * 100) >> 8)
+                        if g > 0:
+                            jb_q8 += (j_env[j] * ((g * g) >> 8)) >> 8
+                if jb_q8 > 371:
+                    jb_q8 = 371
 
-                ed = edge_drop[x] * ed_mul
-                df = 1.24 - (wave * 0.44 + jet_boost * 0.56) * turb_mod + ed * 0.76
-                if df < 0.35:
-                    df = 0.35
-                elif df > 2.25:
-                    df = 2.25
-                dfac[x] = int(df * 256.0 + 0.5)
+                ed_q8 = (edge_drop_q8[x] * ed_mul_q8) >> 8
+                df_q8 = 317 - ((((wave_q8 * 113 + jb_q8 * 143) >> 8) * turb_mod_q8) >> 8) + ((ed_q8 * 195) >> 8)
+                if df_q8 < 90:
+                    df_q8 = 90
+                elif df_q8 > 576:
+                    df_q8 = 576
+                dfac[x] = df_q8
 
-                bh = 160.0 + wave * 36.0 * turb_mod + jet_boost * 84.0 - ed * 68.0 + uniform(-12.0, 14.0)
-                if bh < 76.0:
-                    bh = 76.0
-                elif bh > 255.0:
-                    bh = 255.0
-                heat[x] = int(bh * 256.0)
-                if jet_boost > 0.54:
-                    h1 = int(min(255.0, bh * 0.96) * 256.0)
+                bh_q8 = (40960 + ((wave_q8 * 36 * turb_mod_q8) >> 8) + jb_q8 * 84
+                         - ed_q8 * 68 + (bits(8) - 120) * 26)
+                if bh_q8 < 19456:
+                    bh_q8 = 19456
+                elif bh_q8 > 65280:
+                    bh_q8 = 65280
+                heat[x] = bh_q8
+                if jb_q8 > 138:
+                    h1 = (bh_q8 * 246) >> 8
                     if heat[row1 + x] < h1:
                         heat[row1 + x] = h1
 
-        cpar[2] = (-int(wind_scroll)) & TURB_WM
-        cpar[3] = (-int(scroll1)) & TURB_HM
-        cpar[4] = (-int(wind_scroll * 1.4 + 9)) & TURB_WM
-        cpar[5] = (-int(scroll2)) & TURB_HM
+        cpar[2] = (-(wind_scroll_q8 >> 8)) & TURB_WM
+        cpar[3] = (-(scroll1_q8 >> 8)) & TURB_HM
+        cpar[4] = (-(((wind_scroll_q8 * 358) >> 16) + 9)) & TURB_WM
+        cpar[5] = (-(scroll2_q8 >> 8)) & TURB_HM
         cpar[6] = dmin_q8
         cpar[7] = dspan_q8
         cpar[8] = curl_q8
         convect(cpar, cbufs)
 
-        if e_opt > 0.0:
-            p_mul = 1.35 if pal == "campfire" else (0.10 if pal == "candle" else 1.0)
-            spark_prob = min(0.65, 0.22 * col_scale * e_opt * p_mul)
-            wisp_prob = min(0.55, 0.26 * col_scale * (0.4 + 0.6 * t_opt) * (0.4 + 0.6 * e_opt)
-                            * (0.15 if pal == "candle" else 1.0))
-            if rand() < spark_prob or rand() < wisp_prob:
+        if e_q8 > 0:
+            p_mul_q8 = 346 if pal == "campfire" else (26 if pal == "candle" else 256)
+            sp_thr = (int(56 * col_scale) * e_q8 * p_mul_q8) >> 16
+            if sp_thr > 166:
+                sp_thr = 166
+            wp_mul = 38 if pal == "candle" else 256
+            wp_thr = (int(67 * col_scale) * (102 + ((154 * t_q8) >> 8))
+                      * (102 + ((154 * e_q8) >> 8)) * wp_mul) >> 24
+            if wp_thr > 141:
+                wp_thr = 141
+            if bits(8) < sp_thr or bits(8) < wp_thr:
                 if pal == "candle":
-                    sx = int(round(cx + uniform(-1.0, 1.0)))
+                    sx = cxi_c + randint(-1, 1)
                     if sx < 0:
                         sx = 0
                     elif sx > col_max:
@@ -959,18 +974,17 @@ async def run(ctx):
                 else:
                     sx = randint(0, col_max)
                 tip_y = -1
-                min_y = max(3, rows >> 2)
-                for sy in range(rows - 2, min_y - 1, -1):
+                for sy in range(rows - 2, min_tip_y - 1, -1):
                     if heat[sy * cols + sx] > 9728:
                         tip_y = sy
                         break
-                if tip_y >= min_y:
-                    if rand() < wisp_prob and tip_y < rows - 2:
-                        spawn_particle(1, float(sx), float(tip_y) + 0.35, sway)
-                    elif rand() < spark_prob:
-                        spawn_particle(0, float(sx), float(tip_y) + 0.5, sway)
+                if tip_y >= min_tip_y:
+                    if bits(8) < wp_thr and tip_y < rows - 2:
+                        spawn_particle(1, sx << 8, (tip_y << 8) + 90, sway_q8)
+                    elif bits(8) < sp_thr:
+                        spawn_particle(0, sx << 8, (tip_y << 8) + 128, sway_q8)
 
-        return sway
+        return sway_q8
 
     cur_palette = ctx.param("palette", "classic")
     if cur_palette not in PALETTE_SPECS:
@@ -981,19 +995,22 @@ async def run(ctx):
     t_opt = _num_param(ctx, "turbulence", 1.0, 0.3, 2.0)
     w_opt = _num_param(ctx, "wind", 1.0, 0.0, 2.0)
     e_opt = _num_param(ctx, "embers", 1.0, 0.0, 2.0)
+    t_q8 = int(t_opt * 256.0 + 0.5)
+    w_q8 = int(w_opt * 256.0 + 0.5)
+    e_q8 = int(e_opt * 256.0 + 0.5)
     apply_tables(cur_palette, h_opt, t_opt)
     prev_cfg = (cur_palette, h_opt, t_opt)
     rbufs = (heat, heat_prev, clut, noise, fb)
 
     # Warm up across the full panel height so frame 1 already shows fully formed ragged tongues
-    sway_last = 0.0
+    sway_last = 0
     for _ in range(rows):
-        sim_t = (sim_t + dt_step) % 1800.0
-        sway_last = step_sim(cur_palette, h_opt, t_opt, w_opt, e_opt)
+        sim_ms = (sim_ms + FRAME_MS) % 360000
+        sway_last = step_sim(cur_palette, t_q8, w_q8, e_q8)
     for i in range(n_px):
         heat_prev[i] = heat[i]
-    sim_t = (sim_t + dt_step) % 1800.0
-    sway_last = step_sim(cur_palette, h_opt, t_opt, w_opt, e_opt)
+    sim_ms = (sim_ms + FRAME_MS) % 360000
+    sway_last = step_sim(cur_palette, t_q8, w_q8, e_q8)
     flick_oc = bits(NOISE_BITS)
 
     while True:
@@ -1005,6 +1022,10 @@ async def run(ctx):
         w_opt = _num_param(ctx, "wind", 1.0, 0.0, 2.0)
         e_opt = _num_param(ctx, "embers", 1.0, 0.0, 2.0)
         speed = _num_param(ctx, "speed", 1.0, 0.1, 2.5)
+        t_q8 = int(t_opt * 256.0 + 0.5)
+        w_q8 = int(w_opt * 256.0 + 0.5)
+        e_q8 = int(e_opt * 256.0 + 0.5)
+        speed_q8 = int(speed * 256.0 + 0.5)
 
         if pal != cur_palette:
             cur_palette = pal
@@ -1017,42 +1038,49 @@ async def run(ctx):
             prev_cfg = cfg_key
             apply_tables(pal, h_opt, t_opt)
 
-        sim_t = (sim_t + dt_step * speed) % 1800.0
-        sim_acc += speed
-        if speed >= 0.999:
-            steps = int(sim_acc)
+        dt_ms_s = (FRAME_MS * speed_q8 + 128) >> 8
+        if dt_ms_s < 1:
+            dt_ms_s = 1
+        sim_ms += dt_ms_s
+        if sim_ms >= 360000:
+            sim_ms -= 360000
+        sim_acc_q8 += speed_q8
+        if speed_q8 >= 256:
+            steps = sim_acc_q8 >> 8
             if steps > 3:
                 steps = 3
-            sim_acc -= steps
+            sim_acc_q8 -= steps << 8
             for _ in range(steps):
-                sway_last = step_sim(pal, h_opt, t_opt, w_opt, e_opt)
+                sway_last = step_sim(pal, t_q8, w_q8, e_q8)
             flick_oc = bits(NOISE_BITS)
             alpha_q8 = 256
         else:
-            if sim_acc >= 1.0:
-                sim_acc -= 1.0
+            if sim_acc_q8 >= 256:
+                sim_acc_q8 -= 256
                 for i in range(n_px):
                     heat_prev[i] = heat[i]
-                sway_last = step_sim(pal, h_opt, t_opt, w_opt, e_opt)
+                sway_last = step_sim(pal, t_q8, w_q8, e_q8)
                 flick_oc = bits(NOISE_BITS)
-            alpha_q8 = int(sim_acc * 256.0)
-            if alpha_q8 < 0:
-                alpha_q8 = 0
-            elif alpha_q8 > 255:
+            alpha_q8 = sim_acc_q8
+            if alpha_q8 > 255:
                 alpha_q8 = 255
 
         n_active = 0
-        sway_dx = sway_last * 0.09 * col_scale
+        sway_dx_q8 = (sway_last * sway_col_k) >> 8
+        t_wob_u8 = (sim_ms * 271) >> 10
+        cool1_q8 = (5120 * speed_q8) >> 8
+        cool0_q8 = (2688 * speed_q8) >> 8
         for idx in range(MAX_PARTICLES):
             if p_active[idx] == 0:
                 continue
-            kind = p_kind[idx]
-            wob = sin(sim_t * 6.5 + p_ph[idx]) * 0.06 * col_scale
-            p_x[idx] += (p_vx[idx] + sway_dx + wob) * speed
-            p_y[idx] += p_vy[idx] * speed
-            cool_rate = (20.0 if kind == 1 else 10.5) * speed
-            p_h[idx] -= cool_rate
-            if 0.0 <= p_x[idx] < cols and p_y[idx] < rows and p_h[idx] > 20.0:
+            wob_q8 = (sin_lut[(t_wob_u8 + p_ph[idx]) & 255] * wob_col_k) >> 8
+            px = p_x[idx] + (((p_vx[idx] + sway_dx_q8 + wob_q8) * speed_q8) >> 8)
+            py = p_y[idx] + ((p_vy[idx] * speed_q8) >> 8)
+            ph_v = p_h[idx] - (cool1_q8 if p_kind[idx] == 1 else cool0_q8)
+            p_x[idx] = px
+            p_y[idx] = py
+            p_h[idx] = ph_v
+            if 0 <= px < cols_q8 and py < rows_q8 and ph_v > 5120:
                 n_active += 1
             else:
                 p_active[idx] = 0
@@ -1062,71 +1090,43 @@ async def run(ctx):
         render(rpar, rbufs)
 
         if pal == "campfire":
-            _draw_campfire_logs(fb, log_cells, sim_t)
+            _draw_campfire_logs(fb, log_cells, sim_ms)
         elif pal == "candle":
-            _draw_candle_base(fb, cols, rows, sim_t)
+            _draw_candle_base(fb, cols, rows, sim_ms)
 
-        sp_lo, sp_mid, sp_hi = spec[1]
-        wlo, whi = spec[2], spec[3]
+        sb_p = spec[1]
+        t_tw_u8 = (sim_ms * 793) >> 10
         for idx in range(MAX_PARTICLES):
             if p_active[idx] == 0:
                 continue
-            sx = int(p_x[idx] + 0.5)
-            sy = int(p_y[idx] + 0.5)
+            sx = (p_x[idx] + 128) >> 8
+            sy = (p_y[idx] + 128) >> 8
             if 0 <= sx < cols and 0 <= sy < rows:
-                ht = p_h[idx] / 255.0
-                if ht > 1.0:
-                    ht = 1.0
+                ht_q8 = (p_h[idx] + 128) >> 8
+                if ht_q8 > 256:
+                    ht_q8 = 256
+                so = (sy * cols + sx) * 3
                 if p_kind[idx] == 1:
-                    sr = int(wlo[0] + (whi[0] - wlo[0]) * ht)
-                    sg = int(wlo[1] + (whi[1] - wlo[1]) * ht)
-                    sb = int(wlo[2] + (whi[2] - wlo[2]) * ht)
-                    so = (sy * cols + sx) * 3
-                    if sr > fb[so]:
-                        fb[so] = sr
-                    if sg > fb[so + 1]:
-                        fb[so + 1] = sg
-                    if sb > fb[so + 2]:
-                        fb[so + 2] = sb
-                    if sy > 0 and ht > 0.30:
-                        tx = sx - 1 if sway_last > 0.12 and sx > 0 else (sx + 1 if sway_last < -0.12 and sx < col_max else sx)
-                        so2 = ((sy - 1) * cols + tx) * 3
-                        tr = (sr * 3) >> 2
-                        tg = (sg * 3) >> 2
-                        tb_c = (sb * 3) >> 2
-                        if tr > fb[so2]:
-                            fb[so2] = tr
-                        if tg > fb[so2 + 1]:
-                            fb[so2 + 1] = tg
-                        if tb_c > fb[so2 + 2]:
-                            fb[so2 + 2] = tb_c
+                    sr = sb_p[9] + (((sb_p[12] - sb_p[9]) * ht_q8) >> 8)
+                    sg = sb_p[10] + (((sb_p[13] - sb_p[10]) * ht_q8) >> 8)
+                    sb = sb_p[11] + (((sb_p[14] - sb_p[11]) * ht_q8) >> 8)
+                    _max_px(fb, so, sr, sg, sb)
+                    if sy > 0 and ht_q8 > 77:
+                        tx = sx - 1 if sway_last > 31 and sx > 0 else (sx + 1 if sway_last < -31 and sx < col_max else sx)
+                        _max_px(fb, ((sy - 1) * cols + tx) * 3, (sr * 3) >> 2, (sg * 3) >> 2, (sb * 3) >> 2)
                 else:
-                    tw = 0.80 + 0.24 * sin(sim_t * 19.0 + p_ph[idx])
-                    if ht < 0.5:
-                        u = ht * 2.0
-                        sr = int((sp_lo[0] + (sp_mid[0] - sp_lo[0]) * u) * tw)
-                        sg = int((sp_lo[1] + (sp_mid[1] - sp_lo[1]) * u) * tw)
-                        sb = int((sp_lo[2] + (sp_mid[2] - sp_lo[2]) * u) * tw)
+                    tw_q8 = 205 + ((sin_lut[(t_tw_u8 + p_ph[idx]) & 255] * 61) >> 8)
+                    if ht_q8 < 128:
+                        u, ci = ht_q8 << 1, 0
                     else:
-                        u = (ht - 0.5) * 2.0
-                        sr = int((sp_mid[0] + (sp_hi[0] - sp_mid[0]) * u) * tw)
-                        sg = int((sp_mid[1] + (sp_hi[1] - sp_mid[1]) * u) * tw)
-                        sb = int((sp_mid[2] + (sp_hi[2] - sp_mid[2]) * u) * tw)
-                    if sr > 255:
-                        sr = 255
-                    if sg > 255:
-                        sg = 255
-                    if sb > 255:
-                        sb = 255
-                    so = (sy * cols + sx) * 3
-                    if sr > fb[so]:
-                        fb[so] = sr
-                    if sg > fb[so + 1]:
-                        fb[so + 1] = sg
-                    if sb > fb[so + 2]:
-                        fb[so + 2] = sb
+                        u, ci = (ht_q8 - 128) << 1, 3
+                    sr = ((sb_p[ci] + (((sb_p[ci + 3] - sb_p[ci]) * u) >> 8)) * tw_q8) >> 8
+                    sg = ((sb_p[ci + 1] + (((sb_p[ci + 4] - sb_p[ci + 1]) * u) >> 8)) * tw_q8) >> 8
+                    sb = ((sb_p[ci + 2] + (((sb_p[ci + 5] - sb_p[ci + 2]) * u) >> 8)) * tw_q8) >> 8
+                    _max_px(fb, so, sr, sg, sb)
 
-        ctx.status("%s | embers %d | %s kernels" % (pal, n_active, KERNEL_NAME))
+        if not IS_MICROPYTHON:
+            ctx.status("%s | embers %d | %s kernels" % (pal, n_active, KERNEL_NAME))
         await ctx.present()
 
 

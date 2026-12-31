@@ -429,6 +429,14 @@ class Ctx:
         self._frame_start = ticks_ms()
         self._cpu_t0 = ticks_us()
 
+    async def idle_sleep(self, ms):
+        """Sleep while idle (event-driven scenes): not counted as scene CPU work or a frame hitch."""
+        await sleep_ms(ms)
+        self._perf.last_ms = None
+        self._deadline_us = None
+        self._frame_start = ticks_ms()
+        self._cpu_t0 = ticks_us()
+
     async def hold(self, ms, raw=False):
         """Keep showing the current frame for `ms` (overlays and fades keep ticking).
         Pass raw=True if the scene writes np.buf directly."""

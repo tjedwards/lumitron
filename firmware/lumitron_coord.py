@@ -117,7 +117,7 @@ KEEP_MODULES = (
 # tools/check_runtime.py checks every bundled module with such functions is here or in KEEP_MODULES.
 KEEP_NATIVE = (
     "lumitron_parallax", "demo_fire", "demo_matrix", "demo_mouse", "demo_marquee",
-    "demo_skycolor", "demo_spin",
+    "demo_skycolor", "demo_spin", "demo_aquarium",
 )
 WDT_FEED_MS = 1000           # feed the frozen layer's trial watchdog (slotboot, 60 s timeout) this often
 BUTTON_PIN = 0               # BOOT button (GPIO0, active low): a short press skips to the next "random" pick

@@ -57,40 +57,32 @@ DRAFT_AMP = 2.3
 TWO_PI_K = 6283.185307179586
 
 # Flame themes:
-# 0:stops 1:light_rgb 2:bounce_rgb 3:emis_head 4:emis_lip
+# 0:stops_bytes (7x4: h_u8,r,g,b) 1:light_rgb 2:bounce_rgb 3:emis_head 4:emis_lip
 # 5:smoke_warm 6:smoke_cool 7:hdr_rgb 8:ember_hi 9:ember_lo
 THEMES = {
     "fire": (
-        ((0.00, (150, 22, 4)), (0.14, (214, 52, 6)), (0.32, (246, 104, 12)),
-         (0.52, (255, 156, 26)), (0.72, (255, 210, 64)), (0.90, (255, 238, 150)),
-         (1.00, (255, 248, 196))),
+        b"\x00\x96\x16\x04\x24\xd6\x34\x06\x52\xf6\x68\x0c\x85\xff\x9c\x1a\xb8\xff\xd2\x40\xe6\xff\xee\x96\xff\xff\xf8\xc4",
         (1.00, 0.56, 0.24), (1.00, 0.62, 0.36),
         (0.10, 0.025, 0.004), (0.16, 0.045, 0.006),
         (196, 124, 72), (122, 102, 112),
         (1.00, 0.80, 0.36), (255, 210, 30), (255, 90, 0),
     ),
     "arcane": (
-        ((0.00, (68, 12, 138)), (0.14, (118, 22, 196)), (0.32, (176, 42, 235)),
-         (0.52, (218, 78, 255)), (0.72, (240, 148, 255)), (0.90, (250, 206, 255)),
-         (1.00, (255, 236, 255))),
+        b"\x00\x44\x0c\x8a\x24\x76\x16\xc4\x52\xb0\x2a\xeb\x85\xda\x4e\xff\xb8\xf0\x94\xff\xe6\xfa\xce\xff\xff\xff\xec\xff",
         (0.86, 0.34, 1.00), (0.76, 0.40, 0.96),
         (0.07, 0.015, 0.11), (0.12, 0.030, 0.18),
         (168, 108, 192), (108, 96, 128),
         (0.92, 0.52, 1.00), (245, 150, 255), (160, 40, 220),
     ),
     "emerald": (
-        ((0.00, (8, 92, 32)), (0.14, (16, 154, 48)), (0.32, (36, 210, 64)),
-         (0.52, (92, 242, 82)), (0.72, (168, 255, 112)), (0.90, (220, 255, 178)),
-         (1.00, (242, 255, 222))),
+        b"\x00\x08\x5c\x20\x24\x10\x9a\x30\x52\x24\xd2\x40\x85\x5c\xf2\x52\xb8\xa8\xff\x70\xe6\xdc\xff\xb2\xff\xf2\xff\xde",
         (0.30, 1.00, 0.38), (0.38, 0.96, 0.48),
         (0.015, 0.10, 0.025), (0.030, 0.16, 0.045),
         (108, 184, 116), (96, 116, 112),
         (0.58, 1.00, 0.62), (185, 255, 120), (45, 190, 55),
     ),
     "frost": (
-        ((0.00, (10, 48, 136)), (0.14, (18, 98, 196)), (0.32, (34, 162, 238)),
-         (0.52, (74, 212, 255)), (0.72, (146, 238, 255)), (0.90, (206, 248, 255)),
-         (1.00, (238, 254, 255))),
+        b"\x00\x0a\x30\x88\x24\x12\x62\xc4\x52\x22\xa2\xee\x85\x4a\xd4\xff\xb8\x92\xee\xff\xe6\xce\xf8\xff\xff\xee\xfe\xff",
         (0.26, 0.78, 1.00), (0.36, 0.78, 1.00),
         (0.012, 0.065, 0.11), (0.024, 0.11, 0.17),
         (104, 166, 204), (96, 112, 132),
@@ -110,46 +102,38 @@ LIN_TO_SRGB = bytes(
     0 if v == 0 else min(255, int(BLACK_POINT + (255 - BLACK_POINT) * ((v / 255.0) ** _INV_G) + 0.5))
     for v in range(256)
 )
+_RAD_U8 = 256.0 / 6.283185307179586
+SIN_LUT = array("i", [int(round(math.sin(i * 6.283185307179586 / 256.0) * 256.0)) for i in range(256)])
+_PROF_LUT = bytes(min(255, int(((i / 63.0) ** 0.8) * 256.0 + 0.5)) for i in range(64))
 
 
 def _srgb_lin(r, g, b):
-    if r < 0.0:
-        r = 0.0
-    elif r > 255.0:
-        r = 255.0
-    if g < 0.0:
-        g = 0.0
-    elif g > 255.0:
-        g = 255.0
-    if b < 0.0:
-        b = 0.0
-    elif b > 255.0:
-        b = 255.0
+    r = 0.0 if r < 0.0 else (255.0 if r > 255.0 else r)
+    g = 0.0 if g < 0.0 else (255.0 if g > 255.0 else g)
+    b = 0.0 if b < 0.0 else (255.0 if b > 255.0 else b)
     return (r / 255.0) ** 2.2, (g / 255.0) ** 2.2, (b / 255.0) ** 2.2
 
 
 def _lin_u8(v):
-    if v <= 0.0:
-        return 0
-    if v >= 1.0:
-        return 255
-    return int(v * 255.0 + 0.5)
+    return 0 if v <= 0.0 else (255 if v >= 1.0 else int(v * 255.0 + 0.5))
 
 
 def _make_flame_lut(stops):
     out = bytearray(64 * 4)
+    n = len(stops) >> 2
     for i in range(64):
-        h = i / 63.0
-        for j in range(len(stops) - 1):
-            h0, c0 = stops[j]
-            h1, c1 = stops[j + 1]
-            if h <= h1:
-                t = (h - h0) / (h1 - h0)
-                o = i * 4
-                out[o] = int(c0[0] + (c1[0] - c0[0]) * t + 0.5)
-                out[o + 1] = int(c0[1] + (c1[1] - c0[1]) * t + 0.5)
-                out[o + 2] = int(c0[2] + (c1[2] - c0[2]) * t + 0.5)
-                out[o + 3] = 255 if h >= 0.12 else int(40 + 215 * h / 0.12)
+        hv = (i * 255) / 63.0
+        for j in range(n - 1):
+            b0 = j << 2
+            b1 = b0 + 4
+            h0, h1 = stops[b0], stops[b1]
+            if hv <= h1:
+                t = (hv - h0) / (h1 - h0)
+                o = i << 2
+                out[o] = int(stops[b0 + 1] + (stops[b1 + 1] - stops[b0 + 1]) * t + 0.5)
+                out[o + 1] = int(stops[b0 + 2] + (stops[b1 + 2] - stops[b0 + 2]) * t + 0.5)
+                out[o + 2] = int(stops[b0 + 3] + (stops[b1 + 3] - stops[b0 + 3]) * t + 0.5)
+                out[o + 3] = 255 if i >= 8 else int(40 + 215 * i / 7.56)
                 break
     return bytes(out)
 
@@ -462,7 +446,8 @@ async def run(ctx):
     tongues = []
     embers = []
 
-    sin = math.sin
+    sin_lut = SIN_LUT
+    prof_lut = _PROF_LUT
     half_lp = (LIGHT_POSITIONS - 1) * 0.5
     max_lp = LIGHT_POSITIONS - 1.0
 
@@ -488,7 +473,7 @@ async def run(ctx):
                 I_tgt = 1.0 + (random.random() + random.random() - 1.0) * 0.14 * flk_mul
         a = dt * 13.0
         I += (I_tgt - I) * (a if a < 1.0 else 1.0)
-        breathe = (0.035 * sin(t * 0.73) + 0.02 * sin(t * 2.31)) * flk_mul
+        breathe = (0.035 * sin_lut[int(t * 29.74) & 255] + 0.02 * sin_lut[int(t * 94.12) & 255]) * 0.00390625 * flk_mul
         intensity = I + breathe
         if intensity < 0.45:
             intensity = 0.45
@@ -506,12 +491,12 @@ async def run(ctx):
         scroll2 = (scroll2 + dt * FLAME_RISE * 1.7 * sy) % 64.0
         draft_ph = (draft_ph + dt * 0.55) % 6.283185307179586
 
-        wob = 0.18 * sin(t * 8.7) + 0.10 * sin(t * 13.1)
+        wob = (0.18 * sin_lut[int(t * 354.47) & 255] + 0.10 * sin_lut[int(t * 533.74) & 255]) * 0.00390625
         lp = half_lp + (lean * 0.62 + wob) * half_lp
         light_pos = 0.0 if lp < 0.0 else (max_lp if lp > max_lp else lp)
         light_i = intensity
 
-        tip_x = cx + lean * FLAME_LEAN * sx + 0.25 * sin(t * 5.9) * sx
+        tip_x = cx + lean * FLAME_LEAN * sx + 0.25 * (sin_lut[int(t * 240.39) & 255] * 0.00390625) * sx
         tip_y = fy0 + H * 0.98
 
         # Smoke
@@ -525,11 +510,13 @@ async def run(ctx):
                     tip_y + random.uniform(-0.3, 0.3),
                     0.0, life, random.uniform(0.85, 1.15),
                 ])
-            ph = draft_ph
-            ph2 = ph * 1.7
+            ph_u8 = int(draft_ph * _RAD_U8)
+            ph2_u8 = int(draft_ph * 1.7 * _RAD_U8)
+            k_yr1 = 0.42 * inv_sy * _RAD_U8
+            k_yr2 = 0.93 * inv_sy * _RAD_U8
             w_sx = wind * sx
             rise = SMOKE_RISE * sy * dt
-            amp = DRAFT_AMP * curl_mul * sx
+            amp = DRAFT_AMP * curl_mul * sx * 0.00390625
             lim = rows + 1.5
             w = 0
             for p in smoke:
@@ -537,12 +524,13 @@ async def run(ctx):
                 p[2] = age
                 if age >= p[3] or p[1] > lim:
                     continue
-                yr = p[1] * inv_sy
-                p[1] += rise * (1.0 - 0.3 * age / p[3])
+                py = p[1]
+                p[1] = py + rise * (1.0 - 0.3 * age / p[3])
                 ease = age * 1.5
                 if ease > 1.0:
                     ease = 1.0
-                p[0] += (amp * (sin(yr * 0.42 - ph) + 0.45 * sin(yr * 0.93 + ph2)) + w_sx) * dt * ease
+                s_val = sin_lut[(int(py * k_yr1) - ph_u8) & 255] + ((sin_lut[(int(py * k_yr2) + ph2_u8) & 255] * 115) >> 8)
+                p[0] += (amp * s_val + w_sx) * dt * ease
                 smoke[w] = p
                 w += 1
             if w < len(smoke):
@@ -579,14 +567,15 @@ async def run(ctx):
                 fy0 + H * random.uniform(0.55, 0.9),
                 random.uniform(-1.2, 1.2) * sx,
                 random.uniform(4.5, 8.0) * sy,
-                0.0, random.uniform(0.8, 1.7), random.uniform(0.0, 6.28),
+                0.0, random.uniform(0.8, 1.7), random.randint(0, 255),
             ])
         w = 0
         for e in embers:
             e[4] += dt
             if e[4] >= e[5]:
                 continue
-            e[0] += (e[2] + wind * sx + 0.9 * sin(e[4] * 7.0 + e[6])) * dt
+            sw_e = sin_lut[(int(e[4] * 285.21) + e[6]) & 255] * 0.003515625
+            e[0] += (e[2] + wind * sx + sw_e) * dt
             e[1] += e[3] * dt
             e[3] *= 1.0 - 0.6 * dt
             if -1.0 < e[0] < cols and e[1] < rows:
@@ -665,72 +654,77 @@ async def run(ctx):
                 y0 = int(py)
                 if y0 >= rows:
                     continue
-                fy = py - y0
-                w1s = w * fy
-                w0s = w - w1s
+                fy_q8 = int((py - y0) * 256.0)
+                wi = int(w)
+                w1s = (wi * fy_q8) >> 8
+                w0s = wi - w1s
                 top_ok = y0 + 1 < rows
                 ro = y0 * cols
                 for px in xs:
                     if px < 0.0:
                         continue
                     x0 = int(px)
-                    fx = px - x0
-                    for xx, wx in ((x0, 1.0 - fx), (x0 + 1, fx)):
+                    fx = int((px - x0) * 256.0)
+                    for xx, wx in ((x0, 256 - fx), (x0 + 1, fx)):
                         if xx >= cols:
                             continue
                         q = ro + xx
-                        v = int(w0s * wx)
+                        v = (w0s * wx) >> 8
                         if v > 0:
                             d = dens[q]
                             if d == 0:
                                 touched.append(q)
                             d += v
                             dens[q] = d if d < 255 else 255
-                        v = int(w1s * wx)
-                        if v > 0 and top_ok:
-                            q2 = q + cols
-                            d = dens[q2]
-                            if d == 0:
-                                touched.append(q2)
-                            d += v
-                            dens[q2] = d if d < 255 else 255
+                        if top_ok:
+                            v = (w1s * wx) >> 8
+                            if v > 0:
+                                q2 = q + cols
+                                d = dens[q2]
+                                if d == 0:
+                                    touched.append(q2)
+                                d += v
+                                dens[q2] = d if d < 255 else 255
             if touched:
-                span = 1.0 / max(1.0, rows - tip_y)
+                span_q8 = int(256.0 / max(1.0, rows - tip_y) + 0.5)
+                tip_y_q8 = int(tip_y * 256.0 + 0.5)
                 wr, wg, wb = theme[5]
                 cr, cg, cb = theme[6]
-                dr = cr - wr
-                dg = cg - wg
-                db = cb - wb
-                amax = SMOKE_ALPHA * 256.0 / 255.0
+                dr, dg, db = cr - wr, cg - wg, cb - wb
+                amax_q8 = int(SMOKE_ALPHA * 65536.0 / 255.0 + 0.5)
                 for q in touched:
                     d = dens[q]
                     dens[q] = 0
-                    h = (q // cols - tip_y) * span
-                    if h < 0.0:
-                        h = 0.0
-                    elif h > 1.0:
-                        h = 1.0
-                    al = int(d * amax * (1.0 - 0.35 * h))
+                    hq = (((q // cols) << 8) - tip_y_q8) * span_q8 >> 16
+                    if hq < 0:
+                        hq = 0
+                    elif hq > 256:
+                        hq = 256
+                    al = (((d * amax_q8) >> 8) * (256 - ((90 * hq) >> 8))) >> 8
                     if al >= 4:
-                        _blend(fb, q * 3, int(wr + dr * h), int(wg + dg * h), int(wb + db * h), al)
+                        _blend(fb, q * 3, wr + ((dr * hq) >> 8), wg + ((dg * hq) >> 8), wb + ((db * hq) >> 8), al)
 
         # 3. Procedural flame body + HDR core
         hdr = []
         hr_c, hg_c, hb_c = theme[7]
+        hr_q8 = int(hr_c * 256.0 + 0.5)
+        hg_q8 = int(hg_c * 256.0 + 0.5)
+        hb_q8 = int(hb_c * 256.0 + 0.5)
         lean_px = lean * FLAME_LEAN * sx
         nk0 = FLAME_NOISE / 510.0
-        hdr_k = HDR_PEAK * (0.75 + 0.25 * light_i) / (1.0 - HDR_HEAT)
+        hdr_k_i = int(HDR_PEAK * (0.75 + 0.25 * light_i) / (1.0 - HDR_HEAT) + 0.5)
+        hdr_heat_q8 = int(HDR_HEAT * 256.0 + 0.5)
         y_lo = int(fy0)
         y_hi = int(fy0 + H * 1.06) + 1
         if y_hi > rows - 1:
             y_hi = rows - 1
         t = sim_t
-        wob_ph = t * 8.7
-        breath_ph = t * 11.3
-        wob_amp = 0.55 * sx
-        core_var = FLAME_CORE_VAR * (0.8 + 0.4 * light_i)
-        core_ph = t * 6.1
-        core_skew = 0.22 * sin(t * 2.3) + 0.12 * sin(t * 3.7)
+        wob_u8 = int(t * 354.47)
+        breath_u8 = int(t * 460.40)
+        wob_amp = 0.55 * sx * 0.00390625
+        core_var = FLAME_CORE_VAR * (0.8 + 0.4 * light_i) * 0.00390625
+        core_u8 = int(t * 248.54)
+        core_skew = (0.22 * sin_lut[int(t * 93.71) & 255] + 0.12 * sin_lut[int(t * 150.75) & 255]) * 0.00390625
         s1 = scroll1
         s2 = scroll2
         flut = flame_lut
@@ -745,15 +739,16 @@ async def run(ctx):
                 kk = 1.0 - (h - 0.32) * 1.38
                 if kk <= 0.0:
                     break
-                prof = kk ** 0.8
-            w = W0 * prof * (1.0 + 0.07 * sin(breath_ph + y * 1.7))
+                ki = int(kk * 63.0 + 0.5)
+                prof = prof_lut[63 if ki > 63 else ki] * 0.00390625
+            w = W0 * prof * (1.0 + 0.07 * sin_lut[(breath_u8 + y * 69) & 255] * 0.00390625)
             if w < 0.45:
                 w = 0.45
-            fcx = cx + lean_px * h * h + wob_amp * h * sin(h * 6.0 - wob_ph)
+            fcx = cx + lean_px * h * h + wob_amp * h * sin_lut[(int(h * 244.46) - wob_u8) & 255]
             low = 1.0 - h if h < 1.0 else 0.0
-            hc = 1.10 - 0.66 * h + core_var * low * sin(h * 8.5 - core_ph)
-            skew = core_skew * low
-            nk = (0.22 + 0.9 * h) * nk0
+            hc = 1.10 - 0.66 * h + core_var * low * sin_lut[(int(h * 346.32) - core_u8) & 255]
+            skew_q8 = int(core_skew * low * 256.0 + 0.5)
+            nk_q16 = int((0.22 + 0.9 * h) * nk0 * 65536.0 + 0.5)
 
             yy = (y * inv_sy - s1) % 64.0
             yi = int(yy)
@@ -766,7 +761,9 @@ async def run(ctx):
             r2 = (yi & 63) << 4
             r3 = ((yi + 1) & 63) << 4
 
-            inv_w = 1.0 / w
+            fcx_q8 = int(fcx * 256.0 + 0.5)
+            inv_w_q8 = int(256.0 / w + 0.5)
+            hc_q8 = int(hc * 256.0 + 0.5)
             xa = int(fcx - w + 0.5)
             xb = int(fcx + w + 0.5)
             if xa < 0:
@@ -775,9 +772,9 @@ async def run(ctx):
                 xb = cols - 1
             ro = y * cols
             for x in range(xa, xb + 1):
-                u = (x - fcx) * inv_w
-                q = 1.0 - u * u + skew * u
-                if q <= 0.0:
+                u_q8 = (((x << 8) - fcx_q8) * inv_w_q8) >> 8
+                q_q8 = 256 - ((u_q8 * u_q8) >> 8) + ((skew_q8 * u_q8) >> 8)
+                if q_q8 <= 0:
                     continue
                 xi = x & 15
                 a = tex[r0 + xi]
@@ -785,13 +782,13 @@ async def run(ctx):
                 xi = (x + 7) & 15
                 a = tex[r2 + xi]
                 n += a + (((tex[r3 + xi] - a) * f2) >> 8)
-                heat = hc * q - n * nk
-                if heat <= 0.0:
+                heat_q8 = ((hc_q8 * q_q8) >> 8) - ((n * nk_q16) >> 8)
+                if heat_q8 <= 0:
                     continue
-                li = int(heat * 63.0)
+                li = (heat_q8 * 63) >> 8
                 if li > 63:
                     li = 63
-                lo = li * 4
+                lo = li << 2
                 cr = flut[lo]
                 cg = flut[lo + 1]
                 cb = flut[lo + 2]
@@ -804,9 +801,9 @@ async def run(ctx):
                     fb[o + 2] = cb
                 else:
                     _blend(fb, o, cr, cg, cb, ca)
-                if heat > HDR_HEAT:
-                    e = (heat - HDR_HEAT) * hdr_k
-                    hdr.append((p, int(e * hr_c), int(e * hg_c), int(e * hb_c)))
+                if heat_q8 > hdr_heat_q8:
+                    ev = ((heat_q8 - hdr_heat_q8) * hdr_k_i) >> 8
+                    hdr.append((p, (ev * hr_q8) >> 8, (ev * hg_q8) >> 8, (ev * hb_q8) >> 8))
 
         # 4. Detached flame tongues
         for g in tongues:
@@ -823,7 +820,7 @@ async def run(ctx):
         elo = theme[9]
         for e in embers:
             f = 1.0 - e[4] / e[5]
-            tw = 0.75 + 0.25 * sin(e[4] * 23.0 + e[6])
+            tw = 0.75 + 0.25 * (sin_lut[(int(e[4] * 937.10) + e[6]) & 255] * 0.00390625)
             er = int(elo[0] + (ehi[0] - elo[0]) * f)
             eg = int(elo[1] + (ehi[1] - elo[1]) * f)
             eb = int(elo[2] + (ehi[2] - elo[2]) * f)
