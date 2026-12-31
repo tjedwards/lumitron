@@ -128,7 +128,7 @@ def split_feed(raw):
 
 def check_manifest(m, channel):
     """Structure + this-panel checks after the signature verified. Raise Fail(reason)."""
-    if not isinstance(m, dict) or m.get("schema") != SCHEMA or isinstance(m.get("schema"), bool):
+    if not isinstance(m, dict) or type(m.get("schema")) is not int or m["schema"] != SCHEMA:
         raise Fail("schema")
     if m.get("product") != PRODUCT:
         raise Fail("product")
@@ -147,7 +147,7 @@ def check_manifest(m, channel):
         seen.add(p)
         size = f.get("size")
         h = f.get("sha256")
-        if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size <= MAX_FILE_BYTES:
+        if type(size) is not int or not 0 <= size <= MAX_FILE_BYTES:
             raise Fail("file size")
         if not isinstance(h, str) or len(h) != 64 or not all(c in HEX for c in h):
             raise Fail("file hash")
@@ -157,7 +157,7 @@ def check_manifest(m, channel):
     if not files_base_ok(m.get("files_base")):
         raise Fail("files_base")
     mb = m.get("min_boot")
-    if not isinstance(mb, int) or isinstance(mb, bool) or mb > slotboot.BOOT_VERSION:
+    if type(mb) is not int or mb > slotboot.BOOT_VERSION:
         raise Fail("boot layer too old")
 
 
@@ -242,12 +242,7 @@ class Updater:
 
     # --- small helpers ----------------------------------------------------------------------
     def _slots(self):
-        saved = slotboot.ROOT
-        slotboot.ROOT = self.root
-        try:
-            return slotboot.load_state()
-        finally:
-            slotboot.ROOT = saved
+        return self._with_root(slotboot.load_state)
 
     def _with_root(self, fn, *args):
         saved = slotboot.ROOT
@@ -476,7 +471,7 @@ class Updater:
                 self.trial = False
                 print("[ota] %s committed on slot %s" % (self.version, self.slot))
             elif up >= UNHEALTHY_MS:
-                print("[ota] trial still unhealthy after 15 min (%s): restarting to use up a boot" % why)
+                print("[ota] trial unhealthy 15m (%s): reboot" % why)
                 self._do_reset()
             return
         if self._disabled or self.busy or up < FIRST_CHECK_MS or self.settings["auto"] == "off":
@@ -608,7 +603,7 @@ class Updater:
         p = self.coord.power
         p.poll()
         if p.rail != "main" and not self._usb_ok:
-            print("[ota] %s has the same files as %s: version kept (USB power)" % (v, self.version))
+            print("[ota] %s same files as %s (USB)" % (v, self.version))
             return
         st = self._slots()
         if not st:
@@ -620,9 +615,9 @@ class Updater:
                 fo.write(raw)
             os.rename(tmp, d + "/manifest.json")
         except Exception as e:  # the old tag stays: still runs, the next check retries
-            print("[ota] could not take version %s: %r" % (v, e))
+            print("[ota] adopt %s failed: %r" % (v, e))
             return
-        print("[ota] %s has the same files as %s: now %s (nothing to install)" % (v, self.version, v))
+        print("[ota] %s same files as %s: adopted" % (v, self.version))
         self.version = v
 
     def _same_files(self, m):
@@ -748,52 +743,42 @@ class Updater:
                 os.remove(d + "/" + n)
 
     async def _copy(self, src, dst, f):
-        h = hashlib.sha256()
-        n = 0
-        buf = bytearray(CHUNK)
         with open(src, "rb") as fi:
-            with open(dst, "wb") as fo:
-                while True:
-                    k = fi.readinto(buf)
-                    if not k:
-                        break
-                    n += k
-                    if n > f["size"]:
-                        break
-                    mv = memoryview(buf)[:k]
-                    fo.write(mv)
-                    h.update(mv)
-                    await sleep_ms(0)
-        if n != f["size"] or _hex(h) != f["sha256"]:
-            raise Fail("copy mismatch " + f["path"])
+            await self._save(fi, dst, f, None)
 
     async def _download(self, url, dst, f):
         gc.collect()
         stream, close = self._open(url)
+        try:
+            await self._save(stream, dst, f, ticks_ms())
+        finally:
+            close()
+
+    async def _save(self, stream, dst, f, t0):
         h = hashlib.sha256()
         n = 0
         buf = bytearray(CHUNK)
-        t0 = ticks_ms()
-        try:
-            with open(dst, "wb") as fo:
-                while True:
-                    k = stream.readinto(buf)
-                    if not k:
-                        break
-                    _deadline(t0, f["path"])
-                    n += k
-                    if n > f["size"]:
-                        raise Fail("too long " + f["path"])
-                    mv = memoryview(buf)[:k]
-                    fo.write(mv)
-                    h.update(mv)
-                    await sleep_ms(0)
-        finally:
-            close()
-        if n != f["size"]:
-            raise Fail("short read " + f["path"])
+        p = f["path"]
+        sz = f["size"]
+        cp = "copy mismatch " if t0 is None else None
+        with open(dst, "wb") as fo:
+            while True:
+                k = stream.readinto(buf)
+                if not k:
+                    break
+                if cp is None:
+                    _deadline(t0, p)
+                n += k
+                if n > sz:
+                    raise Fail((cp or "too long ") + p)
+                mv = memoryview(buf)[:k]
+                fo.write(mv)
+                h.update(mv)
+                await sleep_ms(0)
+        if n != sz:
+            raise Fail((cp or "short read ") + p)
         if _hex(h) != f["sha256"]:
-            raise Fail("hash " + f["path"])
+            raise Fail((cp or "hash ") + p)
 
     async def _get(self, url, cap):
         stream, close = self._open(url)

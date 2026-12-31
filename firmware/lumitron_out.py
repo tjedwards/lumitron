@@ -1173,34 +1173,9 @@ class Output:
 
     def ov_rgb(self, color, scale, gamma=LED_GAMMA):
         """PWM (r, g, b) for an overlay color at its own peak `scale`, times the global
-        brightness (ov_master), fade level, master dim and ACL (no LUT allocation: three
-        lookups in the cached Q15 curve).
-
-        A channel the overlay lights without the global dimmer keeps at least PWM 1 (the
-        make_lut shadow lift, gated by the same LIFT_MIN_PEAK on the undimmed peak), so a
-        low global brightness dims the clock instead of dropping channels (no hue shift or
-        vanishing digits); fades and the ACL still reach black. Global 0 is black."""
-        pq, fq = self._ov_pq(scale)
-        c = _curve_q15(gamma)
-        c0 = c[color[0]]
-        o0 = (pq * c0 + 4194304) >> 23
-        if o0 == 0 and fq and ((fq * c0 + 4194304) >> 23) >= 1:
-            o0 = 1
-        elif o0 > 255:
-            o0 = 255
-        c1 = c[color[1]]
-        o1 = (pq * c1 + 4194304) >> 23
-        if o1 == 0 and fq and ((fq * c1 + 4194304) >> 23) >= 1:
-            o1 = 1
-        elif o1 > 255:
-            o1 = 255
-        c2 = c[color[2]]
-        o2 = (pq * c2 + 4194304) >> 23
-        if o2 == 0 and fq and ((fq * c2 + 4194304) >> 23) >= 1:
-            o2 = 1
-        elif o2 > 255:
-            o2 = 255
-        return o0, o1, o2
+        brightness (ov_master), fade level, master dim and ACL."""
+        lut = self.ov_lut(scale, gamma)
+        return lut[color[0]], lut[color[1]], lut[color[2]]
 
     def ov_set(self, px, r, g, b):
         """Set visible pixel px (row-major y * cols + x) to PWM (r, g, b)."""
@@ -1512,17 +1487,10 @@ class Output:
         self.acl = ACL_MIN if a < ACL_MIN else a  # the next frames start from the cut, not 1.0
         self.emergency_fits += 1
 
-    def present(self, raw=False):
-        """Flush (unless raw), apply overlays, enforce the budget, transmit."""
-        self._presenting = True
-        try:
-            return self._present(raw)
-        finally:
-            self._presenting = False
-
-    def _present(self, raw):
+    def _compose(self, raw):
         self._last_rail = self.power.poll()
         budget = self.power.led_budget_ma()
+        self._budget = budget
         if self.acl_per_frame:
             self.acl = 1.0
         self.update_lut()
@@ -1568,16 +1536,41 @@ class Output:
             if not blanked:
                 est += self._apply_hdr(budget - est) * MA_PER_LEVEL
             self.hdr = []
+        return est
 
+    def _finish(self, est, async_io):
         late = self.power.led_budget_ma()
-        if late < budget and est > late:
-            # The rail dropped while this frame was composed (sense pin IRQ): fit it now.
+        if late < self._budget and est > late:
+            # The rail dropped while this frame was composed or waiting for DMA: fit it now.
             k = (late / est) * 0.97 if late > 0 else 0.0
             self._fit_now(k)
             est *= k
-
         self.led_ma = est
         self.est_ma = est + self.power.quiescent_ma
-        self.np.write()
-        self._restore_overlays()
+        if async_io:
+            self.np.start_write()
+        else:
+            self.np.write()
         return est
+
+    def present(self, raw=False):
+        """Flush (unless raw), apply overlays, enforce the budget, transmit."""
+        self._presenting = True
+        try:
+            return self._finish(self._compose(raw), False)
+        finally:
+            self._restore_overlays()
+            self._presenting = False
+
+    async def present_async(self, raw=False):
+        """Async present: overlaps previous I2S DMA with scene rendering when supported."""
+        if not hasattr(self.np, "wait_done"):
+            return self.present(raw)
+        self._presenting = True
+        try:
+            est = self._compose(raw)
+            await self.np.wait_done()
+            return self._finish(est, True)
+        finally:
+            self._restore_overlays()
+            self._presenting = False

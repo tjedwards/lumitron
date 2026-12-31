@@ -36,7 +36,7 @@ import lumitron_picture  # noqa: E402
 ADDR = ("127.0.0.1", 9999)
 TOKEN = "fixture-token"
 VOLATILE = {"boot_id", "uptime_s", "heap", "est_ma", "budget_ma", "config_hash", "hash", "device_id"}
-NESTED = ("selection", "orientation", "update", "boot")
+NESTED = ("selection", "orientation", "update", "boot", "perf")
 
 # (fixture file, case name, request); requests are sent exactly as written.
 UDP_CASES = [

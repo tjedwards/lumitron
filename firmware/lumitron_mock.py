@@ -23,6 +23,7 @@ HEADLESS = os.environ.get("LUMITRON_HEADLESS", "") not in ("", "0")
 
 class MockNeoPixel:
     ORDER = (1, 0, 2, 3)  # GRB, same as WS2812 on MicroPython
+    driver = "mock"
 
     def __init__(self, pin, num_leds, cfg=None, title="LUMITRON", peak=None):
         self.n = num_leds

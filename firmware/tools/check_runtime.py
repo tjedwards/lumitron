@@ -5474,12 +5474,28 @@ def check_frame_stats():
                   "30s MicroPython report prints stutter, scene, out, and heap (%s)" % line)
             check(collect_calls[0] == 0, "30s report path does not call gc.collect() (%d calls)" % collect_calls[0])
             sr = ctx.perf_snapshot()
+            raw_after = ctx._perf.snapshot(ctx.fps)
             check(id(ctx._perf.hist) == hist_id and id(ctx._cpu) == cpu_id and id(ctx._perf.out) == out_id
                   and sum(ctx._perf.hist) == 0 and ctx._cpu == [0, 0, 0] and ctx._perf.out == [0, 0, 0]
-                  and sr["n"] == 0 and sr["p50_ms"] == 0 and sr["p95_ms"] == 0 and sr["max_ms"] == 0
-                  and sr["overruns"] == 0 and sr["hitches"] == 0
-                  and sr["scene_avg_ms"] == 0.0 and sr["out_avg_ms"] == 0.0,
+                  and raw_after["n"] == 0 and raw_after["p50_ms"] == 0 and raw_after["p95_ms"] == 0
+                  and raw_after["max_ms"] == 0 and raw_after["overruns"] == 0 and raw_after["hitches"] == 0
+                  and raw_after["scene_avg_ms"] == 0.0 and raw_after["out_avg_ms"] == 0.0,
                   "30s report resets histogram and accumulators in-place with zero reallocation")
+            # Ctx.perf_snapshot() falls back to _last_perf until at least 5 paced frames arrive in the new window
+            check(ctx._last_perf is not None and sr == ctx._last_perf
+                  and sr["n"] == 12 and sr["p50_ms"] == 40 and sr["max_ms"] == 30000 and sr["hitches"] == 2,
+                  "Ctx.perf_snapshot() returns _last_perf right after 30s window reset (%r)" % (sr,))
+            ctx._perf.last_ms = fake_ms()
+            for _ in range(4):
+                now_us[0] += 40000
+                ctx._perf.record(3000, 16000, fake_ms(), step_ms=40)
+            check(ctx._perf.ft_n == 4 and ctx.perf_snapshot() == ctx._last_perf,
+                  "Ctx.perf_snapshot() keeps _last_perf while new window has <5 frames")
+            now_us[0] += 40000
+            ctx._perf.record(3000, 16000, fake_ms(), step_ms=40)
+            sn = ctx.perf_snapshot()
+            check(ctx._perf.ft_n == 5 and sn["n"] == 5 and sn["hitches"] == 0 and sn["max_ms"] == 40,
+                  "Ctx.perf_snapshot() switches to live window once ft_n >= 5 (%r)" % (sn,))
 
             # idle_sleep(): long idle wait resets pacing/CPU clocks (no fake hitch or scene CPU spike)
             orig_sleep_ms = lumitron_run.sleep_ms
@@ -5488,6 +5504,7 @@ def check_frame_stats():
             lumitron_run.sleep_ms = fake_sleep_ms
             try:
                 ctx._perf.reset()
+                ctx._last_perf = None
                 ctx._deadline_us = None
                 ctx._frame_start = fake_ms()
                 ctx._cpu_t0 = fake_us()
@@ -6360,11 +6377,454 @@ def check_step4_scene_optimizations():
         check(any(ctx.out.nb), "step4: %s renders lit cleanly over %d frames" % (name, frames))
 
 
+def check_step5a_diag_and_heap():
+    """Step 5a: _check_heap() transient low_exec retry + exact RTC why, and diag driver/perf telemetry."""
+    import gc
+    import io
+    import json
+    import lumitron_control
+    import lumitron_coord
+
+    coord = _coord_1a()
+    coord.low_heap = 600 * 1024
+
+    # 1. _check_heap() tests
+    orig_mp = lumitron_coord.IS_MICROPYTHON
+    had_machine = hasattr(lumitron_coord, "machine")
+    orig_machine = getattr(lumitron_coord, "machine", None)
+    orig_exec = lumitron_coord.exec_heap_largest
+    orig_save = lumitron_coord.save_resume
+    orig_sleep = lumitron_coord.sleep_ms
+    orig_collect = gc.collect
+    had_mem_free = hasattr(gc, "mem_free")
+    orig_mem_free = getattr(gc, "mem_free", None)
+    orig_stdout = sys.stdout
+
+    try:
+        def run_heap_case(free_seq, exec_seq):
+            free_it = iter(free_seq)
+            exec_it = iter(exec_seq)
+            events = {"collect": 0, "sleeps": [], "saved": [], "whys": [], "resets": 0, "blank": 0, "led_off": 0}
+
+            class FakeMachine:
+                @staticmethod
+                def reset():
+                    events["resets"] += 1
+
+            lumitron_coord.IS_MICROPYTHON = True
+            lumitron_coord.machine = FakeMachine
+            gc.mem_free = lambda: next(free_it)
+            lumitron_coord.exec_heap_largest = lambda: next(exec_it)
+
+            def spy_collect(*a, **kw):
+                events["collect"] += 1
+
+            async def spy_sleep(ms):
+                events["sleeps"].append(ms)
+
+            gc.collect = spy_collect
+            lumitron_coord.sleep_ms = spy_sleep
+            lumitron_coord.save_resume = lambda d: events["saved"].append(dict(d))
+            coord.diag.mark_restart = lambda why: events["whys"].append(why)
+            coord.out.blank = lambda: events.__setitem__("blank", events["blank"] + 1)
+            coord.led.off = lambda: events.__setitem__("led_off", events["led_off"] + 1)
+            sys.stdout = io.StringIO()
+            try:
+                asyncio.run(coord._check_heap())
+            finally:
+                sys.stdout = orig_stdout
+            return events
+
+        # 1a. Transient low_exec: recovers after gc.collect() + sleep_ms(100) -> no reset
+        ev1 = run_heap_case([900 * 1024, 920 * 1024], [12 * 1024, 32 * 1024])
+        check(ev1["collect"] == 1 and ev1["sleeps"] == [100] and ev1["resets"] == 0 and not ev1["whys"],
+              "step5a: _check_heap() retries transient low_exec and skips reset on recovery (%r)" % (ev1,))
+
+        # 1b. Persistent low_exec: stays low on retry -> resets with "exec 12k"
+        ev2 = run_heap_case([900 * 1024, 900 * 1024], [12 * 1024, 12 * 1024])
+        check(ev2["collect"] == 1 and ev2["sleeps"] == [100, 100] and ev2["resets"] == 1
+              and ev2["whys"] == ["exec 12k"] and ev2["blank"] == 1 and ev2["led_off"] == 1
+              and ev2["saved"] == [{"resets": coord.resets + 1}],
+              "step5a: _check_heap() resets with 'exec 12k' when low_exec persists (%r)" % (ev2,))
+
+        # 1c. Low GC heap: resets immediately without retry using "heap 540k"
+        ev3 = run_heap_case([540 * 1024], [64 * 1024])
+        check(ev3["collect"] == 0 and ev3["sleeps"] == [100] and ev3["resets"] == 1
+              and ev3["whys"] == ["heap 540k"] and len(ev3["whys"][0]) < 32,
+              "step5a: _check_heap() resets immediately with 'heap 540k' on low GC heap (%r)" % (ev3,))
+
+        # 1d. Both GC heap and exec heap low: prioritizes "heap <N>k" without retry
+        ev4 = run_heap_case([500 * 1024], [10 * 1024])
+        check(ev4["collect"] == 0 and ev4["sleeps"] == [100] and ev4["resets"] == 1
+              and ev4["whys"] == ["heap 500k"],
+              "step5a: _check_heap() prioritizes 'heap 500k' when both heap and exec are low (%r)" % (ev4,))
+    finally:
+        lumitron_coord.IS_MICROPYTHON = orig_mp
+        if had_machine:
+            lumitron_coord.machine = orig_machine
+        elif hasattr(lumitron_coord, "machine"):
+            delattr(lumitron_coord, "machine")
+        lumitron_coord.exec_heap_largest = orig_exec
+        lumitron_coord.save_resume = orig_save
+        lumitron_coord.sleep_ms = orig_sleep
+        gc.collect = orig_collect
+        if had_mem_free:
+            gc.mem_free = orig_mem_free
+        elif hasattr(gc, "mem_free"):
+            delattr(gc, "mem_free")
+        sys.stdout = orig_stdout
+
+    # 2. cmd_diag returns "driver" and "perf", and fits well inside UDP_REPLY_MAX
+    coord2 = _coord_1a()
+    ctl = lumitron_control.Control(coord2, udp_port=0, tcp_port=0)
+    r_idle = ctl.cmd_diag({})
+    check(r_idle["driver"] == "mock" and r_idle["perf"] is None,
+          "step5a: cmd_diag returns driver='mock' and perf=None when idle (%r)" % (r_idle,))
+
+    ctx = coord2._ctx("fire", 40, {})
+    t = 1000
+    ctx._perf.record(3000, 14000, t, step_ms=40)
+    for _ in range(6):
+        t += 40
+        ctx._perf.record(3500, 15000, t, step_ms=40)
+    ctx.fps = 25.0
+    coord2.current_ctx = ctx
+    r_live = ctl.cmd_diag({})
+    check(r_live["driver"] == "mock" and isinstance(r_live["perf"], dict)
+          and r_live["perf"]["n"] == 6 and r_live["perf"]["p50_ms"] == 40
+          and r_live["perf"]["fps"] == 25.0,
+          "step5a: cmd_diag returns live perf snapshot when a scene is active (%r)" % (r_live["perf"],))
+
+    # Custom driver attribute on np is surfaced directly
+    orig_drv = coord2.np.driver
+    try:
+        coord2.np.driver = "i2s"
+        check(ctl.cmd_diag({})["driver"] == "i2s", "step5a: cmd_diag surfaces custom np.driver attribute")
+    finally:
+        coord2.np.driver = orig_drv
+
+    # Worst-case diag UDP payload stays well under UDP_REPLY_MAX (1400 B)
+    worst = dict(r_live, ok=True, id=99999, v=lumitron_control.PROTO, temp_c=72, max_c=78,
+                 up_s=864000, heap=1460864, exec_largest=49152,
+                 boot={"cause": "hard", "why": "crash " + "X" * 26, "prev_up_s": 864000,
+                       "prev_temp_c": 70, "prev_max_c": 79,
+                       "prev_scene": {"name": "a" * 24, "stage": "start", "from": "b" * 24}})
+    raw_len = len(json.dumps(worst).encode())
+    check(raw_len < lumitron_control.UDP_REPLY_MAX - 500,
+          "step5a: worst-case diag UDP reply (%d B) fits comfortably under %d B"
+          % (raw_len, lumitron_control.UDP_REPLY_MAX))
+
+
+def check_step5b_i2s_and_async_out():
+    """Step 5b: I2SNeoPixel LUT/DMA layout/pin selection/fallback and Output.present_async DMA overlap."""
+    import io
+    import lumitron_out
+
+    # 1. LUT32 encoding: exact 4-bit-per-WS2812-bit expansion (0 -> 0b1000, 1 -> 0b1100) for all 256 bytes
+    lut = lumitron_run._build_i2s_lut()
+    check(len(lut) == 256 and lut[0x00] == 0x88888888 and lut[0xFF] == 0xCCCCCCCC
+          and lut[0xA5] == 0xC8C88C8C and lut[0x0A] == 0x8888C8C8,
+          "step5b: LUT32 spot checks 0x00/0xFF/0xA5/0x0A exact (%08x %08x %08x %08x)"
+          % (lut[0x00], lut[0xFF], lut[0xA5], lut[0x0A]))
+    lut_ok = True
+    for v in range(256):
+        exp = 0
+        for b in range(7, -1, -1):
+            exp = (exp << 4) | (0xC if (v >> b) & 1 else 0x8)
+        if lut[v] != exp:
+            lut_ok = False
+            break
+    check(lut_ok, "step5b: LUT32 matches 4-bit WS2812 bit expansion across all 256 byte values")
+
+    # 2. Fake I2S/Pin classes + buffer layout + safe pin selection + NeoPixel API + async wait_done
+    class FakePin:
+        OUT = 1
+
+        def __init__(self, no, mode=None):
+            self.no = no
+            self.mode = mode
+
+    class FakeI2S:
+        TX = 1
+        STEREO = 2
+        fail = False
+        instances = []
+
+        def __init__(self, idx, **kw):
+            if FakeI2S.fail:
+                raise OSError("I2S busy")
+            self.idx = idx
+            self.kw = kw
+            self.cb = None
+            self.writes = []
+            self.deinited = False
+            self.auto_done = False
+            FakeI2S.instances.append(self)
+
+        def irq(self, cb):
+            self.cb = cb
+
+        def write(self, mv):
+            self.writes.append(bytes(mv))
+            if self.auto_done and self.cb:
+                self.cb(self)
+            return len(mv)
+
+        def finish(self):
+            if self.cb:
+                self.cb(self)
+
+        def deinit(self):
+            self.deinited = True
+
+    # Pin selection avoids pin_sd, status_led.pin, power.sense_pin, 0, 19, 20
+    cfg_pins = {"pin": 15, "num_leds": 4, "status_led": {"pin": 16}, "power": {"sense_pin": 17}}
+    sck, ws = lumitron_run._i2s_pins(cfg_pins)
+    check((sck, ws) == (18, 14), "step5b: _i2s_pins skips pin_sd/status_led/sense_pin -> (%d, %d)" % (sck, ws))
+
+    # Buffer layout on 21x32 (odd nbytes -> pad=1) and 11x16 (even nbytes -> pad=0)
+    for prof in ("21x32", "11x16"):
+        cfg_p = devices.get_device_config(prof)
+        FakeI2S.instances.clear()
+        np_i2s = lumitron_run.I2SNeoPixel(cfg_p, i2s_cls=FakeI2S, pin_cls=FakePin)
+        nb = cfg_p["num_leds"] * 3
+        pad = nb & 1
+        exp_words = 48 + nb + pad + 128
+        i2s_inst = FakeI2S.instances[-1]
+        check(len(np_i2s._dma) == exp_words and np_i2s.ibuf >= exp_words * 4
+              and i2s_inst.kw["rate"] == 46000 and i2s_inst.kw["bits"] == 32
+              and i2s_inst.kw["format"] == FakeI2S.STEREO and i2s_inst.kw["mode"] == FakeI2S.TX
+              and i2s_inst.kw["ibuf"] == np_i2s.ibuf and i2s_inst.kw["sd"].no == cfg_p["pin"]
+              and i2s_inst.kw["sck"].no == np_i2s.pin_sck and i2s_inst.kw["ws"].no == np_i2s.pin_ws
+              and np_i2s.pin_sck not in (0, 19, 20, cfg_p["pin"])
+              and np_i2s.pin_ws not in (0, 19, 20, cfg_p["pin"], np_i2s.pin_sck),
+              "step5b: %s I2SNeoPixel layout words=%d (pad=%d) ibuf=%d >= %d"
+              % (prof, len(np_i2s._dma), pad, np_i2s.ibuf, exp_words * 4))
+        np_i2s.deinit()
+        check(i2s_inst.deinited, "step5b: %s I2SNeoPixel.deinit() releases I2S" % prof)
+
+    # NeoPixel API, DMA word encoding, leading/trailing zeros, sync write & async wait_done
+    cfg_small = dict(devices.get_device_config("11x16"))
+    cfg_small["num_leds"] = 3  # nbytes=9 (odd -> pad=1)
+    FakeI2S.instances.clear()
+    np_s = lumitron_run.I2SNeoPixel(cfg_small, i2s_cls=FakeI2S, pin_cls=FakePin)
+    i2s_s = FakeI2S.instances[-1]
+    np_s.fill((0x0A, 0xA5, 0xFF))
+    np_s[1] = (0x12, 0x34, 0x56)
+    check(len(np_s) == 3 and np_s.bpp == 3 and np_s.ORDER == (1, 0, 2, 3) and np_s.driver == "i2s"
+          and np_s[0] == (0x0A, 0xA5, 0xFF) and np_s[1] == (0x12, 0x34, 0x56)
+          and np_s.buf[0:6] == bytearray((0xA5, 0x0A, 0xFF, 0x34, 0x12, 0x56)),
+          "step5b: I2SNeoPixel NeoPixel-compatible GRB API matches")
+
+    np_s.start_write()
+    dma = np_s._dma
+    check(np_s._busy and len(i2s_s.writes) == 1
+          and all(dma[i] == 0 for i in range(48))
+          and dma[48] == lut[0xA5] and dma[49] == lut[0x0A] and dma[50] == lut[0xFF]
+          and dma[51] == lut[0x34] and dma[52] == lut[0x12] and dma[53] == lut[0x56]
+          and all(dma[i] == 0 for i in range(48 + 9, len(dma))),
+          "step5b: I2SNeoPixel start_write encodes GRB at offset 48 with clean 48-word lead and 128-word trail")
+
+    async def test_wait_done():
+        # Idle immediately when IRQ fires asynchronously
+        async def fire_irq():
+            await asyncio.sleep(0.005)
+            i2s_s.finish()
+
+        t = asyncio.create_task(fire_irq())
+        await np_s.wait_done()
+        await t
+        idle_ok = not np_s._busy
+        # Zero-wait when already idle
+        await np_s.wait_done()
+        return idle_ok
+
+    check(asyncio.run(test_wait_done()), "step5b: I2SNeoPixel.wait_done awaits DMA completion and exits cleanly when idle")
+
+    # Sync write() completes cleanly when auto_done fires IRQ
+    i2s_s.auto_done = True
+    np_s.write()
+    check(len(i2s_s.writes) == 2 and not np_s._busy, "step5b: I2SNeoPixel.write() performs sync write")
+    np_s.deinit()
+
+    # 3. Output.present_async() with fake async I2SNeoPixel:
+    #    order (wait_done BEFORE start_write), immediate overlay restore, late rail drop during wait_done,
+    #    and sync write for blank() / emergency_fit().
+    cfg = devices.get_device_config("11x16")
+    idx_flat = devices.build_index_table(cfg)
+    power = Power(cfg)
+    power.set_rail("main", "pc")
+    log = []
+
+    class AsyncFakeNP:
+        ORDER = (1, 0, 2, 3)
+        driver = "i2s"
+
+        def __init__(self, n):
+            self.n = n
+            self.bpp = 3
+            self.buf = bytearray(n * 3)
+            self.drop_on_wait = False
+            self.captured_buf = None
+            self.sync_writes = 0
+            self.async_starts = 0
+
+        async def wait_done(self):
+            log.append("wait_done")
+            if self.drop_on_wait:
+                # Simulate sense-pin rail drop arriving while waiting for previous DMA
+                power.drop()
+            await asyncio.sleep(0)
+
+        def start_write(self):
+            log.append("start_write")
+            self.async_starts += 1
+            self.captured_buf = bytes(self.buf)
+
+        def write(self):
+            log.append("sync_write")
+            self.sync_writes += 1
+            self.captured_buf = bytes(self.buf)
+
+    class StampOverlay(lumitron_out.Overlay):
+        name = "stamp"
+
+        def draw(self, out):
+            out.ov_set(0, 200, 100, 50)
+
+    anp = AsyncFakeNP(cfg["num_leds"])
+    out = lumitron_out.Output(cfg, idx_flat, anp, power, brightness=0.5)
+    out.overlays.append(StampOverlay())
+    # Fill fb with bright white (pixel 0 = (128, 128, 128) -> non-zero scene bytes under overlay)
+    for i in range(len(out.fb)):
+        out.fb[i] = 255
+    out.fb[0], out.fb[1], out.fb[2] = 128, 128, 128
+
+    async def run_async_checks():
+        log.clear()
+        est1 = await out.present_async(raw=False)
+        o0 = out.idxb[0]
+        # Overlay must be present in captured_buf (what start_write saw), and RESTORED in out.nb immediately after!
+        ov_seen = (anp.captured_buf[o0 + out.ro] == 200
+                   and anp.captured_buf[o0 + out.go] == 100
+                   and anp.captured_buf[o0 + out.bo] == 50)
+        restored = (out.nb[o0 + out.ro] == out.lut[128]
+                    and out.nb[o0 + out.go] == out.lut[128]
+                    and out.nb[o0 + out.bo] == out.lut[128])
+        order_ok = log == ["wait_done", "start_write"]
+
+        # Late rail drop during wait_done(): emergency_fit is suppressed while _presenting=True,
+        # and _finish scales nb to USB budget BEFORE start_write()!
+        log.clear()
+        anp.drop_on_wait = True
+        usb_budget = power.usb_total_ma - power.quiescent_ma - power.usb_esp_ma
+        ef_before = out.emergency_fits
+        est2 = await out.present_async(raw=False)
+        anp.drop_on_wait = False
+        late_ok = (log == ["wait_done", "start_write"]
+                   and power.rail == "usb"
+                   and out.emergency_fits == ef_before + 1
+                   and est2 <= usb_budget
+                   and sum(anp.captured_buf) * lumitron_out.MA_PER_LEVEL <= usb_budget
+                   and out.led_ma == est2
+                   and not out._presenting)
+
+        # Ctx.present(raw=True) (like lumitron_parallax) uses present_async automatically
+        power.set_rail("main", "pc")
+        ctx = lumitron_run.Ctx(cfg, out, anp, "test", 40, idx_flat=idx_flat)
+        ctx.virtual_clock = True
+        log.clear()
+        await ctx.present(raw=True)
+        ctx_ok = log == ["wait_done", "start_write"]
+        return est1 > 0 and ov_seen and restored and order_ok, late_ok, ctx_ok
+
+    ok_basic, ok_late, ok_ctx = asyncio.run(run_async_checks())
+    check(ok_basic, "step5b: Output.present_async awaits wait_done before start_write and restores overlays immediately")
+    check(ok_late, "step5b: Output.present_async catches late rail drop during wait_done and scales before start_write")
+    check(ok_ctx, "step5b: Ctx.present(raw=True) routes through Output.present_async with DMA overlap")
+
+    # blank() and emergency_fit() (outside present) use sync write()
+    power.set_rail("main", "pc")
+    out.led_ma = 2000.0
+    for i in range(len(out.nb)):
+        out.nb[i] = 100
+    log.clear()
+    power.drop()
+    check(log == ["sync_write"] and out.led_ma <= power.led_budget_ma(),
+          "step5b: emergency_fit outside present uses sync write() (%r, %.1f mA)" % (log, out.led_ma))
+    log.clear()
+    out.blank()
+    check(log == ["sync_write"] and not any(out.nb), "step5b: Output.blank() clears buffer and uses sync write()")
+
+    # 4. get_np() MicroPython selection & fallback to RMT NeoPixel
+    class FakeRMT:
+        def __init__(self, pin, n):
+            self.pin = pin
+            self.n = n
+            self.buf = bytearray(n * 3)
+
+    orig_mp = lumitron_run.IS_MICROPYTHON
+    orig_np_cache = lumitron_run._NP
+    had_m = hasattr(lumitron_run, "machine")
+    orig_m = getattr(lumitron_run, "machine", None)
+    had_neo = hasattr(lumitron_run, "neopixel")
+    orig_neo = getattr(lumitron_run, "neopixel", None)
+    orig_stdout = sys.stdout
+    try:
+        lumitron_run.IS_MICROPYTHON = True
+        lumitron_run.machine = types.SimpleNamespace(I2S=FakeI2S, Pin=FakePin)
+        lumitron_run.neopixel = types.SimpleNamespace(NeoPixel=FakeRMT)
+
+        # 4a. Default: picks I2SNeoPixel
+        FakeI2S.fail = False
+        lumitron_run._NP = None
+        buf_out = io.StringIO()
+        sys.stdout = buf_out
+        got_i2s = lumitron_run.get_np(cfg, "t")
+        sys.stdout = orig_stdout
+        check(isinstance(got_i2s, lumitron_run.I2SNeoPixel) and "LED driver: i2s" in buf_out.getvalue(),
+              "step5b: get_np selects I2SNeoPixel on MicroPython by default")
+        got_i2s.deinit()
+
+        # 4b. I2S init raises -> prints warning and falls back to RMT NeoPixel
+        FakeI2S.fail = True
+        lumitron_run._NP = None
+        buf_out = io.StringIO()
+        sys.stdout = buf_out
+        got_fb = lumitron_run.get_np(cfg, "t")
+        sys.stdout = orig_stdout
+        check(isinstance(got_fb, FakeRMT) and got_fb.n == cfg["num_leds"]
+              and "falling back to RMT" in buf_out.getvalue(),
+              "step5b: get_np falls back to RMT NeoPixel when I2S init raises")
+
+        # 4c. cfg["i2s"] = False -> skips I2S and uses RMT directly
+        FakeI2S.fail = False
+        lumitron_run._NP = None
+        cfg_noi2s = dict(cfg, i2s=False)
+        got_opt = lumitron_run.get_np(cfg_noi2s, "t")
+        check(isinstance(got_opt, FakeRMT), "step5b: get_np respects cfg['i2s']=False and uses RMT")
+    finally:
+        FakeI2S.fail = False
+        lumitron_run.IS_MICROPYTHON = orig_mp
+        lumitron_run._NP = orig_np_cache
+        if had_m:
+            lumitron_run.machine = orig_m
+        elif hasattr(lumitron_run, "machine"):
+            delattr(lumitron_run, "machine")
+        if had_neo:
+            lumitron_run.neopixel = orig_neo
+        elif hasattr(lumitron_run, "neopixel"):
+            delattr(lumitron_run, "neopixel")
+        sys.stdout = orig_stdout
+
+
 if __name__ == "__main__":
     check_frame_stats()
     check_out_primitives()
     check_step3_pacing_and_events()
     check_step4_scene_optimizations()
+    check_step5a_diag_and_heap()
+    check_step5b_i2s_and_async_out()
     check_status_led()
     check_config_validation()
     check_config_fallback()

@@ -82,7 +82,7 @@ class ProtocolFixtureTests(unittest.TestCase):
         self.assertIsInstance(tcp["scenes"].get("scenes"), list)
         self.assertIsInstance(tcp["check_config_invalid"].get("error"), str)
         # lumitron.py keeps these `diag` keys and describe_boot reads the boot.* ones
-        for key in ("boot", "temp_c", "max_c", "up_s"):
+        for key in ("boot", "temp_c", "max_c", "up_s", "driver", "perf"):
             self.assertIn(key, udp["diag"], key)
         for key in ("cause", "why", "prev_up_s", "prev_temp_c", "prev_max_c", "prev_scene"):
             self.assertIn(key, udp["diag"]["boot"], key)

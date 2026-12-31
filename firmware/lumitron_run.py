@@ -346,6 +346,7 @@ class Ctx:
         self._fps_n = 0
         self._rep_t = self._frame_start
         self._perf = FrameStats()
+        self._last_perf = None
         self._cpu = self._perf.cpu  # sum us, frames, max us (scene work, excluding write/sleep)
         self._cpu_t0 = ticks_us()
 
@@ -399,7 +400,7 @@ class Ctx:
                 % (self.status_text, self.fps, int(out.est_ma), out.power.rail, out.acl, out.kernel)
             )
         t_out = ticks_us()
-        out.present(raw)
+        await out.present_async(raw)
         out_us = ticks_diff(ticks_us(), t_out)
         self.frame_no += 1
         if self._on_first_frame is not None:
@@ -470,7 +471,9 @@ class Ctx:
             self._cpu_t0 = ticks_us()
 
     def perf_snapshot(self):
-        return self._perf.snapshot(self.fps)
+        if self._perf.ft_n >= 5 or self._last_perf is None:
+            return self._perf.snapshot(self.fps)
+        return self._last_perf
 
     def _stats(self, cpu_us, out_us=0, step_ms=0):
         now = ticks_ms()
@@ -497,7 +500,231 @@ class Ctx:
                    int(out.est_ma), out.power.rail, out.acl, out.acl_trips, out.kernel, gc.mem_free())
             )
             self._rep_t = now
+            self._last_perf = p.snapshot(self.fps)
             p.reset()
+
+
+# =============================================================================
+# Non-blocking I2S DMA WS2812 driver (ESP32-S3)
+# =============================================================================
+_I2S_LEAD = 48
+_I2S_TRAIL = 128
+_I2S_LUT = None
+_I2S_ENC = None
+
+
+def _i2s_pins(cfg):
+    used = {0, 19, 20, cfg["pin"]}
+    st = cfg.get("status_led")
+    if isinstance(st, dict) and st.get("pin") is not None:
+        used.add(st["pin"])
+    pw = cfg.get("power")
+    if isinstance(pw, dict) and pw.get("sense_pin") is not None:
+        used.add(pw["sense_pin"])
+    out = []
+    for p in (15, 16, 17, 18, 14, 13, 12, 11, 10, 9, 8, 7):
+        if p not in used:
+            out.append(p)
+            if len(out) == 2:
+                return out[0], out[1]
+    raise RuntimeError("no spare GPIO pins for I2S SCK/WS")
+
+
+def _build_i2s_lut():
+    pair = (0x88, 0x8C, 0xC8, 0xCC)
+    lut = array("I", [0] * 256)
+    for v in range(256):
+        lut[v] = (
+            (pair[(v >> 6) & 3] << 24)
+            | (pair[(v >> 4) & 3] << 16)
+            | (pair[(v >> 2) & 3] << 8)
+            | pair[v & 3]
+        )
+    return lut
+
+
+def _i2s_enc_py(src, dst, lut, n):
+    for i in range(n):
+        dst[i + 48] = lut[src[i]]
+
+
+def _build_i2s_enc():
+    if not IS_MICROPYTHON:
+        return _i2s_enc_py
+    try:
+        import micropython
+
+        @micropython.viper
+        def _enc_viper(src_o, dst_o, lut_o, n: int):
+            src = ptr8(src_o)   # noqa: F821
+            dst = ptr32(dst_o)  # noqa: F821
+            lut = ptr32(lut_o)  # noqa: F821
+            i = 0
+            while i < n:
+                dst[i + 48] = lut[int(src[i])]
+                i += 1
+
+        lut = _I2S_LUT or _build_i2s_lut()
+        ts = bytearray((0xA5, 0x00, 0xFF, 0x0A))
+        dv = array("I", [0] * 56)
+        dp = array("I", [0] * 56)
+        _enc_viper(ts, dv, lut, 4)
+        _i2s_enc_py(ts, dp, lut, 4)
+        if dv != dp:
+            raise ValueError("self-test mismatch")
+        return _enc_viper
+    except Exception as e:
+        print("[lumitron_run] viper i2s enc unavailable (%s); using Python" % e)
+        return _i2s_enc_py
+
+
+class I2SNeoPixel:
+    ORDER = (1, 0, 2, 3)
+    driver = "i2s"
+
+    def __init__(self, cfg, i2s_cls=None, pin_cls=None):
+        global _I2S_LUT, _I2S_ENC
+        n = cfg["num_leds"]
+        nbytes = n * 3
+        self.n = n
+        self.bpp = 3
+        self.buf = bytearray(nbytes)
+        self.pin_sd = cfg["pin"]
+        self.pin_sck, self.pin_ws = _i2s_pins(cfg)
+        words = _I2S_LEAD + nbytes + (nbytes & 1) + _I2S_TRAIL
+        self._dma = array("I", [0] * words)
+        self._mv = memoryview(self._dma)
+        self.ibuf = max(4096, ((words * 4 + 3071) // 2048) * 2048)
+        if _I2S_LUT is None:
+            _I2S_LUT = _build_i2s_lut()
+        if _I2S_ENC is None:
+            _I2S_ENC = _build_i2s_enc()
+        self._lut = _I2S_LUT
+        self._enc = _I2S_ENC
+        self._busy = False
+        self._wire_ms = (words * 4 + 367) // 368 + 2
+        self._tx_t0 = None
+        self._flag = asyncio.ThreadSafeFlag() if hasattr(asyncio, "ThreadSafeFlag") else None
+        i2s_cls = machine.I2S if i2s_cls is None else i2s_cls
+        pin_cls = machine.Pin if pin_cls is None else pin_cls
+        self._i2s = i2s_cls(
+            0,
+            sck=pin_cls(self.pin_sck),
+            ws=pin_cls(self.pin_ws),
+            sd=pin_cls(self.pin_sd),
+            mode=i2s_cls.TX,
+            bits=32,
+            format=i2s_cls.STEREO,
+            rate=46000,
+            ibuf=self.ibuf,
+        )
+        try:
+            self._i2s.irq(self._on_done)
+        except Exception:
+            self._i2s.deinit()
+            raise
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, i):
+        o = i * 3
+        b = self.buf
+        return (b[o + 1], b[o], b[o + 2])
+
+    def __setitem__(self, i, rgb):
+        o = i * 3
+        b = self.buf
+        b[o] = rgb[1]
+        b[o + 1] = rgb[0]
+        b[o + 2] = rgb[2]
+
+    def fill(self, rgb):
+        g, r, b = rgb[1], rgb[0], rgb[2]
+        buf = self.buf
+        for o in range(0, len(buf), 3):
+            buf[o] = g
+            buf[o + 1] = r
+            buf[o + 2] = b
+
+    def _on_done(self, _i2s):
+        self._busy = False
+        fl = self._flag
+        if fl is not None:
+            fl.set()
+
+    def wait_done_sync(self):
+        if not self._busy:
+            return
+        t0 = ticks_ms()
+        has_us = hasattr(time, "sleep_us")
+        while self._busy and ticks_diff(ticks_ms(), t0) < 100:
+            if has_us:
+                time.sleep_us(200)
+            else:
+                time.sleep(0.0002)
+        self._busy = False
+
+    async def wait_done(self):
+        if not self._busy:
+            return
+        t0 = ticks_ms()
+        fl = self._flag
+        has_wfm = hasattr(asyncio, "wait_for_ms")
+        while self._busy and ticks_diff(ticks_ms(), t0) < 100:
+            if fl is not None:
+                try:
+                    if has_wfm:
+                        await asyncio.wait_for_ms(fl.wait(), 40)
+                    else:
+                        await asyncio.wait_for(fl.wait(), 0.04)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await sleep_ms(1)
+        self._busy = False
+
+    def start_write(self):
+        self._enc(self.buf, self._dma, self._lut, len(self.buf))
+        fl = self._flag
+        if fl is not None and hasattr(fl, "clear"):
+            fl.clear()
+        self._busy = True
+        try:
+            self._i2s.write(self._mv)
+            self._tx_t0 = ticks_ms()
+        except Exception:
+            self._busy = False
+            raise
+
+    async def drain(self):
+        """Wait until the wire is idle (before SPI flash writes that pause DMA/IRQs)."""
+        await self.wait_done()
+        if self._tx_t0 is not None:
+            rem = self._wire_ms - ticks_diff(ticks_ms(), self._tx_t0)
+            if 0 < rem <= self._wire_ms:
+                await sleep_ms(rem)
+
+    def drain_sync(self):
+        self.wait_done_sync()
+        if self._tx_t0 is not None:
+            rem = self._wire_ms - ticks_diff(ticks_ms(), self._tx_t0)
+            if 0 < rem <= self._wire_ms:
+                if hasattr(time, "sleep_ms"):
+                    time.sleep_ms(rem)
+                else:
+                    time.sleep(rem / 1000.0)
+
+    def write(self):
+        self.wait_done_sync()
+        self.start_write()
+        self.wait_done_sync()
+
+    def deinit(self):
+        self.wait_done_sync()
+        if self._i2s is not None:
+            self._i2s.deinit()
+            self._i2s = None
 
 
 # =============================================================================
@@ -519,7 +746,16 @@ def get_np(cfg, title):
     global _NP
     if _NP is None:
         if IS_MICROPYTHON:
-            _NP = neopixel.NeoPixel(machine.Pin(cfg["pin"], machine.Pin.OUT), cfg["num_leds"])
+            if cfg.get("i2s") is not False:
+                try:
+                    np = I2SNeoPixel(cfg)
+                    print("[lumitron_run] LED driver: i2s (SD=GP%d SCK=GP%d WS=GP%d, ibuf=%d)"
+                          % (np.pin_sd, np.pin_sck, np.pin_ws, np.ibuf))
+                    _NP = np
+                except Exception as e:
+                    print("[lumitron_run] I2S LED driver unavailable (%s); falling back to RMT" % e)
+            if _NP is None:
+                _NP = neopixel.NeoPixel(machine.Pin(cfg["pin"], machine.Pin.OUT), cfg["num_leds"])
         else:
             import lumitron_mock
             _NP = lumitron_mock.MockNeoPixel(None, cfg["num_leds"], cfg=cfg, title=title)

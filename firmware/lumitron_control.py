@@ -449,7 +449,8 @@ class Control:
     def cmd_diag(self, req):
         """Why this boot happened and the chip temperature (lumitron_diag). Its own command, not in `state`:
         the state reply has no room left under the UDP limit."""
-        d = getattr(self.coord, "diag", None)
+        c = self.coord
+        d = getattr(c, "diag", None)
         if d is None:
             r = {"boot": None, "temp_c": None, "max_c": None, "up_s": self.uptime_s}
         else:
@@ -459,6 +460,8 @@ class Control:
         from lumitron_coord import exec_heap_largest  # here: lumitron_coord imports this module
         r["heap"] = gc.mem_free() if IS_MICROPYTHON else None
         r["exec_largest"] = exec_heap_largest()
+        r["driver"] = getattr(c.np, "driver", "rmt" if IS_MICROPYTHON else "mock")
+        r["perf"] = c.current_ctx.perf_snapshot() if c.current_ctx is not None else None
         return r
 
     def cmd_reload(self, req):
@@ -547,14 +550,20 @@ class Control:
     async def _put_config(self, reader, extra, n):
         path = self.coord.config_path
         tmp = path + ".tmp"
+        parts = []
+        await self._read_body(reader, extra, n, parts.append)
+        raw = b"".join(parts)
+        parts = None
+        obj = json.loads(raw)
+        err = self.coord.validate_config(obj)  # validate in RAM before touching flash
+        if err:
+            raise ValueError("invalid config: %s" % err)
+        dr = getattr(self.coord.out.np, "drain", None)
+        if dr is not None:
+            await dr()
         try:
             with open(tmp, "wb") as f:
-                await self._read_body(reader, extra, n, f.write)
-            with open(tmp) as f:
-                obj = json.load(f)
-            err = self.coord.validate_config(obj)  # dry run before replacing the live config
-            if err:
-                raise ValueError("invalid config: %s" % err)
+                f.write(raw)
             try:
                 os.rename(tmp, path)  # atomic replace on LittleFS / POSIX
             except OSError:

@@ -802,8 +802,6 @@ class Coordinator:
 
     def write_config_doc(self, obj):
         """Validate, atomically persist `obj` to lumitron.json, and apply live. Raises ValueError on bad config."""
-        if not isinstance(obj, dict):
-            raise ValueError("config must be an object")
         err = self.validate_config(obj)
         if err:
             raise ValueError("invalid config: %s" % err)
@@ -812,6 +810,9 @@ class Coordinator:
             raise ValueError("config too large")
         path = self.config_path
         tmp = path + ".tmp"
+        dr = getattr(self.out.np, "drain_sync", None)
+        if dr is not None:
+            dr()
         try:
             with open(tmp, "wb") as f:
                 f.write(raw)
@@ -1352,16 +1353,25 @@ class Coordinator:
     async def _check_heap(self):
         if not IS_MICROPYTHON:
             return
-        free = gc.mem_free()
-        ex = exec_heap_largest()
-        print("[coord] heap free %d KB, exec largest %s after %d scenes"
-              % (free // 1024, ("%d KB" % (ex // 1024)) if ex is not None else "?", self.plays))
-        low = self.low_heap and free < self.low_heap
-        low_exec = ex is not None and ex < LOW_EXEC_KB * 1024
+        r = 1
+        while True:
+            free = gc.mem_free()
+            ex = exec_heap_largest()
+            low = self.low_heap and free < self.low_heap
+            low_exec = ex is not None and ex < (LOW_EXEC_KB << 10)
+            if r:
+                print("[coord] heap %dK exec %s" % (free >> 10, "?" if ex is None else ex >> 10))
+                if low_exec and not low:
+                    r = 0
+                    gc.collect()
+                    await sleep_ms(100)
+                    continue
+            break
         if low or low_exec:
-            print("[coord] %s low: resetting" % ("heap" if low else "exec heap"))
+            why = "%s %dk" % (("heap", free >> 10) if low else ("exec", ex >> 10))
+            print("[coord] %s low" % why)
             save_resume({"resets": self.resets + 1})
-            self.diag.mark_restart("heap")
+            self.diag.mark_restart(why)
             self.out.blank()
             await sleep_ms(100)  # let the log reach USB before the reset
             self.led.off()       # after the await: the LED task cannot relight it now

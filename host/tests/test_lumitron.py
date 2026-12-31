@@ -221,6 +221,8 @@ class PureHelpers(unittest.TestCase):
                                                                    "temp_c": 41}))
         self.assertIn("restarted to install or roll back an update", describe_boot({"boot": boot("hard", "update")}))
         self.assertIn("restarted itself (low memory)", describe_boot({"boot": boot("hard", "heap")}))
+        self.assertIn("restarted itself (low heap: 540k)", describe_boot({"boot": boot("hard", "heap 540k")}))
+        self.assertIn("restarted itself (low exec heap: 12k)", describe_boot({"boot": boot("hard", "exec 12k")}))
         self.assertIn("restarted itself (mystery)", describe_boot({"boot": boot("hard", "mystery")}))
         self.assertIn("watchdog reset", describe_boot({"boot": boot("wdt")}))
         self.assertIn("reset cause not reported", describe_boot({"boot": boot(None)}))
@@ -284,6 +286,8 @@ class PureHelpers(unittest.TestCase):
         self.assertTrue(unexpected_restart(boot("power", prev_up=300)["boot"]))   # likely brownout
         self.assertTrue(unexpected_restart(boot("wdt")["boot"]))
         self.assertTrue(unexpected_restart(boot("hard", "heap")["boot"]))
+        self.assertTrue(unexpected_restart(boot("hard", "heap 540k")["boot"]))
+        self.assertTrue(unexpected_restart(boot("hard", "exec 12k")["boot"]))
         self.assertTrue(unexpected_restart(boot("hard")["boot"]))
         self.assertFalse(unexpected_restart(boot("power")["boot"]))               # a real power-on
         self.assertFalse(unexpected_restart(boot("hard", "update")["boot"]))
@@ -296,7 +300,9 @@ class PureHelpers(unittest.TestCase):
         self.assertIsNone(record_restart(cache, "d", 2, boot("hard", "update", scene="fire")))       # expected
         record_restart(cache, "d", 3, boot("wdt", scene="aquarium"))
         record_restart(cache, "d", 4, boot("power", prev_up=10))
-        self.assertEqual(restart_tally(cache), {"aquarium": 2, "unknown": 1})
+        record_restart(cache, "d", 5, boot("hard", "heap 540k", scene="fire"))
+        record_restart(cache, "d", 6, boot("hard", "exec 12k", scene="fire"))
+        self.assertEqual(restart_tally(cache), {"aquarium": 2, "fire": 2, "unknown": 1})
         self.assertEqual(cache["restarts"]["log"][0]["version"], "0.5.1")
         for i in range(100):
             record_restart(cache, "d", 100 + i, boot("wdt", scene="fire"))

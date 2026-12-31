@@ -86,7 +86,7 @@ def unexpected_restart(boot: Any) -> bool:
         return False
     why, cause = boot.get("why"), boot.get("cause")
     if isinstance(why, str) and why:
-        return why == "heap" or why.startswith("crash")
+        return why in ("heap", "exec") or why.startswith(("heap ", "exec ", "crash"))
     if cause == "power":
         return _int(boot.get("prev_up_s")) is not None   # RTC memory survived: a brownout, not a power cut
     return cause in ("wdt", "hard", "unknown")
@@ -242,6 +242,10 @@ def describe_boot(diag: dict[str, Any]) -> str:
     prev_up, prev_t, prev_max = (_int(boot.get(k)) for k in ("prev_up_s", "prev_temp_c", "prev_max_c"))
     if isinstance(why, str) and why.startswith("crash "):
         what = f"crashed ({why[6:]})"
+    elif isinstance(why, str) and why.startswith("heap "):
+        what = f"restarted itself (low heap: {why[5:]})"
+    elif isinstance(why, str) and why.startswith("exec "):
+        what = f"restarted itself (low exec heap: {why[5:]})"
     elif isinstance(why, str) and why:
         what = _WHY_TEXT.get(why, f"restarted itself ({why})")
     elif cause == "power":
