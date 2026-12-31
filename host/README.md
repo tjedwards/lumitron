@@ -27,7 +27,7 @@ It combines:
 2. **Integrated Hot-Corner Keep-Awake, Dimming & Dark-Mode HUD**
    - Detects parking your cursor in the configured corner (`4×4 px` for 400ms by default: KWin script on Linux, pointer polling thread `oslayer/windows/hotcorner.py` on Windows).
    - Inhibits sleep / screen blanking while dimming (`kscreen-doctor` on Linux, `oslayer/windows/dimmer.py` on Windows, or DDC/CI when enabled).
-   - **Minimalist dark-mode QML pill** (`30%` live brightness readout, plus elapsed time once parked ≥ 1m, the Lumitron 3×4 dot button, Bluetooth toggle on Linux, `⚙`, and pinned audio output quick-switch pills when configured) lingers for 1.2s when leaving the corner. Click **`⚙`** to view live LG C6 & display status (`resolution · Hz · HDR`), adjust dimming (`Dimmed X% · Normal Y%` slider, with live preview while hovered), control TV volume/mute, set idle blanking (`Off`, `3m`, `5m`, `10m`, `15m`), toggle `Keep awake while parked` / `Screen select hides HUD`, pin or rename audio outputs, or trigger TV standby.
+   - **Minimalist dark-mode QML pill** (`30%` live brightness readout, plus elapsed time once parked ≥ 1m, the Lumitron 3×4 dot button, Bluetooth toggle on Linux, `⚙`, and pinned audio output quick-switch pills when configured) lingers for 1.2s when leaving the corner. Click **`⚙`** to view live LG C6 & display status (`resolution · Hz · HDR`), click the display/TV **`⚙`** icon to configure the display backend (`Auto`, `LG webOS`, `DDC/CI`, `None`), pair with an LG webOS TV or adjust TV power options, adjust dimming (`Dimmed X% · Normal Y%` slider, with live preview while hovered), control TV volume/mute, set idle blanking (`Off`, `3m`, `5m`, `10m`, `15m`), toggle `Keep awake while parked` / `Screen select hides HUD`, move or turn off the `Hot corner`, pin or rename audio outputs, or trigger TV standby.
    - **Left-click the corner edge while parked:** Puts the LG C6 into full standby while keeping the PC awake, then automatically wakes the TV via WoL when you leave the corner.
 
 3. **Agent Presence API & Smart Alerts**
@@ -276,7 +276,6 @@ separate `Lumitron.exe --ui-host manager` process.
   - **Orientation**: `Invert X` and `Invert Y` toggles, with live `T / B / L / R` marker preview on the panel (hover or pin **Preview**).
   - **Status LED**: `LED level` slider, colors for solid base states (`Error`, `PC connected`, `Standalone OK`), and colors + flash counts (`1×..9×`) for intermittent alerts (`No Wi-Fi`, `No valid time`, `USB power`, `Booting`).
   - **When the PC is locked or idle**: `Do nothing` / `dim` (with `Dim to` slider) / `blank`.
-  - **Hot corner**: `Top-left` / `Top-right` / `Bottom-left` / `Bottom-right` / `None` (saved to `config.toml`).
   - **Updates**: `PC app` (check, `Update now` / `At next start` on Windows or `uv tool install` / instructions on Linux, `Check for PC app updates` toggle) and `Panel` (check, `Update now`, `Stable` / `Beta` channel).
   - **Panel health**: live chip temperature (`°C`, Normal / Warm / Hot, hottest since start), unexpected restarts (`1h`, `8h`, `24h`), and 24 h charts for chip temperature, free memory, and largest free code-memory block.
   - **Panel setup**: **Set up panel over USB…** opens the USB setup wizard (Wi-Fi, timezone, hardware/power preset, blank-board install, pairing, and firmware rollback).

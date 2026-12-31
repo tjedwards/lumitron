@@ -11,9 +11,34 @@ Window {
     property int daemonPort: parsePortArg(Qt.application.arguments, 49152)
     // Set as an initial property by the tray app's in-process HUD (ui/inproc_hud.py); else from argv.
     property string corner: parseCornerArg(Qt.application.arguments)
+    property string cornerChoice: corner
     readonly property bool cornerTop: corner.indexOf("top") === 0
     readonly property bool cornerRight: corner.indexOf("right") > 0
     property bool expanded: false
+    property bool displayConfigOpen: false
+    property bool dispLoading: false
+    property bool dispSaving: false
+    property bool dispPairing: false
+    property string dispError: ""
+    property string dispInfo: ""
+    property bool dispTvPaired: false
+    property var dispDdcMonitors: []
+    property string dispBackend: "auto"
+    property string dispDdcMonitor: ""
+    property string dispDdcProfile: ""
+    property string dispDdcBrightness: "auto"
+    property string dispTvIp: ""
+    property string dispTvMac: ""
+    property string dispTvInput: ""
+    property bool dispTvSsl: true
+    property string dispTvWol: "255.255.255.255"
+    property bool dispWakeBoot: true
+    property bool dispSwitchInput: true
+    property bool dispInputAware: true
+    property bool dispOffSuspend: true
+    property bool dispOffShutdown: true
+    property bool dispBlankLock: true
+    property bool dispWakePointer: true
     property bool hovered: false
     property int dimPercent: 30
     property int idleSeconds: 300
@@ -190,20 +215,156 @@ Window {
     }
 
     function httpPost(path, payload, callback) {
+        httpJson("POST", path, payload, callback);
+    }
+
+    function httpJson(method, path, payload, callback) {
         try {
             var xhr = new XMLHttpRequest();
-            xhr.open("POST", "http://127.0.0.1:" + win.daemonPort + path);
-            xhr.setRequestHeader("Content-Type", "application/json");
+            xhr.open(method, "http://127.0.0.1:" + win.daemonPort + path);
             xhr.setRequestHeader("X-Lumitron", "hud");
             xhr.onreadystatechange = function() {
                 if (xhr.readyState === XMLHttpRequest.DONE && callback) {
                     callback(xhr.status, xhr.responseText);
                 }
             };
-            xhr.send(JSON.stringify(payload));
+            if (payload === null || payload === undefined) {
+                xhr.send();
+            } else {
+                xhr.setRequestHeader("Content-Type", "application/json");
+                xhr.send(JSON.stringify(payload));
+            }
         } catch (e) {
             console.warn("LG_C6_HUD:", e);
             if (callback) callback(0, "");
+        }
+    }
+
+    function applyDisplayConfig(body) {
+        if (!body || typeof body !== "object") return;
+        win.dispTvPaired = body.tv_paired === true;
+        win.dispDdcMonitors = Array.isArray(body.ddc_monitors) ? body.ddc_monitors : [];
+        var d = body.display || {};
+        win.dispBackend = String(d.backend || "auto");
+        win.dispDdcMonitor = String(d.monitor || "");
+        win.dispDdcProfile = String(d.profile || "");
+        win.dispDdcBrightness = String(d.ddc_brightness || "auto");
+        var t = body.tv || {};
+        win.dispTvIp = String(t.ip || "");
+        win.dispTvMac = String(t.mac || "");
+        win.dispTvInput = String(t.pc_input || "");
+        win.dispTvSsl = t.use_ssl !== false;
+        win.dispTvWol = String(t.wol_broadcast || "255.255.255.255");
+        var p = body.power || {};
+        win.dispWakeBoot = p.wake_on_boot !== false;
+        win.dispSwitchInput = p.switch_input_on_wake !== false;
+        win.dispInputAware = p.input_aware !== false;
+        win.dispOffSuspend = p.power_off_on_suspend !== false;
+        win.dispOffShutdown = p.power_off_on_shutdown !== false;
+        win.dispBlankLock = p.screen_off_on_lock !== false;
+        win.dispWakePointer = p.wake_on_pointer_when_off !== false;
+    }
+
+    function toggleDisplayConfig() {
+        if (win.displayConfigOpen) {
+            win.displayConfigOpen = false;
+            return;
+        }
+        win.displayConfigOpen = true;
+        win.dispError = "";
+        win.dispInfo = "";
+        win.dispLoading = true;
+        httpJson("GET", "/lumitron/display", null, function(status, text) {
+            win.dispLoading = false;
+            if (status !== 200) {
+                win.dispError = "Could not load display settings.";
+                return;
+            }
+            try {
+                win.applyDisplayConfig(JSON.parse(text));
+            } catch (e) {
+                win.dispError = "Could not parse display settings.";
+            }
+        });
+    }
+
+    function saveDisplayConfig() {
+        win.dispSaving = true;
+        win.dispError = "";
+        win.dispInfo = "";
+        httpJson("PUT", "/lumitron/display", {
+            display: {
+                backend: win.dispBackend,
+                monitor: win.dispDdcMonitor.trim(),
+                profile: win.dispDdcProfile.trim(),
+                ddc_brightness: win.dispDdcBrightness
+            },
+            tv: {
+                ip: win.dispTvIp.trim(),
+                mac: win.dispTvMac.trim(),
+                pc_input: win.dispTvInput.trim(),
+                use_ssl: win.dispTvSsl,
+                wol_broadcast: win.dispTvWol.trim() || "255.255.255.255"
+            },
+            power: {
+                wake_on_boot: win.dispWakeBoot,
+                switch_input_on_wake: win.dispSwitchInput,
+                input_aware: win.dispInputAware,
+                power_off_on_suspend: win.dispOffSuspend,
+                power_off_on_shutdown: win.dispOffShutdown,
+                screen_off_on_lock: win.dispBlankLock,
+                wake_on_pointer_when_off: win.dispWakePointer
+            }
+        }, function(status, text) {
+            win.dispSaving = false;
+            var body = null;
+            try { body = text ? JSON.parse(text) : null; } catch (e) {}
+            if (status !== 200 || !body) {
+                win.dispError = (body && body.error) ? String(body.error) : "Could not save settings.";
+                return;
+            }
+            win.applyDisplayConfig(body);
+            win.dispInfo = "Saved.";
+            win.loadStatus();
+        });
+    }
+
+    function pairDisplayTv() {
+        if (win.dispTvIp.trim() === "") {
+            win.dispError = "Enter the TV IP address first.";
+            return;
+        }
+        win.dispPairing = true;
+        win.dispError = "";
+        win.dispInfo = "Accept the pairing prompt on your TV with the remote…";
+        httpJson("POST", "/lumitron/display/pair", {
+            ip: win.dispTvIp.trim(),
+            mac: win.dispTvMac.trim(),
+            use_ssl: win.dispTvSsl
+        }, function(status, text) {
+            win.dispPairing = false;
+            var body = null;
+            try { body = text ? JSON.parse(text) : null; } catch (e) {}
+            if (status !== 200 || !body) {
+                win.dispInfo = "";
+                win.dispError = (body && body.error) ? String(body.error) : "TV pairing failed.";
+                return;
+            }
+            win.applyDisplayConfig(body);
+            var label = body.model ? ("Paired with " + body.model) : "Paired with TV";
+            win.dispInfo = body.pc_input ? (label + " (" + body.pc_input + ").") : (label + ".");
+            win.loadStatus();
+        });
+    }
+
+    function setCornerPosition(choice) {
+        win.cornerChoice = choice;
+        if (choice !== "none") {
+            win.corner = choice;
+        }
+        win.applyConfig({ "corner": choice });
+        if (choice === "none") {
+            win.setExpanded(false);
         }
     }
 
@@ -481,6 +642,7 @@ Window {
                     if (data.idle_screen_off_s !== undefined) win.idleSeconds = data.idle_screen_off_s;
                     if (data.screen_dismiss_hud !== undefined) win.screenDismissHud = !!data.screen_dismiss_hud;
                     if (data.keep_awake !== undefined) win.keepAwake = !!data.keep_awake;
+                    if (typeof data.corner === "string" && data.corner.length > 0) win.cornerChoice = data.corner;
                     win.syncReady = true;
                 } catch (e) {}
             }
@@ -585,6 +747,7 @@ Window {
             loadStatus();
         } else {
             win.editingSinkName = "";
+            win.displayConfigOpen = false;
         }
         updateHold();
     }
@@ -1126,6 +1289,32 @@ Window {
                                 font.pixelSize: 10
                                 font.weight: Font.Medium
                             }
+
+                            Rectangle {
+                                width: 20
+                                height: 20
+                                radius: 5
+                                color: win.displayConfigOpen ? "#3338BDF8" : (tvCfgArea.containsMouse ? "#22FFFFFF" : "transparent")
+                                border.color: win.displayConfigOpen ? "#8038BDF8" : "transparent"
+                                border.width: 1
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "⚙"
+                                    color: win.displayConfigOpen ? "#7DD3FC" : (tvCfgArea.containsMouse ? "#E5E7EB" : "#9CA3AF")
+                                    font.pixelSize: 11
+                                }
+
+                                MouseArea {
+                                    id: tvCfgArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: win.toggleDisplayConfig()
+                                }
+
+                                HudTip { target: tvCfgArea.parent; below: win.cornerTop; shown: tvCfgArea.containsMouse; text: "Monitor / TV settings" }
+                            }
                         }
 
                         RowLayout {
@@ -1146,6 +1335,420 @@ Window {
                             color: "#D1D5DB"
                             font.pixelSize: 10
                             Layout.fillWidth: true
+                        }
+                    }
+                }
+
+                // --- Unobtrusive Display Row (non-TV setups: standard monitor or DDC/CI) ---
+                RowLayout {
+                    visible: !win.hasTvBackend
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Text {
+                        text: win.displaySummary.length > 0
+                            ? win.displaySummary
+                            : (win.displayBackend === "ddcci" ? "DDC/CI monitor" : "Display")
+                        color: "#9CA3AF"
+                        font.pixelSize: 10
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+
+                    Rectangle {
+                        width: 20
+                        height: 20
+                        radius: 5
+                        color: win.displayConfigOpen ? "#3338BDF8" : (monCfgArea.containsMouse ? "#22FFFFFF" : "transparent")
+                        border.color: win.displayConfigOpen ? "#8038BDF8" : "transparent"
+                        border.width: 1
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "⚙"
+                            color: win.displayConfigOpen ? "#7DD3FC" : (monCfgArea.containsMouse ? "#E5E7EB" : "#6B7280")
+                            font.pixelSize: 11
+                        }
+
+                        MouseArea {
+                            id: monCfgArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: win.toggleDisplayConfig()
+                        }
+
+                        HudTip { target: monCfgArea.parent; below: win.cornerTop; shown: monCfgArea.containsMouse; text: "Monitor / TV settings" }
+                    }
+                }
+
+                // --- Inline Monitor / TV Configuration Panel ---
+                Rectangle {
+                    visible: win.displayConfigOpen
+                    Layout.fillWidth: true
+                    implicitHeight: dispCfgCol.implicitHeight + 16
+                    radius: 9
+                    color: "#1C000000"
+                    border.color: "#26FFFFFF"
+                    border.width: 1
+
+                    ColumnLayout {
+                        id: dispCfgCol
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        spacing: 7
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Text {
+                                text: "Monitor / TV"
+                                color: "#F3F4F6"
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                                Layout.fillWidth: true
+                            }
+                            Text {
+                                text: "✕"
+                                color: dispCloseMa.containsMouse ? "#F3F4F6" : "#6B7280"
+                                font.pixelSize: 11
+                                MouseArea {
+                                    id: dispCloseMa
+                                    anchors.fill: parent
+                                    anchors.margins: -4
+                                    hoverEnabled: true
+                                    enabled: !win.dispPairing
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: win.displayConfigOpen = false
+                                }
+                            }
+                        }
+
+                        // Backend picker
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Repeater {
+                                model: [
+                                    { label: "Auto", val: "auto" },
+                                    { label: "LG webOS", val: "lg_webos" },
+                                    { label: "DDC/CI", val: "ddcci" },
+                                    { label: "None", val: "none" }
+                                ]
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    height: 21
+                                    radius: 5
+                                    color: win.dispBackend === modelData.val ? "#3338BDF8" : (bkMa.containsMouse ? "#1FFFFFFF" : "#10FFFFFF")
+                                    border.color: win.dispBackend === modelData.val ? "#8038BDF8" : "#1AFFFFFF"
+                                    border.width: 1
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: modelData.label
+                                        color: win.dispBackend === modelData.val ? "#7DD3FC" : "#D1D5DB"
+                                        font.pixelSize: 10
+                                        font.weight: Font.Medium
+                                    }
+                                    MouseArea {
+                                        id: bkMa
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        enabled: !win.dispLoading && !win.dispSaving && !win.dispPairing
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: { win.dispBackend = modelData.val; win.dispInfo = ""; }
+                                    }
+                                }
+                            }
+                        }
+
+                        // LG webOS TV fields
+                        ColumnLayout {
+                            visible: win.dispBackend === "lg_webos" || win.dispBackend === "auto"
+                            Layout.fillWidth: true
+                            spacing: 5
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Text {
+                                    text: win.dispTvIp.trim() === "" ? "No TV IP set" : (win.dispTvPaired ? "TV paired" : "TV not paired")
+                                    color: win.dispTvPaired ? "#6EE7B7" : "#9CA3AF"
+                                    font.pixelSize: 10
+                                    Layout.fillWidth: true
+                                }
+                                Rectangle {
+                                    height: 21
+                                    width: pairLbl.implicitWidth + 14
+                                    radius: 5
+                                    opacity: (!win.dispLoading && !win.dispSaving && !win.dispPairing && win.dispTvIp.trim() !== "") ? 1.0 : 0.45
+                                    color: (!win.dispTvPaired && win.dispTvIp.trim() !== "") ? "#3338BDF8" : (pairMa.containsMouse ? "#22FFFFFF" : "#12FFFFFF")
+                                    border.color: (!win.dispTvPaired && win.dispTvIp.trim() !== "") ? "#8038BDF8" : "#26FFFFFF"
+                                    border.width: 1
+                                    Text {
+                                        id: pairLbl
+                                        anchors.centerIn: parent
+                                        text: win.dispPairing ? "Pairing…" : (win.dispTvPaired ? "Re-pair TV" : "Pair TV")
+                                        color: (!win.dispTvPaired && win.dispTvIp.trim() !== "") ? "#7DD3FC" : "#E5E7EB"
+                                        font.pixelSize: 10
+                                        font.weight: Font.Medium
+                                    }
+                                    MouseArea {
+                                        id: pairMa
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        enabled: !win.dispLoading && !win.dispSaving && !win.dispPairing && win.dispTvIp.trim() !== ""
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: win.pairDisplayTv()
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Text { text: "TV IP"; color: "#9CA3AF"; font.pixelSize: 10; Layout.preferredWidth: 46 }
+                                TextField {
+                                    Layout.fillWidth: true; implicitHeight: 22
+                                    text: win.dispTvIp; placeholderText: "192.168.1.50"; placeholderTextColor: "#6B7280"
+                                    color: "#F3F4F6"; font { pixelSize: 10; family: "monospace" }
+                                    leftPadding: 6; rightPadding: 6; topPadding: 2; bottomPadding: 2
+                                    background: Rectangle { radius: 5; color: parent.activeFocus ? "#30000000" : "#14FFFFFF"; border.color: parent.activeFocus ? "#8038BDF8" : "#24FFFFFF" }
+                                    onTextEdited: { win.dispTvIp = text; win.dispInfo = ""; }
+                                    onActiveFocusChanged: if (activeFocus) win.requestActivate()
+                                }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Text { text: "MAC"; color: "#9CA3AF"; font.pixelSize: 10; Layout.preferredWidth: 46 }
+                                TextField {
+                                    Layout.fillWidth: true; implicitHeight: 22
+                                    text: win.dispTvMac; placeholderText: "AA:BB:CC:DD:EE:FF"; placeholderTextColor: "#6B7280"
+                                    color: "#F3F4F6"; font { pixelSize: 10; family: "monospace" }
+                                    leftPadding: 6; rightPadding: 6; topPadding: 2; bottomPadding: 2
+                                    background: Rectangle { radius: 5; color: parent.activeFocus ? "#30000000" : "#14FFFFFF"; border.color: parent.activeFocus ? "#8038BDF8" : "#24FFFFFF" }
+                                    onTextEdited: { win.dispTvMac = text; win.dispInfo = ""; }
+                                    onActiveFocusChanged: if (activeFocus) win.requestActivate()
+                                }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Text { text: "Input"; color: "#9CA3AF"; font.pixelSize: 10; Layout.preferredWidth: 46 }
+                                TextField {
+                                    Layout.fillWidth: true; implicitHeight: 22
+                                    text: win.dispTvInput; placeholderText: "HDMI_1 (auto on pair)"; placeholderTextColor: "#6B7280"
+                                    color: "#F3F4F6"; font { pixelSize: 10; family: "monospace" }
+                                    leftPadding: 6; rightPadding: 6; topPadding: 2; bottomPadding: 2
+                                    background: Rectangle { radius: 5; color: parent.activeFocus ? "#30000000" : "#14FFFFFF"; border.color: parent.activeFocus ? "#8038BDF8" : "#24FFFFFF" }
+                                    onTextEdited: { win.dispTvInput = text; win.dispInfo = ""; }
+                                    onActiveFocusChanged: if (activeFocus) win.requestActivate()
+                                }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Text { text: "WoL"; color: "#9CA3AF"; font.pixelSize: 10; Layout.preferredWidth: 46 }
+                                TextField {
+                                    Layout.fillWidth: true; implicitHeight: 22
+                                    text: win.dispTvWol; placeholderText: "255.255.255.255"; placeholderTextColor: "#6B7280"
+                                    color: "#F3F4F6"; font { pixelSize: 10; family: "monospace" }
+                                    leftPadding: 6; rightPadding: 6; topPadding: 2; bottomPadding: 2
+                                    background: Rectangle { radius: 5; color: parent.activeFocus ? "#30000000" : "#14FFFFFF"; border.color: parent.activeFocus ? "#8038BDF8" : "#24FFFFFF" }
+                                    onTextEdited: { win.dispTvWol = text; win.dispInfo = ""; }
+                                    onActiveFocusChanged: if (activeFocus) win.requestActivate()
+                                }
+                            }
+
+                            // Compact TV option checkboxes
+                            GridLayout {
+                                visible: win.dispBackend === "lg_webos" || win.dispTvIp.trim() !== ""
+                                Layout.fillWidth: true
+                                Layout.topMargin: 2
+                                columns: 2
+                                columnSpacing: 8
+                                rowSpacing: 4
+                                Repeater {
+                                    model: [
+                                        { label: "Use SSL (3001)", key: "dispTvSsl" },
+                                        { label: "Wake on boot", key: "dispWakeBoot" },
+                                        { label: "Switch input", key: "dispSwitchInput" },
+                                        { label: "PC input only", key: "dispInputAware" },
+                                        { label: "Blank on lock", key: "dispBlankLock" },
+                                        { label: "Off on sleep", key: "dispOffSuspend" },
+                                        { label: "Off on shutdown", key: "dispOffShutdown" },
+                                        { label: "Wake on mouse", key: "dispWakePointer" }
+                                    ]
+                                    delegate: RowLayout {
+                                        required property var modelData
+                                        readonly property bool on: !!win[modelData.key]
+                                        Layout.fillWidth: true
+                                        spacing: 5
+                                        Rectangle {
+                                            width: 14; height: 14; radius: 3
+                                            color: on ? "#3338BDF8" : "#10FFFFFF"
+                                            border.color: on ? "#8038BDF8" : "#30FFFFFF"
+                                            border.width: 1
+                                            Text { anchors.centerIn: parent; visible: on; text: "✓"; color: "#7DD3FC"; font.pixelSize: 9; font.bold: true }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: { win[modelData.key] = !on; win.dispInfo = ""; }
+                                            }
+                                        }
+                                        Text {
+                                            text: modelData.label
+                                            color: "#D1D5DB"
+                                            font.pixelSize: 10
+                                            Layout.fillWidth: true
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: { win[modelData.key] = !on; win.dispInfo = ""; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // DDC/CI monitor fields
+                        ColumnLayout {
+                            visible: win.dispBackend === "ddcci"
+                            Layout.fillWidth: true
+                            spacing: 5
+
+                            Flow {
+                                visible: win.dispDdcMonitors.length > 0
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    model: win.dispDdcMonitors
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        height: 20
+                                        width: dmLbl.implicitWidth + 10
+                                        radius: 5
+                                        color: win.dispDdcMonitor === modelData.selector ? "#3338BDF8" : "#12FFFFFF"
+                                        border.color: win.dispDdcMonitor === modelData.selector ? "#8038BDF8" : "#24FFFFFF"
+                                        border.width: 1
+                                        Text {
+                                            id: dmLbl
+                                            anchors.centerIn: parent
+                                            text: modelData.label
+                                            color: win.dispDdcMonitor === modelData.selector ? "#7DD3FC" : "#D1D5DB"
+                                            font.pixelSize: 10
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: { win.dispDdcMonitor = modelData.selector; win.dispInfo = ""; }
+                                        }
+                                    }
+                                }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Text { text: "Monitor"; color: "#9CA3AF"; font.pixelSize: 10; Layout.preferredWidth: 46 }
+                                TextField {
+                                    Layout.fillWidth: true; implicitHeight: 22
+                                    text: win.dispDdcMonitor; placeholderText: "Blank = auto"; placeholderTextColor: "#6B7280"
+                                    color: "#F3F4F6"; font { pixelSize: 10; family: "monospace" }
+                                    leftPadding: 6; rightPadding: 6; topPadding: 2; bottomPadding: 2
+                                    background: Rectangle { radius: 5; color: parent.activeFocus ? "#30000000" : "#14FFFFFF"; border.color: parent.activeFocus ? "#8038BDF8" : "#24FFFFFF" }
+                                    onTextEdited: { win.dispDdcMonitor = text; win.dispInfo = ""; }
+                                    onActiveFocusChanged: if (activeFocus) win.requestActivate()
+                                }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Text { text: "Profile"; color: "#9CA3AF"; font.pixelSize: 10; Layout.preferredWidth: 46 }
+                                TextField {
+                                    Layout.fillWidth: true; implicitHeight: 22
+                                    text: win.dispDdcProfile; placeholderText: "Blank = match EDID"; placeholderTextColor: "#6B7280"
+                                    color: "#F3F4F6"; font { pixelSize: 10; family: "monospace" }
+                                    leftPadding: 6; rightPadding: 6; topPadding: 2; bottomPadding: 2
+                                    background: Rectangle { radius: 5; color: parent.activeFocus ? "#30000000" : "#14FFFFFF"; border.color: parent.activeFocus ? "#8038BDF8" : "#24FFFFFF" }
+                                    onTextEdited: { win.dispDdcProfile = text; win.dispInfo = ""; }
+                                    onActiveFocusChanged: if (activeFocus) win.requestActivate()
+                                }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Text { text: "DDC"; color: "#9CA3AF"; font.pixelSize: 10; Layout.preferredWidth: 46 }
+                                Repeater {
+                                    model: [
+                                        { label: "Auto", val: "auto" },
+                                        { label: "On", val: "on" },
+                                        { label: "Off", val: "off" }
+                                    ]
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        Layout.fillWidth: true; height: 20; radius: 5
+                                        color: win.dispDdcBrightness === modelData.val ? "#3338BDF8" : "#10FFFFFF"
+                                        border.color: win.dispDdcBrightness === modelData.val ? "#8038BDF8" : "#1AFFFFFF"
+                                        border.width: 1
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: modelData.label
+                                            color: win.dispDdcBrightness === modelData.val ? "#7DD3FC" : "#D1D5DB"
+                                            font.pixelSize: 10
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: { win.dispDdcBrightness = modelData.val; win.dispInfo = ""; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            visible: win.dispError !== ""
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            text: win.dispError; color: "#FCA5A5"; font.pixelSize: 10
+                        }
+                        Text {
+                            visible: win.dispInfo !== ""
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            text: win.dispInfo; color: "#7DD3FC"; font.pixelSize: 10
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Item { Layout.fillWidth: true }
+                            Rectangle {
+                                height: 22; width: 54; radius: 5
+                                color: dispCancelMa.containsMouse ? "#20FFFFFF" : "transparent"
+                                Text { anchors.centerIn: parent; text: "Close"; color: "#9CA3AF"; font.pixelSize: 10 }
+                                MouseArea {
+                                    id: dispCancelMa
+                                    anchors.fill: parent; hoverEnabled: true
+                                    enabled: !win.dispPairing
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: win.displayConfigOpen = false
+                                }
+                            }
+                            Rectangle {
+                                height: 22; width: 58; radius: 5
+                                opacity: (!win.dispLoading && !win.dispSaving && !win.dispPairing) ? 1.0 : 0.45
+                                color: dispSaveMa.containsMouse ? "#4D38BDF8" : "#3338BDF8"
+                                border.color: "#8038BDF8"; border.width: 1
+                                Text { anchors.centerIn: parent; text: win.dispSaving ? "Saving…" : "Save"; color: "#7DD3FC"; font.pixelSize: 10; font.weight: Font.Medium }
+                                MouseArea {
+                                    id: dispSaveMa
+                                    anchors.fill: parent; hoverEnabled: true
+                                    enabled: !win.dispLoading && !win.dispSaving && !win.dispPairing
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: win.saveDisplayConfig()
+                                }
+                            }
                         }
                     }
                 }
@@ -1508,6 +2111,56 @@ Window {
                                 win.screenDismissHud = !win.screenDismissHud;
                                 win.applyConfig({ "screen_dismiss_hud": win.screenDismissHud ? 1 : 0 });
                             }
+                        }
+                    }
+                }
+
+                // --- Hot Corner Position Selector ---
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+
+                    Text {
+                        text: "Hot corner"
+                        color: "#9CA3AF"
+                        font.pixelSize: 11
+                        Layout.preferredWidth: 62
+                    }
+
+                    Repeater {
+                        model: [
+                            { label: "Top-L", val: "top-left", tip: "Top-left corner" },
+                            { label: "Top-R", val: "top-right", tip: "Top-right corner" },
+                            { label: "Bot-L", val: "bottom-left", tip: "Bottom-left corner" },
+                            { label: "Bot-R", val: "bottom-right", tip: "Bottom-right corner" },
+                            { label: "Off", val: "none", tip: "Disable hot corner (re-enable from the tray icon)" }
+                        ]
+                        delegate: Rectangle {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            height: 22
+                            radius: 6
+                            color: win.cornerChoice === modelData.val ? "#3338BDF8" : (cPosArea.containsMouse ? "#1FFFFFFF" : "#12FFFFFF")
+                            border.color: win.cornerChoice === modelData.val ? "#8038BDF8" : "#18FFFFFF"
+                            border.width: 1
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData.label
+                                color: win.cornerChoice === modelData.val ? "#7DD3FC" : "#D1D5DB"
+                                font.pixelSize: 10
+                                font.weight: Font.Medium
+                            }
+
+                            MouseArea {
+                                id: cPosArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: win.setCornerPosition(modelData.val)
+                            }
+
+                            HudTip { target: cPosArea.parent; below: win.cornerTop; shown: cPosArea.containsMouse; text: modelData.tip }
                         }
                     }
                 }

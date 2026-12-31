@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -33,7 +34,12 @@ from .screen import ScreenMirror
 from .telemetry_udp import TelemetrySender
 from .displays import Capability, create_display
 from .displays.ddc_dimmer import wrap_dimmer
-from .displays.lg_webos import WebOSClient, normalize_input_to_app_id, tv_power_going_down
+from .displays.lg_webos import (
+    WebOSClient,
+    normalize_app_id_to_input,
+    normalize_input_to_app_id,
+    tv_power_going_down,
+)
 from .updates import HostUpdateSource, PanelUpdateSource, UpdateNotifier, panel_update_view
 
 logger = logging.getLogger("lumitron_host.daemon")
@@ -67,6 +73,7 @@ _CSRF_ALL_METHODS_PATHS = frozenset({
     "/lumitron/recent", "/lumitron/recent/grab",
     "/lumitron/images/open", "/lumitron/images/save", "/lumitron/images/copy",
     "/lumitron/phone-qr",
+    "/lumitron/display",
 })
 REVEAL_HOLD_S = 3.0
 REVEAL_POLL_TIMEOUT_S = 6.0
@@ -214,9 +221,10 @@ class LGC6Daemon:
         self._popup_hide_task: asyncio.Task[None] | None = None
         self._tv_lock = asyncio.Lock()
         # Display backend ([display] backend); lg_webos sends over the persistent socket below.
+        self._os_display_mgr = self.display_mgr
         self.display = create_display(cfg, transport=self._send_tv_request)
         # DDC/CI monitors: park/restore through the monitor's own brightness; the OS dimmer stays the fallback.
-        self.display_mgr = wrap_dimmer(self.display, self.display_mgr)
+        self.display_mgr = wrap_dimmer(self.display, self._os_display_mgr)
 
         # Persistent WebOS connection & cached state (enables <1ms power_off before Wi-Fi drops on suspend)
         self._tv: WebOSClient | None = None
@@ -1856,6 +1864,7 @@ class LGC6Daemon:
             "/lumitron/scenes": ("GET",), "/lumitron/config": ("GET", "PUT"), "/lumitron/select": ("POST",),
             "/lumitron/dim": ("POST", "DELETE"), "/lumitron/ui": ("POST",), "/lumitron/state": ("GET",),
             "/lumitron/health": ("GET",), "/lumitron/phone-qr": ("GET",),
+            "/lumitron/display": ("GET", "PUT"), "/lumitron/display/pair": ("POST",),
             "/lumitron/settings": ("PUT",), "/lumitron/orientation-preview": ("POST",),
             "/lumitron/overlay/clock": ("PUT",), "/lumitron/overlay/marquee": ("PUT",), "/lumitron/share": ("POST",),
             "/lumitron/update": ("GET", "POST"),
@@ -1882,6 +1891,13 @@ class LGC6Daemon:
                 return 200, b.get_health()
             if path == "/lumitron/phone-qr":  # Settings > Phone remote: local URL + auth QR code
                 return 200, b.get_phone_qr()
+            if path == "/lumitron/display":
+                if method == "GET":
+                    monitors = await asyncio.to_thread(self._list_ddc_monitors)
+                    return 200, self._display_config_view(ddc_monitors=monitors)
+                return await self._update_display_config(data)
+            if path == "/lumitron/display/pair":
+                return await self._pair_tv(data)
             if path == "/lumitron/recent":
                 if method == "GET":
                     return 200, await asyncio.to_thread(self._get_recent_store().list_view, default_save_dir())
@@ -2038,6 +2054,221 @@ class LGC6Daemon:
         except (OSError, asyncio.TimeoutError) as e:
             logger.exception("%s %s failed", method, path)
             return 500, {"error": str(e) or e.__class__.__name__}
+
+    def _list_ddc_monitors(self) -> list[dict[str, str]]:
+        """Read-only EDID list of DDC/CI-capable monitors (no VCP bus traffic)."""
+        try:
+            from .displays.ddcci import enumerate_monitors, selector_for
+
+            found = enumerate_monitors()
+            edids = [m.edid for m in found]
+            return [
+                {
+                    "label": " ".join(p for p in (m.edid.manufacturer, m.edid.model or "(unknown)") if p).strip(),
+                    "connector": m.edid.connector or "",
+                    "selector": selector_for(m.edid, edids),
+                }
+                for m in found
+            ]
+        except Exception as e:  # noqa: BLE001
+            logger.debug("DDC monitor enumeration skipped: %s", e)
+            return []
+
+    def _display_config_view(self, *, ddc_monitors: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        cfg = self.cfg
+        disp = getattr(self, "display", None)
+        out: dict[str, Any] = {
+            "active_backend": disp.name if disp is not None else "none",
+            "tv_connected": bool(getattr(self, "tv_connected", False)),
+            "tv_paired": bool(cfg.client_key_path.exists()),
+            "current_app_id": str(getattr(self, "current_app_id", "") or ""),
+            "display": {
+                "backend": cfg.display.backend,
+                "monitor": cfg.display.monitor,
+                "profile": cfg.display.profile,
+                "ddc_brightness": cfg.display.ddc_brightness,
+            },
+            "tv": {
+                "ip": cfg.tv.ip,
+                "mac": cfg.tv.mac,
+                "pc_input": cfg.tv.pc_input,
+                "use_ssl": bool(cfg.tv.use_ssl),
+                "wol_broadcast": cfg.tv.wol_broadcast,
+            },
+            "power": {
+                "wake_on_boot": bool(cfg.power.wake_on_boot),
+                "switch_input_on_wake": bool(cfg.power.switch_input_on_wake),
+                "power_off_on_suspend": bool(cfg.power.power_off_on_suspend),
+                "power_off_on_shutdown": bool(cfg.power.power_off_on_shutdown),
+                "input_aware": bool(cfg.power.input_aware),
+                "screen_off_on_lock": bool(cfg.power.screen_off_on_lock),
+                "idle_screen_off_s": int(cfg.power.idle_screen_off_s),
+                "wake_on_pointer_when_off": bool(cfg.power.wake_on_pointer_when_off),
+            },
+        }
+        if ddc_monitors is not None:
+            out["ddc_monitors"] = ddc_monitors
+        return out
+
+    async def _reload_display_backend(self) -> None:
+        """Apply updated [display] / [tv] config live: close old backend, re-wrap dimmer, restart webOS loop."""
+        old_display = getattr(self, "display", None)
+        if old_display is not None:
+            close_fn = getattr(old_display, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+        self.display = create_display(self.cfg, transport=self._send_tv_request)
+        base_mgr = getattr(self, "_os_display_mgr", None)
+        if base_mgr is not None:
+            self.display_mgr = wrap_dimmer(self.display, base_mgr)
+
+        task = getattr(self, "_tv_conn_task", None)
+        self._tv_conn_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self.tv_connected = False
+        self.tv_power_on = False
+        stop_ev = getattr(self, "_stop_event", None)
+        stopping = stop_ev is not None and stop_ev.is_set()
+        if self.display.name == "lg_webos" and self.cfg.tv.configured and not stopping:
+            self._tv_conn_task = asyncio.create_task(self._tv_connection_loop())
+
+    async def _update_display_config(self, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """PUT /lumitron/display: validate and save [display], [tv], [power] fields and reload live."""
+        cfg = self.cfg
+        disp_in = data.get("display")
+        tv_in = data.get("tv")
+        power_in = data.get("power")
+        if disp_in is not None and not isinstance(disp_in, dict):
+            return 400, {"error": "display must be an object"}
+        if tv_in is not None and not isinstance(tv_in, dict):
+            return 400, {"error": "tv must be an object"}
+        if power_in is not None and not isinstance(power_in, dict):
+            return 400, {"error": "power must be an object"}
+
+        reload_display = False
+        restart_idle = False
+
+        if isinstance(disp_in, dict):
+            if "backend" in disp_in:
+                b = str(disp_in["backend"]).strip().lower()
+                if b not in ("auto", "lg_webos", "ddcci", "none"):
+                    return 400, {"error": f"unknown display backend {b!r}"}
+                if b != cfg.display.backend:
+                    cfg.display.backend = b
+                    reload_display = True
+            if "monitor" in disp_in:
+                m = str(disp_in["monitor"]).strip()
+                if m != cfg.display.monitor:
+                    cfg.display.monitor = m
+                    reload_display = True
+            if "profile" in disp_in:
+                p = str(disp_in["profile"]).strip()
+                if p != cfg.display.profile:
+                    cfg.display.profile = p
+                    reload_display = True
+            if "ddc_brightness" in disp_in:
+                db = str(disp_in["ddc_brightness"]).strip().lower()
+                if db not in ("auto", "on", "off"):
+                    return 400, {"error": f"ddc_brightness must be auto, on, or off (got {db!r})"}
+                if db != cfg.display.ddc_brightness:
+                    cfg.display.ddc_brightness = db
+                    reload_display = True
+
+        if isinstance(tv_in, dict):
+            for key in ("ip", "mac", "pc_input", "wol_broadcast"):
+                if key in tv_in:
+                    val = str(tv_in[key]).strip()
+                    if key == "wol_broadcast" and not val:
+                        val = "255.255.255.255"
+                    if getattr(cfg.tv, key) != val:
+                        setattr(cfg.tv, key, val)
+                        reload_display = True
+            if "use_ssl" in tv_in:
+                if not isinstance(tv_in["use_ssl"], bool):
+                    return 400, {"error": "tv.use_ssl must be a boolean"}
+                if cfg.tv.use_ssl != tv_in["use_ssl"]:
+                    cfg.tv.use_ssl = tv_in["use_ssl"]
+                    reload_display = True
+
+        if isinstance(power_in, dict):
+            bool_keys = (
+                "wake_on_boot", "switch_input_on_wake", "power_off_on_suspend",
+                "power_off_on_shutdown", "input_aware", "screen_off_on_lock",
+                "wake_on_pointer_when_off",
+            )
+            for key in bool_keys:
+                if key in power_in:
+                    if not isinstance(power_in[key], bool):
+                        return 400, {"error": f"power.{key} must be a boolean"}
+                    setattr(cfg.power, key, power_in[key])
+            if "idle_screen_off_s" in power_in:
+                raw_idle = power_in["idle_screen_off_s"]
+                if isinstance(raw_idle, bool) or not isinstance(raw_idle, (int, float)) or raw_idle < 0:
+                    return 400, {"error": "power.idle_screen_off_s must be a non-negative integer"}
+                new_idle = int(raw_idle)
+                if new_idle != cfg.power.idle_screen_off_s:
+                    cfg.power.idle_screen_off_s = new_idle
+                    restart_idle = True
+
+        cfg.save()
+        if reload_display:
+            await self._reload_display_backend()
+        if restart_idle and getattr(self, "os", None) is not None:
+            await self._restart_idle_monitor()
+        monitors = await asyncio.to_thread(self._list_ddc_monitors)
+        return 200, {"ok": True, **self._display_config_view(ddc_monitors=monitors)}
+
+    async def _pair_tv(self, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """POST /lumitron/display/pair: pair with the LG webOS TV (prompt on TV screen), save key & pc_input."""
+        cfg = self.cfg
+        if "ip" in data and isinstance(data["ip"], str):
+            cfg.tv.ip = data["ip"].strip()
+        if "mac" in data and isinstance(data["mac"], str):
+            cfg.tv.mac = data["mac"].strip()
+        if "use_ssl" in data and isinstance(data["use_ssl"], bool):
+            cfg.tv.use_ssl = data["use_ssl"]
+        if not cfg.tv.configured:
+            return 400, {"error": "Enter the TV's IP address first."}
+
+        model = ""
+        client = WebOSClient(cfg.tv, cfg.client_key_path)
+        try:
+            await client.connect(allow_pairing=True, pairing_timeout_s=60.0)
+            try:
+                info = await client.get_system_info()
+                model = str(info.get("modelName") or "")
+            except Exception:
+                pass
+            try:
+                fg = await client.get_foreground_app()
+                app_id = str(fg.get("appId") or "")
+                if app_id.lower().startswith("com.webos.app.hdmi"):
+                    cfg.tv.pc_input = normalize_app_id_to_input(app_id)
+            except Exception:
+                pass
+        except Exception as e:  # noqa: BLE001
+            return 502, {"error": f"TV pairing failed: {e}"}
+        finally:
+            await client.close()
+
+        if cfg.display.backend == "none":
+            cfg.display.backend = "auto"
+        cfg.save()
+        await self._reload_display_backend()
+        monitors = await asyncio.to_thread(self._list_ddc_monitors)
+        return 200, {
+            "ok": True,
+            "model": model,
+            "pc_input": cfg.tv.pc_input,
+            **self._display_config_view(ddc_monitors=monitors),
+        }
 
     def _get_recent_store(self) -> RecentStore:
         store = getattr(self, "recent_store", None)

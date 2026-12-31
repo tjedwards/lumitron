@@ -147,25 +147,6 @@ ScrollView {
         }
 
         Card {
-            title: "Hot corner"
-            Layout.fillWidth: true
-            SegmentedChoice {
-                Layout.fillWidth: true
-                options: [{ "value": "top-left", "label": "Top-left" }, { "value": "top-right", "label": "Top-right" },
-                          { "value": "bottom-left", "label": "Bottom-left" }, { "value": "bottom-right", "label": "Bottom-right" },
-                          { "value": "none", "label": "None" }]
-                enabled: Store.apiUp && Store.corner !== ""
-                current: Store.corner
-                onPicked: (v) => Store.setCorner(v)
-            }
-            Hint {
-                text: Store.corner === "none"
-                    ? "No hot corner: the screen never dims on its own and the quick controls stay closed. Open Lumitron from its tray icon or the app launcher."
-                    : "Park the pointer in this corner to dim the screen, keep the PC awake and open the quick controls there."
-            }
-        }
-
-        Card {
             id: updatesCard
             title: "Updates"
             Layout.fillWidth: true
