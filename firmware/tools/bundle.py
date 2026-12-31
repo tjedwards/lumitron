@@ -212,7 +212,7 @@ def bundle_size(root=ROOT):
     try:
         for f in BUNDLE_MODULES:
             out = os.path.join(tmp, f[:-3] + ".mpy")
-            subprocess.run(cross + ["-march=xtensawin", "-o", out, os.path.join(root, f)], check=True)
+            subprocess.run(cross + ["-march=xtensawin", "-s", f, "-o", out, os.path.join(root, f)], check=True)
             sizes.append(os.path.getsize(out))
         sizes.append(os.path.getsize(os.path.join(root, MAIN[0])))
     finally:

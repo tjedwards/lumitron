@@ -132,7 +132,7 @@ def build_fw(out_dir):
     for f in bundle.OTA_MODULES:
         name = f[:-3] + ".mpy"
         dst = os.path.join(out_dir, name)
-        subprocess.run(cross + ["-march=xtensawin", "-o", dst, os.path.join(ROOT, "firmware", f)], check=True)
+        subprocess.run(cross + ["-march=xtensawin", "-s", f, "-o", dst, os.path.join(ROOT, "firmware", f)], check=True)
         with open(dst, "rb") as fh:
             files[name] = fh.read()
         check_mpy_header(name, files[name])

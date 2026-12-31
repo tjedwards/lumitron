@@ -82,8 +82,9 @@ def main():
         src = os.path.join(ROOT, f)
         if not f.endswith(".py") or not os.path.exists(src):
             sys.exit("not a .py module: %s" % f)
-        dst = os.path.join(OUT, os.path.basename(f)[:-3] + ".mpy")  # archive/demo_x.py -> demo_x.mpy
-        cmd = cross + ["-march=xtensawin", "-o", dst, src]
+        base = os.path.basename(f)
+        dst = os.path.join(OUT, base[:-3] + ".mpy")  # archive/demo_x.py -> demo_x.mpy
+        cmd = cross + ["-march=xtensawin", "-s", base, "-o", dst, src]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
             sys.exit("mpy-cross failed for %s:\n%s%s" % (f, r.stdout, r.stderr))

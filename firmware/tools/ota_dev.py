@@ -105,7 +105,7 @@ def compile_bundle(crash=None):
                 with open(src, "w") as fh:
                     fh.write(body)
             dst = os.path.join(tmp, f[:-3] + ".mpy")
-            subprocess.run(cross + ["-march=xtensawin", "-o", dst, src], check=True)
+            subprocess.run(cross + ["-march=xtensawin", "-s", f, "-o", dst, src], check=True)
             with open(dst, "rb") as fh:
                 out[f[:-3] + ".mpy"] = fh.read()
     return out
