@@ -286,7 +286,7 @@ wheels = [
 
 [[package]]
 name = "lumitron"
-version = "0.6.1b9"
+version = "0.6.1b10"
 source = { editable = "." }
 dependencies = [
     { name = "dbus-fast", marker = "sys_platform == 'linux'" },
