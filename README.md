@@ -46,6 +46,26 @@ timezone, and pair it with your PC once over USB:
 - **Windows:** the panel appears as a `COM` port (e.g. `COM5`). When a single panel is plugged in it is selected
   automatically; otherwise choose it in the setup dialog or pass `--port COM5`.
 
+## Install on Linux (Arch / CachyOS, KDE Plasma 6)
+
+`uv tool` is the recommended Linux install method: it installs `lumitron` cleanly per-user and supports the
+built-in **Update now** button in Lumitron Manager.
+
+```bash
+# 1. System packages (UI, tray icon, screen mirror, uv)
+sudo pacman -S qt6-declarative kscreen python-gobject python-numpy gst-plugin-pipewire pyside6 uv
+
+# 2. Optional: USB serial access for `lumitron setup` (log out and back in after)
+sudo usermod -aG uucp "$USER"
+
+# 3. Install Lumitron and set up the user service, launcher, icons and lumitron:// handler
+uv tool install "lumitron @ git+https://github.com/tjedwards/lumitron#subdirectory=host"
+lumitron install
+```
+
+- **Upgrading / replacing an older install:** run `uv tool install --force "lumitron @ git+https://github.com/tjedwards/lumitron#subdirectory=host" && lumitron install` (or click **Update now** in Settings). Existing `~/.config/lumitron/config.toml` and panel pairing are preserved, and `lumitron.service` is restarted automatically.
+- **Multiple users on one machine:** on a fresh install (when `config.toml` does not exist yet), `lumitron install` automatically checks whether `127.0.0.1:49152` is already in use and picks the next free `http_port` (e.g. `49153`).
+
 ## Quick start (development)
 
 ```bash

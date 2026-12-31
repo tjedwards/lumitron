@@ -135,7 +135,7 @@ class OverlaySelectAndUiTab(PanelCase):
                 mock.patch.dict("os.environ", {"LUMITRON_UI_HOST": "qml6"}):
             code, body = await self.http("POST", "/lumitron/ui", {"tab": "scenes"})
         self.assertEqual((code, body["action"]), (200, "spawned"))
-        self.assertEqual(calls[1][-3:], ("--", "--tab", "scenes"))
+        self.assertEqual(calls[1][-5:], ("--", "--api", "http://127.0.0.1:49152", "--tab", "scenes"))
 
         code, _ = await self.http("POST", "/lumitron/ui", {"tab": "invalid"})
         self.assertEqual(code, 400)

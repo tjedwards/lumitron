@@ -21,7 +21,7 @@ from .audio_sinks import merge_sinks_with_config
 from .lumitron import LumitronController, LumitronSuspended, Inputs
 from .lumitron_rules import LOCK_IDLE_PRESENCE
 from .lumitron_config import ConfigUnreadable
-from .config import AppConfig, corner_choice
+from .config import AppConfig, CornerConfig, corner_choice
 from . import imagefile as img
 from . import image_ops
 from .recent import RecentStore, clamp_keep, default_save_dir, is_valid_id
@@ -182,6 +182,7 @@ class LGC6Daemon:
             cfg.screen,
             on_select_start=self._on_screen_select_start,
             notify=self._send_desktop_notification,
+            http_port=cfg.corner.http_port,
         )
         self.recent_store = RecentStore(self.os.paths.data_dir, keep=cfg.screen.recent_keep)
         self._ui_focus: dict[str, Any] = {"seq": 0, "tab": None, "scene": None, "toast": None}
@@ -859,6 +860,11 @@ class LGC6Daemon:
         if getattr(self, "lumitron", None) is not None:
             self.lumitron.kick()
 
+    def _http_port(self) -> int:
+        cfg = getattr(self, "cfg", None)
+        corner = getattr(cfg, "corner", None)
+        return int(getattr(corner, "http_port", CornerConfig.http_port))
+
     # --- Corner Park (keep-awake + dim + minimalist dark HUD) ---
 
     async def _show_corner_popup(self) -> None:
@@ -869,11 +875,12 @@ class LGC6Daemon:
             self._popup_hide_task = None
         if self._popup_proc is not None and self._popup_proc.returncode is None:
             return
+        port = self._http_port()
         host = self.popup_host
         if host is not None:
             if not self._popup_inproc:
                 try:
-                    self._popup_inproc = bool(host.show(self.cfg.corner.position, self.cfg.corner.http_port))
+                    self._popup_inproc = bool(host.show(self.cfg.corner.position, port))
                 except Exception as e:  # noqa: BLE001
                     logger.warning("In-process corner HUD failed: %s", e)
             if self._popup_inproc:
@@ -882,7 +889,7 @@ class LGC6Daemon:
             if not ui.window_path("corner").exists():
                 return
             self._popup_proc = await asyncio.create_subprocess_exec(
-                *ui.qml_argv("corner", [f"--corner={self.cfg.corner.position}"]),
+                *ui.qml_argv("corner", [f"--corner={self.cfg.corner.position}", "--port", str(port)]),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
                 **ui.spawn_kwargs(),
@@ -2351,7 +2358,7 @@ class LGC6Daemon:
             elif isinstance(getattr(self, "_ui_focus", None), dict):
                 self._ui_focus["toast"] = None
 
-        extra_args: list[str] = []
+        extra_args: list[str] = ["--api", f"http://127.0.0.1:{self._http_port()}"]
         if tab:
             extra_args += ["--tab", tab]
         if scene:
@@ -2385,7 +2392,7 @@ class LGC6Daemon:
         """No systemd (Windows): one Manager process owned by the daemon; raise it if it is still running."""
         if getattr(self, "_ui_lock", None) is None:
             self._ui_lock = asyncio.Lock()
-        extra_args: list[str] = []
+        extra_args: list[str] = ["--api", f"http://127.0.0.1:{self._http_port()}"]
         if tab:
             extra_args += ["--tab", tab]
         if scene:

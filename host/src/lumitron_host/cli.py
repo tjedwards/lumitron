@@ -27,12 +27,77 @@ from .webos import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+LINUX_ASSETS_DIR = Path(__file__).resolve().parent / "lumitron_assets" / "linux"
 VENV_BIN = PROJECT_ROOT / ".venv" / "bin" / "lumitron"
 LOCAL_BIN = Path.home() / ".local" / "bin" / "lumitron"
 SERVICE_NAME = "lumitron.service"
 LEGACY_SERVICE = "plasma-corner-dim-inhibit.service"
 APPLICATIONS_DIR = Path.home() / ".local" / "share" / "applications"
 LUMITRON_DESKTOP = "lumitron.desktop"
+
+
+def _linux_asset(name: str) -> Path:
+    """Bundled Linux install asset (works in wheel / `uv tool` installs and git checkouts)."""
+    bundled = LINUX_ASSETS_DIR / name
+    return bundled if bundled.is_file() else PROJECT_ROOT / name
+
+
+def _resolve_lumitron_bin() -> Path:
+    """The `lumitron` executable for the running environment (`uv tool`, venv, or git checkout)."""
+    sibling = Path(sys.executable).parent / "lumitron"
+    if sibling.is_file():
+        return sibling
+    return VENV_BIN
+
+
+def _port_available(port: int) -> bool:
+    """True when `127.0.0.1:<port>` is not currently bound by another listener."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def _pick_free_http_port(preferred: int, max_tries: int = 100, is_free=_port_available) -> int:
+    """Return `preferred` if free, else the next free port (e.g. 49153 when another user owns 49152)."""
+    for offset in range(max_tries):
+        port = preferred + offset
+        if port > 65535:
+            break
+        if is_free(port):
+            return port
+    return preferred
+
+
+def _install_local_bin(target: Path, dst: Path = LOCAL_BIN) -> str:
+    """Ensure `~/.local/bin/lumitron` points to `target` without clobbering an identical link."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if dst.exists() and target.exists() and dst.resolve() == target.resolve():
+            return f"Keeping {dst} -> {target}"
+    except OSError:
+        pass
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    dst.symlink_to(target)
+    return f"Linked {dst} -> {target}"
+
+
+def _ensure_install_config(cfg: AppConfig) -> None:
+    """Create config.toml on a fresh install, shifting http_port if the default is already bound."""
+    if cfg.config_path.exists():
+        print(f"Keeping existing config: {cfg.config_path}")
+        return
+    port = getattr(getattr(cfg, "corner", None), "http_port", None)
+    if isinstance(port, int) and not isinstance(port, bool):
+        chosen = _pick_free_http_port(port)
+        if chosen != port:
+            print(f"Port 127.0.0.1:{port} is already in use; using http_port = {chosen}.")
+            cfg.corner.http_port = chosen
+    cfg.save()
+    print(f"Created config: {cfg.config_path}")
 
 
 ICONS_DIR = Path.home() / ".local" / "share" / "icons" / "hicolor"
@@ -327,16 +392,19 @@ def _daemon_lumitron_call(
         return None
 
 
-def _lumitron_ui_direct() -> int:
+def _lumitron_ui_direct(cfg: AppConfig | None = None) -> int:
     """Open the Lumitron Manager without the daemon (same transient unit the daemon would use)."""
+    from .config import CornerConfig
     from .daemon import LUMITRON_UI_QML, LUMITRON_UI_UNIT
 
     if not LUMITRON_UI_QML.exists():
         print(f"The Lumitron Manager window is not installed yet ({LUMITRON_UI_QML}).", file=sys.stderr)
         return 1
+    port = cfg.corner.http_port if cfg is not None else CornerConfig.http_port
+    api_args = ["--api", f"http://127.0.0.1:{port}"]
     if oslayer.current().name != "linux":  # no systemd: a detached window process (pythonw / Lumitron.exe)
         try:
-            subprocess.Popen(ui.qml_argv("manager"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            subprocess.Popen(ui.qml_argv("manager", api_args), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, close_fds=True, **ui.spawn_kwargs())
         except OSError as e:
             print(f"Could not start the Lumitron Manager: {e}", file=sys.stderr)
@@ -345,7 +413,7 @@ def _lumitron_ui_direct() -> int:
     if subprocess.run(["systemctl", "--user", "is-active", "--quiet", LUMITRON_UI_UNIT]).returncode == 0:
         print("The Lumitron Manager is already open (the daemon is not running, so it cannot be raised).")
         return 0
-    r = subprocess.run(ui.systemd_unit_argv(LUMITRON_UI_UNIT, "manager"))
+    r = subprocess.run(ui.systemd_unit_argv(LUMITRON_UI_UNIT, "manager", api_args))
     return 0 if r.returncode == 0 else 1
 
 
@@ -451,7 +519,7 @@ async def _run_lumitron(cfg: AppConfig, args: argparse.Namespace) -> int:
         if rc is not None:
             return rc
         if cmd == "ui":
-            return _lumitron_ui_direct()
+            return _lumitron_ui_direct(cfg)
     if cmd == "config":
         if bf.panel_body is None:
             print(f"Nothing to push ({bf.error or 'lumitron.json is missing or has only a \"pc\" section'}).")
@@ -722,11 +790,7 @@ async def _run_test_corner(cfg: AppConfig) -> int:
 
 def _run_install_windows(cfg: AppConfig, layer: oslayer.OsLayer, start_now: bool) -> int:
     """Source installs on Windows (the packaged app uses its installer): config + start at login."""
-    if not cfg.config_path.exists():
-        cfg.save()
-        print(f"Created config: {cfg.config_path}")
-    else:
-        print(f"Keeping existing config: {cfg.config_path}")
+    _ensure_install_config(cfg)
     try:
         print(layer.autostart().enable(start_now=start_now))
     except OSError as e:
@@ -742,25 +806,17 @@ def _run_install(cfg: AppConfig, start_now: bool = True) -> int:
     if layer.name != "linux":
         print(f"`lumitron install` is not supported on {layer.name}.", file=sys.stderr)
         return 1
-    autostart = layer.autostart(PROJECT_ROOT / SERVICE_NAME)
+    autostart = layer.autostart(_linux_asset(SERVICE_NAME))
 
     # 0. Remove what the pre-rename `lg-c6 install` set up (unit, link, launcher, KWin script)
     for line in migrate_install():
         print(f"Migrated from lg-c6: {line}")
 
-    # 1. Ensure config exists
-    if not cfg.config_path.exists():
-        cfg.save()
-        print(f"Created config: {cfg.config_path}")
-    else:
-        print(f"Keeping existing config: {cfg.config_path}")
+    # 1. Ensure config exists (auto-pick a free http_port on fresh install if 49152 is already taken)
+    _ensure_install_config(cfg)
 
     # 2. Install ~/.local/bin/lumitron symlink
-    LOCAL_BIN.parent.mkdir(parents=True, exist_ok=True)
-    if LOCAL_BIN.is_symlink() or LOCAL_BIN.exists():
-        LOCAL_BIN.unlink()
-    LOCAL_BIN.symlink_to(VENV_BIN)
-    print(f"Linked {LOCAL_BIN} -> {VENV_BIN}")
+    print(_install_local_bin(_resolve_lumitron_bin(), LOCAL_BIN))
 
     # 3. Install systemd user service
     unit_dst = autostart.install_unit()  # Linux-only step (SystemdUserAutostart); enable() reloads + enables
@@ -771,7 +827,7 @@ def _run_install(cfg: AppConfig, start_now: bool = True) -> int:
     print(f"Installed {len(icons)} icon files under {ICONS_DIR}")
 
     # 3b. Lumitron Manager launcher (app menu entry; bind a KDE global shortcut to it)
-    desktop_src = PROJECT_ROOT / LUMITRON_DESKTOP
+    desktop_src = _linux_asset(LUMITRON_DESKTOP)
     if desktop_src.exists():
         desktop_dst = _install_desktop_entry(desktop_src, APPLICATIONS_DIR, LOCAL_BIN)
         print(f"Installed launcher: {desktop_dst}")
@@ -802,7 +858,14 @@ def _run_install(cfg: AppConfig, start_now: bool = True) -> int:
         print(f"Stopping & disabling legacy {LEGACY_SERVICE} (now integrated into {SERVICE_NAME})...")
         subprocess.run(["systemctl", "--user", "disable", "--now", LEGACY_SERVICE], check=False)
 
+    was_active = subprocess.run(
+        ["systemctl", "--user", "is-active", "--quiet", SERVICE_NAME],
+        capture_output=True,
+    ).returncode == 0
     print(autostart.enable(start_now))
+    if start_now and was_active:
+        subprocess.run(["systemctl", "--user", "restart", SERVICE_NAME], check=True)
+        print(f"Restarted {SERVICE_NAME}.")
     return 0
 
 

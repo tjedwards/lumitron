@@ -431,19 +431,49 @@ class DaemonWindowsWiring(unittest.IsolatedAsyncioTestCase):
 
     async def test_manager_is_one_child_process_raised_or_spawned(self):
         d = self.make()
+        d.cfg = SimpleNamespace(corner=SimpleNamespace(http_port=49153))
         d.os = SimpleNamespace(name="windows", activate_window=mock.AsyncMock(return_value=True))
         proc = SimpleNamespace(pid=42, returncode=None, terminate=mock.Mock(), kill=mock.Mock(),
                                wait=mock.AsyncMock(return_value=0))
         with mock.patch("asyncio.create_subprocess_exec", mock.AsyncMock(return_value=proc)) as spawn:
-            code, body = await d._open_lumitron_ui()
+            code, body = await d._open_lumitron_ui(tab="settings", scene="screen")
             self.assertEqual((code, body["action"]), (200, "spawned"))
             code, body = await d._open_lumitron_ui()
             self.assertEqual((code, body["action"]), (200, "activated"))
         spawn.assert_awaited_once()
+        argv = spawn.await_args.args
+        self.assertIn("--api", argv)
+        self.assertEqual(argv[argv.index("--api") + 1], "http://127.0.0.1:49153")
+        self.assertEqual(argv[argv.index("--tab") + 1], "settings")
+        self.assertEqual(argv[argv.index("--scene") + 1], "screen")
         d.os.activate_window.assert_awaited_once_with("Lumitron", pid=42)
         await d._close_lumitron_ui_process()
         proc.terminate.assert_called_once()
         self.assertIsNone(d._ui_proc)
+
+    async def test_manager_linux_systemd_passes_configured_api_port(self):
+        d = self.make()
+        d.cfg = SimpleNamespace(corner=SimpleNamespace(http_port=49153))
+        d.os = SimpleNamespace(name="linux", activate_window=mock.AsyncMock(return_value=True))
+        calls: list[tuple[str, ...]] = []
+
+        async def fake_exec(*argv, **kw):
+            calls.append(argv)
+            # First call is `systemctl --user is-active` (inactive -> rc=3), second is `systemd-run` (rc=0)
+            rc = 3 if argv[0] == "systemctl" else 0
+            return SimpleNamespace(returncode=rc, communicate=mock.AsyncMock(return_value=(b"", b"")))
+
+        with mock.patch("lumitron_host.daemon.asyncio.create_subprocess_exec", fake_exec), \
+                mock.patch.dict(os.environ, {"LUMITRON_UI_HOST": "qml6"}):
+            code, body = await d._open_lumitron_ui(tab="scenes", scene="fire")
+        self.assertEqual((code, body["action"]), (200, "spawned"))
+        self.assertEqual(len(calls), 2)
+        spawn_argv = calls[1]
+        self.assertEqual(spawn_argv[0], "systemd-run")
+        self.assertEqual(
+            spawn_argv[spawn_argv.index("--") + 1:],
+            ("--api", "http://127.0.0.1:49153", "--tab", "scenes", "--scene", "fire"),
+        )
 
     async def test_manager_not_spawned_after_stop_and_kill_waits(self):
         d = self.make()
@@ -486,6 +516,26 @@ class ScreenMirrorGuard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not supported", m.error)
         self.assertEqual(state["state"] if "state" in state else m.state, "off")
 
+    async def test_spawn_overlay_passes_http_port(self):
+        from lumitron_host.config import ScreenConfig
+        from lumitron_host.screen import ScreenMirror
+
+        m = ScreenMirror(ScreenConfig(), http_port=49153)
+        proc = SimpleNamespace(returncode=None, stderr=None, wait=mock.AsyncMock(return_value=0))
+        with mock.patch.object(m, "_ensure_capture_exclusion", mock.AsyncMock()), \
+                mock.patch.object(m, "_suspend_dim", mock.AsyncMock()), \
+                mock.patch("lumitron_host.screen.asyncio.create_subprocess_exec",
+                           mock.AsyncMock(return_value=proc)) as spawn, \
+                mock.patch.dict(os.environ, {"LUMITRON_UI_HOST": "qml6"}):
+            await m._spawn_overlay()
+            if m._overlay_watch is not None:
+                await m._overlay_watch
+        spawn.assert_awaited_once()
+        argv = spawn.await_args.args
+        self.assertEqual(argv[0], "qml6")
+        self.assertTrue(argv[1].endswith("screen_overlay.qml"))
+        self.assertEqual(argv[2:], ("--", "--port", "49153"))
+
 
 class CliInstallWindows(unittest.TestCase):
     def test_install_writes_config_and_enables_autostart(self):
@@ -513,6 +563,29 @@ class CliInstallWindows(unittest.TestCase):
             rc = cli._run_lumitron_via_daemon(mock.Mock(), SimpleNamespace(), "ui")
         self.assertEqual(rc, 0)
         self.assertEqual(order, ["allow", "call"])
+
+    def test_cli_ui_direct_passes_configured_api_port(self):
+        from lumitron_host import cli
+
+        cfg = SimpleNamespace(corner=SimpleNamespace(http_port=49153))
+        seen: list[list[str]] = []
+
+        def fake_run(argv, *a, **kw):
+            seen.append(list(argv))
+            return SimpleNamespace(returncode=3 if argv[0] == "systemctl" else 0)
+
+        with mock.patch.object(cli.oslayer, "current", return_value=SimpleNamespace(name="linux")), \
+                mock.patch.object(cli.subprocess, "run", side_effect=fake_run), \
+                mock.patch.dict(os.environ, {"LUMITRON_UI_HOST": "qml6"}):
+            self.assertEqual(cli._lumitron_ui_direct(cfg), 0)
+        self.assertEqual(seen[1][seen[1].index("--") + 1:], ["--api", "http://127.0.0.1:49153"])
+
+        with mock.patch.object(cli.oslayer, "current", return_value=SimpleNamespace(name="windows")), \
+                mock.patch.object(cli.subprocess, "Popen") as popen, \
+                mock.patch.dict(os.environ, {"LUMITRON_UI_HOST": "pyside"}):
+            self.assertEqual(cli._lumitron_ui_direct(cfg), 0)
+        popen_argv = popen.call_args.args[0]
+        self.assertEqual(popen_argv[-2:], ["--api", "http://127.0.0.1:49153"])
 
 
 if __name__ == "__main__":

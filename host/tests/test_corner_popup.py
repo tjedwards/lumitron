@@ -46,7 +46,7 @@ class StderrDrain(unittest.IsolatedAsyncioTestCase):
             return await real_exec(*CHATTY, **kw)  # same pipes the daemon asks for
 
         d = LGC6Daemon.__new__(LGC6Daemon)  # only the HUD spawn path: no D-Bus, no TV
-        d.cfg = SimpleNamespace(corner=SimpleNamespace(show_popup=True, position="top-right"))
+        d.cfg = SimpleNamespace(corner=SimpleNamespace(show_popup=True, position="top-right", http_port=49153))
         d._popup_hide_task = None
         d._popup_proc = None
         d._popup_stderr_task = None
@@ -57,7 +57,7 @@ class StderrDrain(unittest.IsolatedAsyncioTestCase):
             await d._show_corner_popup()
         self.assertEqual(launched[0][0], "qml6")
         self.assertTrue(launched[0][1].endswith("corner_popup.qml"))
-        self.assertEqual(launched[0][2:], ("--", "--corner=top-right"))
+        self.assertEqual(launched[0][2:], ("--", "--corner=top-right", "--port", "49153"))
         self.assertIsNotNone(d._popup_proc)
         self.assertEqual(await asyncio.wait_for(d._popup_proc.wait(), 10), 0)
         await asyncio.wait_for(d._popup_stderr_task, 5)
@@ -76,6 +76,129 @@ class Launcher(unittest.TestCase):
         self.assertIn("Name=Lumitron", lines)
         self.assertIn("Categories=Utility;", lines)
         self.assertEqual(len(lines), len(src.read_text(encoding="utf-8").splitlines()))
+
+    def test_bundled_linux_assets_match_repo_copies(self) -> None:
+        from lumitron_host import cli
+
+        for name in (cli.SERVICE_NAME, cli.LUMITRON_DESKTOP):
+            bundled = cli.LINUX_ASSETS_DIR / name
+            repo_copy = PROJECT_ROOT / name
+            self.assertTrue(bundled.is_file(), bundled)
+            self.assertEqual(bundled.read_text(encoding="utf-8"), repo_copy.read_text(encoding="utf-8"))
+            self.assertEqual(cli._linux_asset(name), bundled)
+
+    def test_resolve_and_install_local_bin_handles_uv_tool_and_replace(self) -> None:
+        from lumitron_host import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool_bin_dir = root / "uv-tool" / "bin"
+            tool_bin_dir.mkdir(parents=True)
+            fake_py = tool_bin_dir / "python"
+            fake_py.write_text("", encoding="utf-8")
+            tool_lumitron = tool_bin_dir / "lumitron"
+            tool_lumitron.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with mock.patch.object(cli.sys, "executable", str(fake_py)):
+                self.assertEqual(cli._resolve_lumitron_bin(), tool_lumitron)
+
+            # Replacing an older checkout symlink
+            old_target = root / "old-checkout" / "lumitron"
+            old_target.parent.mkdir()
+            old_target.write_text("", encoding="utf-8")
+            local_bin = root / "home" / ".local" / "bin" / "lumitron"
+            local_bin.parent.mkdir(parents=True)
+            local_bin.symlink_to(old_target)
+
+            msg1 = cli._install_local_bin(tool_lumitron, local_bin)
+            self.assertIn("Linked", msg1)
+            self.assertEqual(local_bin.resolve(), tool_lumitron.resolve())
+
+            # Second run with the same target keeps it intact
+            msg2 = cli._install_local_bin(tool_lumitron, local_bin)
+            self.assertIn("Keeping", msg2)
+            self.assertEqual(local_bin.resolve(), tool_lumitron.resolve())
+
+    def test_fresh_install_shifts_http_port_on_conflict_and_keeps_existing_config(self) -> None:
+        import socket
+        from lumitron_host import cli
+        from lumitron_host.config import AppConfig
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen(1)
+            busy_port = occupied.getsockname()[1]
+
+            picked = cli._pick_free_http_port(busy_port)
+            self.assertGreater(picked, busy_port)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "config.toml"
+                cfg = AppConfig()
+                cfg.config_path = cfg_path
+                cfg.corner.http_port = busy_port
+
+                with mock.patch("builtins.print"):
+                    cli._ensure_install_config(cfg)
+                self.assertEqual(cfg.corner.http_port, picked)
+                self.assertEqual(AppConfig.load(cfg_path).corner.http_port, picked)
+
+                # Existing config is kept even if its port is currently in use (e.g. own running daemon)
+                cfg2 = AppConfig()
+                cfg2.config_path = cfg_path
+                cfg2.corner.http_port = busy_port
+                cfg2.save()
+                with mock.patch("builtins.print"):
+                    cli._ensure_install_config(cfg2)
+                self.assertEqual(cfg2.corner.http_port, busy_port)
+
+    def test_linux_install_restarts_already_running_service(self) -> None:
+        from lumitron_host import cli
+        from lumitron_host.config import AppConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = AppConfig()
+            cfg.config_path = root / "config.toml"
+            cfg.save()
+            fake_bin = root / "bin" / "lumitron"
+            fake_bin.parent.mkdir()
+            fake_bin.write_text("", encoding="utf-8")
+            local_bin = root / "local_bin" / "lumitron"
+            apps_dir = root / "apps"
+            icons_dir = root / "icons"
+
+            autostart = mock.Mock()
+            autostart.install_unit.return_value = root / "lumitron.service"
+            autostart.enable.return_value = "Enabled and started lumitron.service."
+            layer = SimpleNamespace(name="linux", autostart=lambda src: autostart)
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd, *a, **kw):
+                seen_cmds.append(list(cmd))
+                # Legacy service inactive (1), lumitron.service already active (0)
+                if cmd[:3] == ["systemctl", "--user", "is-active"] and cmd[-1] == cli.SERVICE_NAME:
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd[:3] == ["systemctl", "--user", "restart"]:
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+            with mock.patch.object(cli.oslayer, "current", return_value=layer), \
+                    mock.patch.object(cli, "migrate_install", return_value=[]), \
+                    mock.patch.object(cli, "_resolve_lumitron_bin", return_value=fake_bin), \
+                    mock.patch.object(cli, "LOCAL_BIN", local_bin), \
+                    mock.patch.object(cli, "APPLICATIONS_DIR", apps_dir), \
+                    mock.patch.object(cli, "ICONS_DIR", icons_dir), \
+                    mock.patch.object(cli.subprocess, "run", side_effect=fake_run), \
+                    mock.patch("lumitron_host.share_cmd.register_handler", return_value="ok"), \
+                    mock.patch("builtins.print"):
+                rc = cli._run_install(cfg, start_now=True)
+
+            self.assertEqual(rc, 0)
+            self.assertIn(["systemctl", "--user", "restart", cli.SERVICE_NAME], seen_cmds)
+            self.assertTrue((apps_dir / "lumitron.desktop").is_file())
+            self.assertEqual(local_bin.resolve(), fake_bin.resolve())
 
 
 
@@ -119,6 +242,8 @@ class InProcessHud(unittest.IsolatedAsyncioTestCase):
                 mock.patch("lumitron_host.daemon.ui.window_path", return_value=Path(__file__)):
             await d._show_corner_popup()
         self.assertEqual(len(launched), 1)
+        self.assertIn("--port", launched[0])
+        self.assertEqual(launched[0][launched[0].index("--port") + 1], "49999")
         self.assertFalse(d._popup_inproc)
 
 

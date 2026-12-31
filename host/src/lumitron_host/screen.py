@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import ui
-from .config import CONFIG_DIR, ScreenConfig
+from .config import CONFIG_DIR, CornerConfig, ScreenConfig
 
 logger = logging.getLogger("lumitron_host.screen")
 
@@ -88,10 +88,12 @@ class ScreenMirror:
         cfg: ScreenConfig,
         on_select_start: Callable[[], Awaitable[None]] | None = None,
         notify: Callable[[str, str], Awaitable[None]] | None = None,
+        http_port: int = CornerConfig.http_port,
     ):
         self.cfg = cfg
         self.on_select_start = on_select_start
         self.notify = notify
+        self.http_port = int(http_port)
 
         self.state = "off"
         self.paused = False
@@ -340,7 +342,7 @@ class ScreenMirror:
         await self._suspend_dim()
         await self._kill_overlay()
         self._overlay = await asyncio.create_subprocess_exec(
-            *ui.qml_argv("overlay"),
+            *ui.qml_argv("overlay", ["--port", str(self.http_port)]),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
             **ui.spawn_kwargs(),

@@ -6,8 +6,9 @@ updates itself; build files in `host/packaging/windows/`) or **Linux** (**KDE Pl
 service), mirrors part of the screen onto the panel, and (optionally) manages an **LG webOS TV used as a monitor**
 (developed on Linux with an LG C6 OLED) or a **DDC/CI monitor**. Without a TV configured, every TV feature is skipped.
 
-Linux system packages used by the UI and the screen mirror: `qt6-declarative` (`qml6`), `kscreen` (`kscreen-doctor`),
-`python-gobject`, `python-numpy` and `gst-plugin-pipewire` (Arch names; other distros have equivalents).
+Linux system packages used by the UI, tray icon and screen mirror: `qt6-declarative` (`qml6`), `kscreen`
+(`kscreen-doctor`), `python-gobject`, `python-numpy`, `gst-plugin-pipewire`, and `pyside6` (for the system tray
+icon; optional, Arch/CachyOS names — other distros have equivalents).
 
 The QML windows run under the system `qml6` on Linux (the corner HUD and screen selector use KDE layer-shell through
 the Linux-only wrappers `corner_popup.qml` / `screen_overlay.qml`). A PySide6 host (`lumitron_host.ui.pyside_host`,
@@ -73,15 +74,43 @@ CLI commands also work as `Lumitron.exe <cli args>` (or `uv run lumitron ...` in
 
 ## Quick Start (Linux)
 
+### Recommended (`uv tool`, supports in-app updates)
+
 ```bash
-# 1. Write the default config, then set the TV's [tv] ip and mac in ~/.config/lumitron/config.toml
-#    (no TV? leave them empty: TV control is skipped and the panel features still work)
+# 1. Install system packages (Arch / CachyOS; other distros have equivalents)
+sudo pacman -S qt6-declarative kscreen python-gobject python-numpy gst-plugin-pipewire pyside6 uv
+
+# 2. Install Lumitron (the only Linux install method that supports Settings -> Update now)
+uv tool install "lumitron @ git+https://github.com/tjedwards/lumitron#subdirectory=host"
+
+# 3. Create ~/.config/lumitron/config.toml, install the launcher/icons/lumitron.service, and start it
+#    (fresh installs automatically pick the next free http_port if 127.0.0.1:49152 is already in use)
+lumitron install
+
+# 4. Optional (LG webOS TV): set [tv] ip and mac in ~/.config/lumitron/config.toml, then pair
+lumitron pair
+
+# 5. Check live status
+lumitron status
+```
+
+To upgrade or replace an earlier install (preserving `config.toml` and pairing, and restarting `lumitron.service`):
+
+```bash
+uv tool install --force "lumitron @ git+https://github.com/tjedwards/lumitron#subdirectory=host" && lumitron install
+```
+
+### From a git checkout (development)
+
+```bash
+# 1. Write the default config, then optionally set [tv] ip and mac in ~/.config/lumitron/config.toml
+cd host && uv sync
 uv run lumitron install --no-start
 
-# 2. Pair with the LG C6 (accept the prompt on the TV screen with the remote)
+# 2. Optional: pair with the LG C6 (accept the prompt on the TV screen with the remote)
 uv run lumitron pair
 
-# 3. Install ~/.local/bin/lumitron, the Lumitron launcher and lumitron.service, and start it
+# 3. Install ~/.local/bin/lumitron, the Lumitron launcher and lumitron.service, and start/restart it
 uv run lumitron install
 
 # 4. Check live status
