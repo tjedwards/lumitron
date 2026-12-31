@@ -624,7 +624,14 @@ class ConfigAndControllerTests(unittest.IsolatedAsyncioTestCase):
         compiled = compile_panel_config(raw)
         self.assertEqual(
             compiled["scenes"]["marquee"],
-            {"brightness": 0.9, "params": {"units": "f", "message": "Hello {sun}"}},
+            {
+                "brightness": 0.9,
+                "params": {
+                    "feed_url": "https://example.com/private.xml",
+                    "units": "f",
+                    "message": "Hello {sun}",
+                },
+            },
         )
         # Original dict is not mutated
         self.assertIn("location", raw["scenes"]["marquee"]["params"])
@@ -633,7 +640,7 @@ class ConfigAndControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compiled["scenes"]["aurora"]["params"]["location"], "keep-other-scenes")
 
         # When only host-only params existed, params (and empty scene entry) are dropped
-        only_host = {"scenes": {"marquee": {"params": {"location": "62701", "feed_url": "https://x"}}}}
+        only_host = {"scenes": {"marquee": {"params": {"location": "62701"}}}}
         self.assertNotIn("scenes", compile_panel_config(only_host))
 
         # Host-side validation accepts text/string params
@@ -825,12 +832,12 @@ class QmlMarqueeInspectorTests(unittest.TestCase):
         self.assertIn("buildOptRows", web_html)
         self.assertRegex(web_html, re.compile(r'bindOv\("marquee"'))
 
-        # merge_panel_config preserves PC location/feed_url when panel omits them, and adopts phone edits
+        # merge_panel_config preserves host-only PC location when panel omits it, and adopts panel feed_url/phone edits
         host_doc = {
             "selection": {"scene": "fire", "overlays": {"marquee": {"location": "78620", "feed_url": "https://a/rss", "news": "bbc"}}},
         }
         panel_edit_other = {
-            "selection": {"scene": "fire", "overlays": {"marquee": {"news": "npr", "card_step": 50}}},
+            "selection": {"scene": "fire", "overlays": {"marquee": {"feed_url": "https://a/rss", "news": "npr", "card_step": 50}}},
         }
         m1 = merge_panel_config(host_doc, panel_edit_other)
         self.assertEqual(m1["selection"]["overlays"]["marquee"]["location"], "78620")
@@ -1009,16 +1016,22 @@ class MarqueeOverlayHostTests(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(validate_config(doc), [])
         compiled = compile_panel_config(doc)
-        self.assertEqual(compiled["selection"]["overlays"]["marquee"], {"news": "custom", "anchor": "top"})
+        self.assertEqual(
+            compiled["selection"]["overlays"]["marquee"],
+            {"feed_url": "https://x.test/rss", "news": "custom", "anchor": "top"},
+        )
         self.assertEqual(compiled["scenes"]["fire"]["marquee"], {"style": "wave"})
 
         # Stripping all keys from selection.overlays.marquee still leaves {} (keeps overlay enabled!)
         only_host = {"selection": {"scene": "forest", "overlays": {"marquee": {"location": "78701"}}}}
         self.assertEqual(compile_panel_config(only_host)["selection"]["overlays"]["marquee"], {})
 
-        # Phone config merge preserves host-only location and feed_url on overlays and scene overrides
+        # Phone config merge preserves host-only location on overlays/scene overrides while syncing feed_url
         panel_doc = {
-            "selection": {"scene": "forest", "overlays": {"marquee": {"news": "custom", "anchor": "bottom"}}},
+            "selection": {
+                "scene": "forest",
+                "overlays": {"marquee": {"feed_url": "https://x.test/rss", "news": "custom", "anchor": "bottom"}},
+            },
             "scenes": {"fire": {"marquee": {"style": "drum"}}},
         }
         merged = merge_panel_config(doc, panel_doc)

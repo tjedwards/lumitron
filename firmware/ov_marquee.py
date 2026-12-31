@@ -161,6 +161,8 @@ class MarqueeOverlay(Overlay):
         self.visible = True
         self.link = link
         self._apply_ov_opts(raw)
+        if self.link is not None:
+            self.link.configure(self._news_src, self._feed_url)
         self.mcfg = demo_marquee.read_cfg(raw, default_show_time=False, default_anchor="bottom")
         self.sc = demo_marquee.Marquee(None, link, overlay=True, cols=self.cols, rows=self.rows)
         self.sc.setup(self.mcfg)
@@ -182,6 +184,8 @@ class MarqueeOverlay(Overlay):
         self._pl_feed = None
 
     def _apply_ov_opts(self, raw):
+        self._news_src = raw.get("news", "off")
+        self._feed_url = raw.get("feed_url", "")
         bv = raw.get("blocking")
         self.blocking = bv if bv in BLOCKINGS else DEFAULTS["blocking"]
         self.opacity = _num(raw.get("opacity", DEFAULTS["opacity"]), DEFAULTS["opacity"], 0, 100)
@@ -201,6 +205,8 @@ class MarqueeOverlay(Overlay):
         """Apply new settings in place, preserving feed, playlist index, and scroll position."""
         raw = settings if isinstance(settings, dict) else {}
         self._apply_ov_opts(raw)
+        if self.link is not None:
+            self.link.configure(self._news_src, self._feed_url)
         new_cfg = demo_marquee.read_cfg(raw, default_show_time=False, default_anchor="bottom")
         sc = self.sc
         old_cfg = self.mcfg
@@ -294,6 +300,7 @@ class MarqueeOverlay(Overlay):
     def draw(self, out):
         now = ticks_ms()
         if self.link is not None:
+            self.link.configure(self._news_src, self._feed_url)
             if demo_marquee.poll_link(self.sc, now) and not self._had_feed and self.sc.feed:
                 self._need_next = True
         a = self._alpha(now)

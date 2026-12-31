@@ -45,6 +45,9 @@ class FakeLink:
         self.items_ = list(FakeLink.feed_items or [])
         self.closed = False
 
+    def configure(self, news="off", feed_url=""):
+        pass
+
     def poll(self, now=None):
         return False
 

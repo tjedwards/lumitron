@@ -81,7 +81,7 @@ class MergePanelConfigTests(unittest.TestCase):
             "status_led": {"level": 0.1},
             "status_led_level": 0.1,
             "scenes": {
-                "marquee": {"params": {"speed": 1.5}},
+                "marquee": {"params": {"speed": 1.5, "feed_url": "https://panel.example/rss"}},
                 "fire": {"params": {"palette": "campfire"}},
             },
         }
@@ -92,7 +92,7 @@ class MergePanelConfigTests(unittest.TestCase):
         self.assertEqual(merged["version"], 1)
         self.assertNotIn("status_led_level", merged)
         self.assertEqual(merged["scenes"]["marquee"]["params"]["location"], "Austin, TX")
-        self.assertEqual(merged["scenes"]["marquee"]["params"]["feed_url"], "https://private.example/rss")
+        self.assertEqual(merged["scenes"]["marquee"]["params"]["feed_url"], "https://panel.example/rss")
         self.assertEqual(merged["scenes"]["marquee"]["params"]["speed"], 1.5)
         self.assertEqual(merged["scenes"]["fire"]["params"]["palette"], "campfire")
 

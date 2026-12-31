@@ -378,15 +378,18 @@ Each datagram is ASCII, newline-terminated (`\n` after the header and after ever
 No token, no `proto`: it is a best-effort stream (same rationale as ports 5005, 5009, and 5010). The panel answers
 `BPING` with `BPONG Q 1`. Port 5011 is open while the `marquee` overlay is enabled (or the legacy `marquee` scene runs).
 
-Privacy: the panel never talks to the internet and never receives the user's raw `location` or `feed_url` (the host's
-push compiler strips both keys from `selection.overlays.marquee`, `scenes.<name>.marquee`, and legacy
-`scenes.marquee.params` before pushing `lumitron.json`). On the PC, only the
+Standalone RSS & privacy: the panel fetches configured RSS/Atom news (`news` presets, Hacker News RSS, or up to four
+custom `http`/`https` URLs in `feed_url`) directly over Wi-Fi whenever the PC UDP 5011 stream is inactive, and
+seamlessly defers to the PC UDP 5011 stream whenever a PC is active (incoming PC packets immediately clear standalone
+RSS items). `feed_url` is synced to the panel in `lumitron.json` so custom RSS feeds work without a PC, while
+`location` stays host-only for privacy (the host's push compiler strips `location` from `selection.overlays.marquee`,
+`scenes.<name>.marquee`, and legacy `scenes.marquee.params` before pushing `lumitron.json`). On the PC, only the
 configured location string / resolved coordinates leave the machine (to Open-Meteo geocoding/forecast, zippopotam.us
 for 5-digit US ZIP fallback, and `api.weather.gov` for US alerts); news is fetched only from the chosen feed (official
 RSS, Hacker News Firebase API, up to four user `http`/`https` URLs in `feed_url`, or, for `local`, a Google News
-search for the resolved place name, so that name goes to `news.google.com`). Feeds are fetched only while the `marquee`
-overlay is enabled or the `marquee` scene is active (or within 10 min after) and the session is unlocked / awake. Users
-can opt out on the PC via `[marquee] enabled = false` in `config.toml`.
+search for the resolved place name, so that name goes to `news.google.com`). Feeds are fetched on the PC only while
+the `marquee` overlay is enabled or the `marquee` scene is active (or within 10 min after) and the session is
+unlocked / awake. Users can opt out on the PC via `[marquee] enabled = false` in `config.toml`.
 
 ## 11. Local phone web remote (HTTP 80, mDNS 5353)
 
@@ -407,7 +410,7 @@ The panel runs a minimal HTTP/1.1 server (`firmware/lumitron_http.py`, port 80) 
 - **Config sync:** Phone edits persist to `lumitron.json` on the panel (updating `config_hash`). When the PC daemon
   next polls and sees `config_hash` changed while its own local file did not, it calls TCP `get_config` and merges
   panel keys into `~/.config/lumitron/lumitron.json`, keeping PC-only keys (`pc`, `version`, and stripped marquee
-  `location`/`feed_url`).
+  `location`).
 
 ## 12. Not covered yet
 

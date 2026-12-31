@@ -11,25 +11,32 @@ Verify only: signing happens on the PC (tools/ota_dev.py, the release pipeline).
 Measured on the board: see protocol/OTA.md section 9.
 """
 
+import struct
+
 _M64 = 0xFFFFFFFFFFFFFFFF
 
-_K512 = (
-    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc, 0x3956c25bf348b538,
-    0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118, 0xd807aa98a3030242, 0x12835b0145706fbe,
-    0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2, 0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235,
-    0xc19bf174cf692694, 0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
-    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5, 0x983e5152ee66dfab,
-    0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4, 0xc6e00bf33da88fc2, 0xd5a79147930aa725,
-    0x06ca6351e003826f, 0x142929670a0e6e70, 0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed,
-    0x53380d139d95b3df, 0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
-    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30, 0xd192e819d6ef5218,
-    0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8, 0x19a4c116b8d2d0c8, 0x1e376c085141ab53,
-    0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8, 0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373,
-    0x682e6ff3d6b2b8a3, 0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
-    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b, 0xca273eceea26619c,
-    0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178, 0x06f067aa72176fba, 0x0a637dc5a2c898a6,
-    0x113f9804bef90dae, 0x1b710b35131c471b, 0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc,
-    0x431d67c49c100d4c, 0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+_K512 = struct.unpack(
+    ">80Q",
+    b'B\x8a/\x98\xd7(\xae"q7D\x91#\xefe\xcd\xb5\xc0\xfb\xcf\xecM;/\xe9\xb5\xdb\xa5\x81\x89\xdb\xbc'
+    b'9V\xc2[\xf3H\xb58Y\xf1\x11\xf1\xb6\x05\xd0\x19\x92?\x82\xa4\xaf\x19O\x9b\xab\x1c^\xd5\xdam\x81\x18'
+    b'\xd8\x07\xaa\x98\xa3\x03\x02B\x12\x83[\x01Epo\xbe$1\x85\xbeN\xe4\xb2\x8cU\x0c}\xc3\xd5\xff\xb4\xe2'
+    b'r\xbe]t\xf2{\x89o\x80\xde\xb1\xfe;\x16\x96\xb1\x9b\xdc\x06\xa7%\xc7\x125\xc1\x9b\xf1t\xcfi&\x94'
+    b'\xe4\x9bi\xc1\x9e\xf1J\xd2\xef\xbeG\x868O%\xe3\x0f\xc1\x9d\xc6\x8b\x8c\xd5\xb5$\x0c\xa1\xccw\xac\x9ce'
+    b'-\xe9,oY+\x02uJt\x84\xaan\xa6\xe4\x83\\\xb0\xa9\xdc\xbdA\xfb\xd4v\xf9\x88\xda\x83\x11S\xb5'
+    b"\x98>QR\xeef\xdf\xab\xa81\xc6m-\xb42\x10\xb0\x03'\xc8\x98\xfb!?\xbfY\x7f\xc7\xbe\xef\x0e\xe4"
+    b'\xc6\xe0\x0b\xf3=\xa8\x8f\xc2\xd5\xa7\x91G\x93\n\xa7%\x06\xcacQ\xe0\x03\x82o\x14))g\n\x0enp'
+    b"'\xb7\n\x85F\xd2/\xfc.\x1b!8\\&\xc9&M,m\xfcZ\xc4*\xedS8\r\x13\x9d\x95\xb3\xdf"
+    b'e\nsT\x8b\xafc\xdevj\n\xbb<w\xb2\xa8\x81\xc2\xc9.G\xed\xae\xe6\x92r,\x85\x14\x825;'
+    b'\xa2\xbf\xe8\xa1L\xf1\x03d\xa8\x1afK\xbcB0\x01\xc2K\x8bp\xd0\xf8\x97\x91\xc7lQ\xa3\x06T\xbe0'
+    b'\xd1\x92\xe8\x19\xd6\xefR\x18\xd6\x99\x06$Ue\xa9\x10\xf4\x0e5\x85Wq *\x10j\xa0p2\xbb\xd1\xb8'
+    b"\x19\xa4\xc1\x16\xb8\xd2\xd0\xc8\x1e7l\x08QA\xabS'HwL\xdf\x8e\xeb\x994\xb0\xbc\xb5\xe1\x9bH\xa8"
+    b'9\x1c\x0c\xb3\xc5\xc9ZcN\xd8\xaaJ\xe3A\x8a\xcb[\x9c\xcaOwc\xe3sh.o\xf3\xd6\xb2\xb8\xa3'
+    b't\x8f\x82\xee]\xef\xb2\xfcx\xa5coC\x17/`\x84\xc8x\x14\xa1\xf0\xabr\x8c\xc7\x02\x08\x1ad9\xec'
+    b'\x90\xbe\xff\xfa#c\x1e(\xa4Pl\xeb\xde\x82\xbd\xe9\xbe\xf9\xa3\xf7\xb2\xc6y\x15\xc6qx\xf2\xe3rS+'
+    b"\xca'>\xce\xea&a\x9c\xd1\x86\xb8\xc7!\xc0\xc2\x07\xea\xda}\xd6\xcd\xe0\xeb\x1e\xf5}O\x7f\xeen\xd1x"
+    b'\x06\xf0g\xaar\x17o\xba\nc}\xc5\xa2\xc8\x98\xa6\x11?\x98\x04\xbe\xf9\r\xae\x1bq\x0b5\x13\x1cG\x1b'
+    b'(\xdbw\xf5#\x04}\x842\xca\xab{@\xc7$\x93<\x9e\xbe\n\x15\xc9\xbe\xbcC\x1dg\xc4\x9c\x10\rL'
+    b'L\xc5\xd4\xbe\xcb>B\xb6Y\x7f)\x9c\xfce~*_\xcbo\xab:\xd6\xfa\xeclD\x19\x8cJGX\x17',
 )
 
 _H512 = (

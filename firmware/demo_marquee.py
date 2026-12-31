@@ -1745,6 +1745,7 @@ async def run(ctx):
     ctx.set_brightness(BRIGHTNESS)
     port = ctx.param("port", UDP_PORT)
     link = lumitron_marquee_link.MarqueeReceiver(port if isinstance(port, int) else UDP_PORT)
+    link.configure(ctx.param("news", "off"), ctx.param("feed_url", ""))
     sc = Marquee(ctx, link)
     try:
         sc.setup(read_cfg(ctx.params))
@@ -1776,6 +1777,7 @@ async def run(ctx):
                     break   # first live feed items arrived: show them without waiting out a long default run
                 if lumitron_run.ticks_diff(now, cfg_at) >= CFG_POLL_MS:  # live option edits, without parsing them every frame
                     cfg_at = now
+                    link.configure(ctx.param("news", "off"), ctx.param("feed_url", ""))
                     c2 = read_cfg(ctx.params)
                     if look_sig(c2) != sc.lsig:
                         redo = first

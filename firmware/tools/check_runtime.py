@@ -6818,6 +6818,345 @@ def check_step5b_i2s_and_async_out():
         sys.stdout = orig_stdout
 
 
+def check_marquee_standalone_rss():
+    """Standalone on-device RSS/Atom fetcher, parser, URL helpers, and PC-first MarqueeReceiver."""
+    import gzip
+    import lumitron_marquee_link as ml
+    import lumitron_out
+    import ov_marquee
+
+    # 1. NEWS_FEEDS presets (all 11 host presets + official HN RSS)
+    for k in ("bbc", "npr", "guardian", "aljazeera", "nyt", "cnbc", "ars", "verge", "wired", "science", "espn", "hn"):
+        check(k in ml.NEWS_FEEDS and ml.parse_url(ml.NEWS_FEEDS[k][1]) is not None,
+              "rss: preset %r registered with valid URL" % k)
+    check(ml.NEWS_FEEDS["hn"] == ("HN", "https://news.ycombinator.com/rss"),
+          "rss: hn uses official Hacker News RSS")
+
+    # 2. parse_url and split_feed_urls edge cases
+    check(ml.parse_url("https://example.com") == ("https", "example.com", 443, "/")
+          and ml.parse_url("http://example.com:8080/a/b?x=1#frag") == ("http", "example.com", 8080, "/a/b?x=1")
+          and ml.parse_url("https://example.com?q=2") == ("https", "example.com", 443, "/?q=2")
+          and ml.parse_url("ftp://example.com/x") is None
+          and ml.parse_url("file:///etc/passwd") is None
+          and ml.parse_url("http:///nohost") is None
+          and ml.parse_url("https://example.com:0/") is None
+          and ml.parse_url("https://example.com:70000/") is None
+          and ml.parse_url("https://example.com:abc/") is None
+          and ml.parse_url("https://bad\r\nhost/x") is None
+          and ml.parse_url("https://user@host/x") is None
+          and ml.parse_url(None) is None,
+          "rss: parse_url handles schemes, ports, query/fragment, and rejects invalid/CRLF URLs")
+    urls = ml.split_feed_urls(
+        " feed://a.test/1 | https://b.test/2  ftp://bad/3  https://a.test/1 "
+        "http://c.test/3 | https://d.test/4 https://e.test/5"
+    )
+    check(urls == ["https://a.test/1", "https://b.test/2", "http://c.test/3", "https://d.test/4"]
+          and ml.split_feed_urls("") == [] and ml.split_feed_urls("not-a-url") == [],
+          "rss: split_feed_urls splits whitespace/|, rewrites feed://, validates, dedups, caps at 4 (%r)" % (urls,))
+
+    # 3. clean_title: CDATA, HTML tags, entities, UTF-8 folding, stray braces, word-boundary trim
+    raw_t = (
+        "<![CDATA[<b>Breaking</b>: \u201cAT&amp;T\u201d &mdash; it&rsquo;s 72\u00b0F "
+        "&#8226; &lt;i&gt;fast&lt;/i&gt; &hellip; &#x2013; caf\u00e9 {deg} {bogus} {bad]]>"
+    )
+    ct = ml.clean_title(raw_t)
+    check(ct == 'Breaking: "AT&T" - it\'s 72{deg}F {dot} fast ... - caf {deg} bogus bad'
+          and all(32 <= ord(c) <= 126 for c in ct),
+          "rss: clean_title handles CDATA, HTML, named/numeric entities, UTF-8 folding, braces (%r)" % (ct,))
+    long_t = ml.clean_title(" ".join(["headline"] * 30), max_len=150)
+    check(len(long_t) <= 150 and long_t.endswith("headline..."),
+          "rss: clean_title trims at word boundary with '...' (%d chars)" % len(long_t))
+    tok_trim = ml.clean_title(("word " * 29) + "{deg} more words", max_len=149)
+    check(len(tok_trim) <= 149 and tok_trim.count("{") == tok_trim.count("}"),
+          "rss: clean_title never splits a {deg}/{dot} token (%r)" % (tok_trim,))
+
+    # 4. RssParser: RSS 2.0 (25 items -> early-stop at 8, 17-byte chunks, CDATA description, dedup)
+    items_xml = [
+        "<item><title><![CDATA[Story 1 &mdash; \u201cAlpha\u201d]]></title>"
+        "<description><![CDATA[<title>Fake Description Title</title>" + ("x" * 1500) + "]]></description></item>",
+        "<item><title>Story 1 - \"Alpha\"</title></item>",  # duplicate after folding
+    ]
+    for i in range(2, 26):
+        items_xml.append("<item><title>Story %d &amp; <b>bold</b></title></item>" % i)
+    rss25 = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!-- <title>Comment Title</title> -->'
+        '<rss version="2.0"><channel><title>World &amp; Tech News</title>'
+        + "".join(items_xml) + "</channel></rss>"
+    )
+    p = ml.RssParser(limit=8)
+    fed = 0
+    for i in range(0, len(rss25), 17):
+        p.feed(rss25[i:i + 17])
+        fed += 17
+        if p.done:
+            break
+    check(p.done and fed < len(rss25) and p.feed_title == "World & Tech News"
+          and len(p.titles) == 8
+          and p.titles[0] == 'Story 1 - "Alpha"'
+          and p.titles[1] == "Story 2 & bold"
+          and p.titles[7] == "Story 8 & bold"
+          and all("Fake" not in t for t in p.titles),
+          "rss: RssParser RSS 2.0 early-stops at 8 on 25-item feed in 17-byte chunks (fed %d/%d)"
+          % (fed, len(rss25)))
+
+    # Atom feed with attributes & 17-byte chunks
+    atom = (
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        '<title type="text">Atom Daily</title>'
+        '<entry xml:lang="en"><title type="html">&lt;b&gt;First&lt;/b&gt; Atom &#8217;s</title></entry>'
+        '<entry><title>Second Atom</title></entry>'
+        '<entry><title>second atom</title></entry>'
+        '</feed>'
+    )
+    pa = ml.RssParser(limit=8)
+    for i in range(0, len(atom), 17):
+        pa.feed(atom[i:i + 17])
+    check(pa.feed_title == "Atom Daily" and pa.titles == ["First Atom 's", "Second Atom"] and not pa.done,
+          "rss: RssParser parses Atom <feed>/<entry> with attributes and dedups (%r)" % (pa.titles,))
+
+    # 5. fetch_rss_async with fake async streams: 200, chunked, 301 (abs+rel), gzip fallback, early-close
+    class FakeReader:
+        def __init__(self, payload, step=512):
+            self.buf = payload
+            self.pos = 0
+            self.step = step
+            self.bytes_read = 0
+
+        async def readline(self):
+            if self.pos >= len(self.buf):
+                return b""
+            nl = self.buf.find(b"\n", self.pos)
+            end = (nl + 1) if nl >= 0 else len(self.buf)
+            out = self.buf[self.pos:end]
+            self.pos = end
+            self.bytes_read += len(out)
+            return out
+
+        async def read(self, n):
+            if self.pos >= len(self.buf):
+                return b""
+            take = min(n, self.step, len(self.buf) - self.pos)
+            out = self.buf[self.pos:self.pos + take]
+            self.pos += take
+            self.bytes_read += len(out)
+            return out
+
+    class FakeWriter:
+        def __init__(self, on_req):
+            self.req = b""
+            self.closed = False
+            self.on_req = on_req
+
+        def write(self, data):
+            self.req += data
+
+        async def drain(self):
+            self.on_req(self.req)
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            pass
+
+    def make_chunked(body, sz=19):
+        out = []
+        for i in range(0, len(body), sz):
+            part = body[i:i + sz]
+            out.append(("%x;ext=1\r\n" % len(part)).encode() + part + b"\r\n")
+        out.append(b"0\r\n\r\n")
+        return b"".join(out)
+
+    async def test_fetch_and_receiver():
+        rss_bytes = rss25.encode("utf-8")
+        gz_bytes = gzip.compress(rss_bytes)
+        routes = {
+            ("https", "ok.test", "/rss"): b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n" + rss_bytes,
+            ("http", "ch.test", "/feed"): b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + make_chunked(atom.encode("utf-8")),
+            ("https", "r1.test", "/old"): b"HTTP/1.1 301 Moved\r\nLocation: /mid/step\r\n\r\n",
+            ("https", "r1.test", "/mid/step"): b"HTTP/1.1 302 Found\r\nLocation: https://ok.test/rss\r\n\r\n",
+            ("https", "gz.test", "/rss"): b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n" + gz_bytes,
+        }
+        readers, writers = [], []
+
+        async def fake_opener(sc, host, port):
+            rd = FakeReader(b"", step=256)
+
+            def on_req(req):
+                path = req.split(b" ", 2)[1].decode()
+                rd.buf = routes[(sc, host, path)]
+
+            wr = FakeWriter(on_req)
+            readers.append(rd)
+            writers.append(wr)
+            return rd, wr
+
+        # 5a. Plain 200 + early-close before reading entire 25-item feed
+        ft1, t1 = await ml.fetch_rss_async("https://ok.test/rss", limit=8, opener=fake_opener)
+        early_closed = writers[-1].closed and readers[-1].bytes_read < len(routes[("https", "ok.test", "/rss")])
+        check(ft1 == "World & Tech News" and len(t1) == 8 and early_closed,
+              "rss: fetch_rss_async HTTP 200 streams and closes early (%d/%d B)"
+              % (readers[-1].bytes_read, len(routes[("https", "ok.test", "/rss")])))
+
+        # 5b. Transfer-Encoding: chunked
+        ft2, t2 = await ml.fetch_rss_async("http://ch.test/feed", limit=8, opener=fake_opener)
+        check(ft2 == "Atom Daily" and t2 == ["First Atom 's", "Second Atom"] and writers[-1].closed,
+              "rss: fetch_rss_async decodes Transfer-Encoding: chunked (%r)" % (t2,))
+
+        # 5c. Relative + absolute 301/302 redirect chain
+        ft3, t3 = await ml.fetch_rss_async("https://r1.test/old", limit=4, opener=fake_opener)
+        check(ft3 == "World & Tech News" and len(t3) == 4 and all(w.closed for w in writers[-3:]),
+              "rss: fetch_rss_async follows relative + absolute redirects (%d items)" % len(t3))
+
+        # 5d. gzip decompression fallback when server ignores Accept-Encoding: identity
+        ft4, t4 = await ml.fetch_rss_async("https://gz.test/rss", limit=8, opener=fake_opener)
+        check(ft4 == "World & Tech News" and len(t4) == 8 and t4[0] == 'Story 1 - "Alpha"',
+              "rss: fetch_rss_async decompresses gzip fallback (%r)" % (t4[:2],))
+
+        # 6. fetch_news_async: preset (bbc, hn), single custom, multi-URL custom + partial failure
+        def rss_doc(title, tag, count=8):
+            body = "".join("<item><title>%s %d</title></item>" % (tag, i) for i in range(1, count + 1))
+            return ("HTTP/1.1 200 OK\r\n\r\n<rss><channel><title>%s</title>%s</channel></rss>" % (title, body)).encode()
+
+        news_routes = {
+            ("https", "feeds.bbci.co.uk", "/news/world/rss.xml"): rss_doc("BBC News", "World", 10),
+            ("https", "news.ycombinator.com", "/rss"): rss_doc("Hacker News", "Show HN", 10),
+            ("https", "one.example", "/rss"): rss_doc("The Verge - All Posts", "One", 8),
+            ("https", "two.example", "/rss"): rss_doc("", "Two", 8),
+        }
+
+        async def news_opener(sc, host, port):
+            if host == "down.example":
+                raise OSError("connection refused")
+            rd = FakeReader(b"")
+            wr = FakeWriter(lambda req: setattr(rd, "buf", news_routes[(sc, host, req.split(b" ", 2)[1].decode())]))
+            return rd, wr
+
+        bbc = await ml.fetch_news_async("bbc", opener=news_opener)
+        hn = await ml.fetch_news_async("hn", opener=news_opener)
+        single = await ml.fetch_news_async("custom", "https://one.example/rss", opener=news_opener)
+        multi = await ml.fetch_news_async(
+            "custom", "https://one.example/rss | https://down.example/bad https://two.example/rss", opener=news_opener
+        )
+        check(len(bbc) == 8 and bbc[0] == "BBC: World 1" and len(hn) == 8 and hn[0] == "HN: Show HN 1",
+              "rss: fetch_news_async prefixes presets (bbc, hn) and limits to 8")
+        check(len(single) == 8 and single[0] == "One 1",
+              "rss: fetch_news_async single custom URL has no forced prefix (%r)" % (single[:2],))
+        check(len(multi) == 12 and multi[:4] == ["The Verge: One 1", "Two: Two 1", "The Verge: One 2", "Two: Two 2"],
+              "rss: fetch_news_async multi-URL custom interleaves with short labels & survives failure (%r)"
+              % (multi[:4],))
+
+        # 7. MarqueeReceiver PC-first vs standalone fallback
+        calls = []
+
+        async def mock_fetcher(ns, fu):
+            calls.append((ns, fu))
+            return ["%s: Headline 1" % ns.upper(), "%s: Headline 2" % ns.upper()]
+
+        # 7a. PC live suppresses standalone fetch
+        rc_live = ml.MarqueeReceiver(0, fetcher=mock_fetcher, wifi_ok=lambda: True, grace_ms=10, refresh_ms=5000, retry_ms=50)
+        try:
+            now = ml._ticks_ms()
+            rc_live.last_ms = now
+            rc_live.apply(ml.parse(b"Q 1 1 0 1\nn 0 600 PC: Live News\n"), now)
+            rc_live.configure("bbc")
+            await asyncio.sleep(0.06)
+            check(calls == [] and [t for _, _, t in rc_live.items(now)] == ["PC: Live News"],
+                  "rss: MarqueeReceiver suppresses standalone fetch while PC UDP is live")
+        finally:
+            rc_live.close()
+
+        # 7b. PC offline -> standalone populates 'n', merges with cached non-'n' PC items, then PC takes over
+        calls.clear()
+        rc = ml.MarqueeReceiver(0, fetcher=mock_fetcher, wifi_ok=lambda: True, grace_ms=10, refresh_ms=5000, retry_ms=50)
+        try:
+            rc.configure("bbc")
+            for _ in range(40):
+                if rc.items():
+                    break
+                await asyncio.sleep(0.01)
+            st_items = rc.items()
+            v_after_rss = rc.version
+            check(calls == [("bbc", "")] and st_items == [("n", 0, "BBC: Headline 1"), ("n", 0, "BBC: Headline 2")]
+                  and v_after_rss >= 1,
+                  "rss: MarqueeReceiver populates standalone 'n' items when PC is offline (%r)" % (st_items,))
+
+            # Simulate cached PC weather + alert (older than 60 s so is_live() is False) + standalone RSS
+            now = ml._ticks_ms()
+            rc.feed = [["w", 0, "72{deg}F Sunny", now + 600000], ["a", 9, "Storm", now + 600000],
+                       ["n", 0, "Old PC News", now + 600000]]
+            rc.last_ms = now - 120000
+            merged = rc.items(now)
+            check(merged == [("a", 9, "Storm"), ("w", 0, "72{deg}F Sunny"),
+                             ("n", 0, "BBC: Headline 1"), ("n", 0, "BBC: Headline 2")],
+                  "rss: offline items() merges non-'n' PC items + standalone RSS sorted by -prio (%r)" % (merged,))
+
+            # PC UDP packet arrives -> immediately clears standalone RSS and becomes authoritative
+            rc.last_ms = now
+            rc.apply(ml.parse(b"Q 1 2 0 1\nn 0 600 PC: Takeover\n"), now)
+            check(rc._rss_feed == [] and rc.items(now) == [("n", 0, "PC: Takeover")] and rc.version > v_after_rss,
+                  "rss: incoming PC UDP set clears standalone RSS and takes over seamlessly")
+
+            # Re-populate standalone, then configure("off") clears items & cancels task
+            rc.last_ms = None
+            rc.feed = []
+            rc.configure("hn")
+            for _ in range(40):
+                if rc._rss_feed:
+                    break
+                await asyncio.sleep(0.01)
+            t_running = rc._rss_task
+            v_before_off = rc.version
+            rc.configure("off")
+            await asyncio.sleep(0.02)
+            check(rc._rss_feed == [] and rc.version > v_before_off and rc._rss_task is None
+                  and (t_running is None or t_running.cancelled() or t_running.done()),
+                  "rss: configure('off') clears standalone items and cancels task cleanly")
+
+            # Restart and verify close() cancels task cleanly
+            rc.configure("bbc")
+            await asyncio.sleep(0.02)
+            t2 = rc._rss_task
+            rc.close()
+            await asyncio.sleep(0.02)
+            check(rc._rss_task is None and rc.sock is None and (t2 is None or t2.cancelled() or t2.done()),
+                  "rss: close() cancels standalone task and closes socket cleanly")
+        finally:
+            rc.close()
+
+        # 8. ov_marquee wires link.configure() on __init__, update(), and draw()
+        seen_cfg = []
+
+        class SpyLink:
+            version = 0
+
+            def configure(self, news, feed_url=""):
+                seen_cfg.append((news, feed_url))
+
+            def poll(self, now=None):
+                return False
+
+            def items(self, now=None):
+                return []
+
+        cfg = devices.get_device_config("21x31")
+        ov = ov_marquee.MarqueeOverlay(cfg, {"news": "bbc"}, link=SpyLink())
+        ov.update({"news": "custom", "feed_url": "https://example.com/rss"})
+        out = lumitron_out.Output(cfg, devices.build_index_table(cfg), lumitron_run.get_np(cfg, "rss_ov"), Power(cfg))
+        ov.draw(out)
+        check(seen_cfg == [("bbc", ""), ("custom", "https://example.com/rss"), ("custom", "https://example.com/rss")],
+              "rss: ov_marquee calls link.configure() in __init__, update(), and draw() (%r)" % (seen_cfg,))
+
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+    try:
+        asyncio.run(test_fetch_and_receiver())
+    finally:
+        sys.stdout.close()
+        sys.stdout = real
+
+
 if __name__ == "__main__":
     check_frame_stats()
     check_out_primitives()
@@ -6835,6 +7174,7 @@ if __name__ == "__main__":
     check_lava()
     check_aurora()
     check_marquee()
+    check_marquee_standalone_rss()
     check_static_color()
     check_fade_black()
     check_power_default()

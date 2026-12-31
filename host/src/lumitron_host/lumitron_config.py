@@ -31,12 +31,13 @@ from .lumitron_rules import LOCK_ACTIONS
 LUMITRON_CONFIG_PATH = CONFIG_DIR / "lumitron.json"
 MAX_CONFIG_BYTES = 16384  # the panel refuses bigger pushes
 REMOVED_PANEL_KEYS = ("playlist", "shuffle", "schedule", "brightness_curve", "usb_scene", "dim", "dim_cap")
-# Scene / overlay params consumed only by the PC companion (never pushed to the panel, for privacy / size).
+# Scene / overlay params consumed only by the PC companion (never pushed to the panel, for privacy).
+# `feed_url` is pushed so the panel can fetch standalone RSS feeds over Wi-Fi when no PC is attached.
 HOST_ONLY_SCENE_PARAMS: dict[str, tuple[str, ...]] = {
-    "marquee": ("feed_url", "location"),
+    "marquee": ("location",),
 }
 HOST_ONLY_OVERLAY_PARAMS: dict[str, tuple[str, ...]] = {
-    "marquee": ("feed_url", "location"),
+    "marquee": ("location",),
 }
 
 # Status LED states: solid base (updating / error / ok_pc / ok), pulses (n flashes over base; 0 disables),
@@ -192,7 +193,7 @@ def merge_panel_config(host_doc: dict[str, Any], panel_doc: dict[str, Any]) -> d
     """Merge a panel-side lumitron.json (pulled via TCP `get_config`) into `host_doc`.
 
     Panel keys win (so edits made from the phone web remote are adopted), while host-only keys
-    (`pc`, `version`, and privacy-stripped `HOST_ONLY_SCENE_PARAMS` like marquee location/feed_url)
+    (`pc`, `version`, and privacy-stripped `HOST_ONLY_SCENE_PARAMS` like marquee location)
     are preserved from `host_doc` unless the panel carries a non-empty phone edit.
     """
     out = {
