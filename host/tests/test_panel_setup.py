@@ -643,6 +643,44 @@ class ServiceTests(FastSleep):
         self.assertEqual(missing[0], 400)
         self.assertEqual(wrong[0], 405)
 
+    def test_hard_restart_from_rom_bootloader(self):
+        blank = [pu.PortInfo("/dev/ttyACM0", "USB JTAG", 0x303A, 0x1001, None)]
+        calls = []
+        res = ps.hard_restart(
+            "/dev/ttyACM0",
+            find_ports=lambda: blank,
+            run_hard_reset=lambda p: calls.append(p),
+            wait_mp=lambda **_: "/dev/ttyACM0",
+        )
+        self.assertEqual(calls, ["/dev/ttyACM0"])
+        self.assertEqual(res["method"], "esptool")
+
+        with self.assertRaises(pu.PanelUsbError) as ctx:
+            ps.hard_restart(
+                "/dev/ttyACM0",
+                find_ports=lambda: blank,
+                run_hard_reset=lambda p: None,
+                wait_mp=lambda **_: None,
+            )
+        self.assertIn("bootloader mode", str(ctx.exception))
+
+    def test_hard_restart_endpoint_and_tray(self):
+        b = board()
+        s = self.svc(b)
+        blank = [pu.PortInfo("COM5", "USB JTAG", 0x303A, 0x1001, None)]
+
+        async def go():
+            with mock.patch.object(ps, "hard_restart", return_value={"method": "esptool", "port": "COM5", "board": {}}):
+                tray = await s.hard_restart_usb_panel(ports=lambda: blank)
+                http = await s.http("POST", "/lumitron/setup/restart", b'{"port": "COM5", "hard": true}', self.H)
+            return tray, http
+
+        (ok, msg), (code, body) = asyncio.run(go())
+        self.assertTrue(ok)
+        self.assertIn("hard-restarted", msg)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["method"], "esptool")
+
     H = {"host": "127.0.0.1:49152", "content-type": "application/json", "x-lumitron": "manager"}
 
     def svc(self, b, **kw):

@@ -1399,8 +1399,8 @@ class LGC6Daemon:
                     asyncio.get_running_loop().call_later(0.1, self._stop_event.set)
                     body = (json.dumps({"ok": True}) + "\n").encode("utf-8")
                 ctype = "application/json"
-            elif path in ("/restart", "/panel-restart"):
-                # Tray "Restart Lumitron" / "Restart panel" (Linux tray process). Same guard as /quit.
+            elif path in ("/restart", "/panel-restart", "/panel-hard-restart"):
+                # Tray "Restart Lumitron" / "Restart panel" / "Hard restart panel" (Linux tray). Same guard as /quit.
                 want = path.lstrip("/")
                 ctype = "application/json"
                 if method != "POST" or headers.get("x-lumitron") != want:
@@ -1411,6 +1411,10 @@ class LGC6Daemon:
                     if why:
                         status = HTTP_STATUS[409]
                     body = (json.dumps({"ok": why is None, **({"error": why} if why else {})}) + "\n").encode("utf-8")
+                elif path == "/panel-hard-restart":
+                    asyncio.create_task(self.hard_restart_panel_usb())
+                    status = HTTP_STATUS[202]
+                    body = (json.dumps({"ok": True}) + "\n").encode("utf-8")
                 else:
                     asyncio.create_task(self.restart_panel_usb())
                     status = HTTP_STATUS[202]
@@ -1773,6 +1777,15 @@ class LGC6Daemon:
         ok, msg = await self._setup_service().restart_usb_panel()
         (logger.info if ok else logger.warning)("Restart panel: %s", msg)
         await self._send_desktop_notification("Lumitron", ("Panel " + msg) if ok else "Couldn't restart the panel: " + msg)
+        return ok
+
+    async def hard_restart_panel_usb(self) -> bool:
+        """Tray "Hard restart panel": esptool RTS reset over USB (recovers a panel stuck in ROM download mode)."""
+        ok, msg = await self._setup_service().hard_restart_usb_panel()
+        (logger.info if ok else logger.warning)("Hard restart panel: %s", msg)
+        await self._send_desktop_notification(
+            "Lumitron", ("Panel " + msg) if ok else "Couldn't hard-restart the panel: " + msg
+        )
         return ok
 
     def _set_host_updates(self, on: bool) -> None:

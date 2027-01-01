@@ -210,12 +210,17 @@ class LocalApiCsrfGuard(unittest.IsolatedAsyncioTestCase):
             d.events.append("panel-restart")
             return True
 
+        async def _hard_restart_panel() -> bool:
+            d.events.append("panel-hard-restart")
+            return True
+
         d._get_audio_state = _get_audio
         d._update_audio_config = _upd_audio
         d._send_smart_alert = _alert
         d.set_corner_choice = _set_corner
         d.restart_service = lambda: (d.events.append("restart"), None)[1]
         d.restart_panel_usb = _restart_panel
+        d.hard_restart_panel_usb = _hard_restart_panel
 
         self.d = d
         self.server = await asyncio.start_server(d._handle_http_client, "127.0.0.1", 0)
@@ -295,7 +300,11 @@ class LocalApiCsrfGuard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, 403)
 
     async def test_exact_header_routes_still_enforce_values_and_reject_origin(self) -> None:
-        for path, want, ok_code in (("/restart", "restart", 200), ("/panel-restart", "panel-restart", 202)):
+        for path, want, ok_code in (
+            ("/restart", "restart", 200),
+            ("/panel-restart", "panel-restart", 202),
+            ("/panel-hard-restart", "panel-hard-restart", 202),
+        ):
             self.assertEqual((await self.http("POST", path))[0], 403)
             self.assertEqual((await self.http("POST", path, headers="X-Lumitron: manager\r\n"))[0], 403)
             self.assertEqual(
@@ -306,6 +315,7 @@ class LocalApiCsrfGuard(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertIn("restart", self.d.events)
         self.assertIn("panel-restart", self.d.events)
+        self.assertIn("panel-hard-restart", self.d.events)
 
     async def test_side_effecting_get_routes_require_header_and_reject_origin(self) -> None:
         paths = [

@@ -163,6 +163,9 @@ class InProcessTrayActions:
     def restart_panel(self) -> None:
         self.dt.submit(lambda: self.dt.daemon.restart_panel_usb())
 
+    def hard_restart_panel(self) -> None:
+        self.dt.submit(lambda: self.dt.daemon.hard_restart_panel_usb())
+
     def can_grab(self) -> bool:
         daemon = self.dt.daemon
         if daemon is None or self.dt.finished.is_set():

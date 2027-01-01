@@ -275,7 +275,13 @@ ApplicationWindow {
                     text: Store.restarting ? "Restarting…" : "Restart panel"
                     size: 11; implicitHeight: 24; selected: true
                     enabled: !Store.restarting && Store.usbPort !== ""
-                    onClicked: Store.restartPanel()
+                    onClicked: Store.restartPanel(false)
+                }
+                Pill {
+                    text: "Hard restart"
+                    size: 11; implicitHeight: 24
+                    enabled: !Store.restarting && Store.usbPort !== ""
+                    onClicked: Store.restartPanel(true)
                 }
                 Pill {
                     text: "Pair / Set up…"

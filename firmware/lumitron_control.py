@@ -455,11 +455,26 @@ class Control:
             r = {"boot": None, "temp_c": None, "max_c": None, "up_s": self.uptime_s}
         else:
             r = {"boot": d.boot, "temp_c": d.temp_c, "max_c": d.max_c, "up_s": d.up_s}
-        # Memory, for spotting a leak before the low-heap reset: GC heap free and the executable heap's largest
-        # free block (viper code; the coordinator resets below LOW_EXEC_KB). Bytes; null in the simulator.
+        # Memory, for spotting a leak before the low-heap reset: GC heap free, executable heap's largest
+        # free block (viper code; coordinator resets below LOW_EXEC_KB), and internal IDF data SRAM
+        # (Wi-Fi/lwIP/DMA). Bytes; null in the simulator.
         from lumitron_coord import exec_heap_largest  # here: lumitron_coord imports this module
         r["heap"] = gc.mem_free() if IS_MICROPYTHON else None
         r["exec_largest"] = exec_heap_largest()
+        dram_free = dram_largest = None
+        if IS_MICROPYTHON:
+            try:
+                import esp32
+                regs = esp32.idf_heap_info(esp32.HEAP_DATA)
+                if regs:
+                    # Exclude external PSRAM (>= 1 MB) which gc.mem_free() already accounts for.
+                    internal = [x for x in regs if x[0] < 1048576] or regs
+                    dram_free = sum(x[1] for x in internal)
+                    dram_largest = max(x[2] for x in internal)
+            except Exception:
+                pass
+        r["dram_free"] = dram_free
+        r["dram_largest"] = dram_largest
         r["driver"] = getattr(c.np, "driver", "rmt" if IS_MICROPYTHON else "mock")
         r["perf"] = c.current_ctx.perf_snapshot() if c.current_ctx is not None else None
         return r

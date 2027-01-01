@@ -114,16 +114,23 @@ QtObject {
             usbPort = esp.length ? esp[0].device : "";
         });
     }
-    function restartPanel() {
+    function restartPanel(hard) {
         if (restarting || !usbPort) return;
         restarting = true;
-        restartMessage = "Restarting the panel…";
-        request("POST", "/lumitron/setup/restart", { "port": usbPort }, function(code, body) {
+        restartMessage = hard ? "Hard-restarting the panel…" : "Restarting the panel…";
+        var payload = hard ? { "port": usbPort, "hard": true } : { "port": usbPort };
+        request("POST", "/lumitron/setup/restart", payload, function(code, body) {
             restarting = false;
             if (code !== 200) { restartMessage = errText(code, body); return; }
-            var b = obj(body.board);
-            restartMessage = "Restarted" + (b.reset_cause ? " (it last started after a " + b.reset_cause + " reset)" : "")
-                + ". Give it a minute to rejoin Wi-Fi.";
+            if (hard) {
+                restartMessage = (body && body.method === "esptool"
+                    ? "Hard-restarted out of bootloader mode."
+                    : "Hard-restarted over USB.") + " Give it a minute to rejoin Wi-Fi.";
+            } else {
+                var b = obj(body.board);
+                restartMessage = "Restarted" + (b.reset_cause ? " (it last started after a " + b.reset_cause + " reset)" : "")
+                    + ". Give it a minute to rejoin Wi-Fi.";
+            }
             offlineSince = Date.now();   // a fresh grace period while it boots
         });
     }

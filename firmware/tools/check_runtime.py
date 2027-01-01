@@ -6505,7 +6505,7 @@ def check_step5a_diag_and_heap():
 
     # Worst-case diag UDP payload stays well under UDP_REPLY_MAX (1400 B)
     worst = dict(r_live, ok=True, id=99999, v=lumitron_control.PROTO, temp_c=72, max_c=78,
-                 up_s=864000, heap=1460864, exec_largest=49152,
+                 up_s=864000, heap=1460864, exec_largest=49152, dram_free=163840, dram_largest=114688,
                  boot={"cause": "hard", "why": "crash " + "X" * 26, "prev_up_s": 864000,
                        "prev_temp_c": 70, "prev_max_c": 79,
                        "prev_scene": {"name": "a" * 24, "stage": "start", "from": "b" * 24}})

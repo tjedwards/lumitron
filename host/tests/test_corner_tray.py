@@ -251,6 +251,9 @@ class FakeActions:
     def restart_panel(self):
         self.log.append(("restart_panel",))
 
+    def hard_restart_panel(self):
+        self.log.append(("hard_restart_panel",))
+
 
 class FakeAutostart:
     def __init__(self) -> None:
@@ -357,9 +360,9 @@ FAKE_QT = SimpleNamespace(QMenu=FakeMenu, QAction=FakeAction, QActionGroup=FakeG
 class TrayMenuModel(unittest.TestCase):
     def test_items_match_the_windows_menu_plus_the_corner(self):
         texts = [i.text for i in TrayMenu(FakeActions()).items]
-        self.assertEqual(texts, ["Open Lumitron", "Hot corner", "", "Restart panel", "Restart Lumitron (PC app)", "Quit Lumitron"])
+        self.assertEqual(texts, ["Open Lumitron", "Hot corner", "", "Restart panel", "Hard restart panel", "Restart Lumitron (PC app)", "Quit Lumitron"])
         with_login = [i.text for i in TrayMenu(FakeActions(), autostart=FakeAutostart()).items]
-        self.assertEqual(with_login, ["Open Lumitron", "Hot corner", "Start at login", "", "Restart panel", "Restart Lumitron (PC app)", "Quit Lumitron"])
+        self.assertEqual(with_login, ["Open Lumitron", "Hot corner", "Start at login", "", "Restart panel", "Hard restart panel", "Restart Lumitron (PC app)", "Quit Lumitron"])
         corner = TrayMenu(FakeActions()).items[1]
         self.assertEqual([c.text for c in corner.children],
                          ["Top-left", "Top-right", "Bottom-left", "Bottom-right", "None"])
@@ -380,10 +383,11 @@ class TrayMenuModel(unittest.TestCase):
         self.assertIn(("corner", "none"), acts.log)
         menu.find("Open Lumitron").trigger()
         menu.find("Restart panel").trigger()
+        menu.find("Hard restart panel").trigger()
         menu.find("Restart Lumitron (PC app)").trigger()
         menu.find("Quit Lumitron").trigger()
-        self.assertEqual([e for e in acts.log if e[0] in ("open", "quit", "restart_app", "restart_panel")],
-                         [("open",), ("restart_panel",), ("restart_app",), ("quit",)])
+        self.assertEqual([e for e in acts.log if e[0] in ("open", "quit", "restart_app", "restart_panel", "hard_restart_panel")],
+                         [("open",), ("restart_panel",), ("hard_restart_panel",), ("restart_app",), ("quit",)])
 
         login = menu.find("Start at login")
         login.trigger()

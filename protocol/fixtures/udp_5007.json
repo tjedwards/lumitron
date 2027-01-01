@@ -465,6 +465,8 @@
         "up_s": 0,
         "heap": 1460864,
         "exec_largest": null,
+        "dram_free": null,
+        "dram_largest": null,
         "driver": "mock",
         "perf": null,
         "ok": true,

@@ -275,13 +275,45 @@ RESTART_KEYS = ("device_id", "version", "reset_cause", "uptime_ms", "power", "wi
 def restart(port: str, transport: Any = None) -> dict[str, Any]:
     """"Restart panel" over USB: stop the app, read why it last reset, then reset it. Blocking.
     Never toggles DTR/RTS (on the S3's native USB that can land in the ROM bootloader). A board that is wedged
-    (USB enumerated, no REPL) raises PanelUsbError: only unplugging it helps then."""
+    (USB enumerated, no REPL) raises PanelUsbError: only hard_restart() or unplugging it helps then."""
     panel = Panel.open(port, transport)
     try:
         info = panel.info()
     finally:
         panel.reset()
     return {"board": {k: info.get(k) for k in RESTART_KEYS}}
+
+
+def hard_restart(port: str, transport: Any = None, *,
+                 find_ports: Callable[[], list[Any]] | None = None,
+                 run_hard_reset: Callable[[str], None] | None = None,
+                 wait_mp: Callable[..., str | None] | None = None) -> dict[str, Any]:
+    """"Hard restart panel" over USB: recovers a board stuck in ROM download mode (303a:1001) via esptool's
+    hardware RTS reset, or forces a reset on a MicroPython port (raw REPL reset, falling back to esptool)."""
+    usb = pi.port_info(port, find_ports)
+    if usb is not None and pi.is_blank(usb):
+        try:
+            pi.hard_reset(port, run=run_hard_reset)
+        except pi.InstallError as e:
+            raise PanelUsbError(str(e)) from e
+        mp_port = (wait_mp or pi.wait_for_micropython)(timeout_s=10.0, find_ports=find_ports)
+        if mp_port is None:
+            raise PanelUsbError(
+                "hard reset ran, but the board stayed in bootloader mode (it may have no Lumitron firmware yet: "
+                "use Set up panel in the Manager to install it)"
+            )
+        return {"method": "esptool", "port": mp_port, "board": {}}
+
+    try:
+        panel = Panel.open(port, transport)
+        panel.reset()
+        return {"method": "repl", "port": port, "board": {}}
+    except PanelUsbError:
+        try:
+            pi.hard_reset(port, run=run_hard_reset)
+        except pi.InstallError as e:
+            raise PanelUsbError(str(e)) from e
+        return {"method": "esptool", "port": port, "board": {}}
 
 
 def rollback(port: str, transport: Any = None) -> dict[str, Any]:
@@ -674,8 +706,8 @@ class SetupService:
         if not found:
             return False, "no Lumitron panel on USB"
         if pi.is_blank(found[0]):
-            return False, (f"the board on {found[0].device} has no Lumitron firmware yet: use Set up panel in the "
-                           "Manager to install it")
+            return False, (f"the board on {found[0].device} is in bootloader mode (or has no firmware yet): "
+                           "try Hard restart panel, or use Set up panel in the Manager to install firmware")
         async with self._usb:
             try:
                 res = await asyncio.to_thread(restart, found[0].device, self._transport(found[0].device))
@@ -683,6 +715,24 @@ class SetupService:
                 return False, f"{e}. {_POWER_CYCLE_HINT}"
         b = res["board"]
         return True, f"restarted {b.get('device_id') or 'the panel'} (it last started after a {b.get('reset_cause')} reset)"
+
+    async def hard_restart_usb_panel(self, ports: Callable[[], list[Any]] | None = None) -> tuple[bool, str]:
+        """Tray "Hard restart panel": hardware-reset the first Espressif board on USB (works from ROM bootloader)."""
+        if self.busy or self._usb.locked():
+            return False, "a panel setup is running"
+        found = [p for p in await asyncio.to_thread(ports or panel_usb.find_ports) if p.espressif]
+        if not found:
+            return False, "no Lumitron panel on USB"
+        async with self._usb:
+            try:
+                res = await asyncio.to_thread(
+                    hard_restart, found[0].device, self._transport(found[0].device), find_ports=ports,
+                )
+            except PanelUsbError as e:
+                return False, f"{e}. {_POWER_CYCLE_HINT}"
+        if res.get("method") == "esptool":
+            return True, "hard-restarted out of bootloader mode; give it a minute to rejoin Wi-Fi"
+        return True, "hard-restarted over USB; give it a minute to rejoin Wi-Fi"
 
     async def http(self, method: str, path: str, raw: bytes, headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
         import json
@@ -724,14 +774,21 @@ class SetupService:
             port = data.get("port")
             if not isinstance(port, str) or not port:
                 return 400, {"error": 'POST {"port": "..."}'}
+            hard = bool(data.get("hard"))
             async with self._usb:
                 try:
-                    res = await asyncio.to_thread(restart, port, self._transport(port))
+                    if hard:
+                        res = await asyncio.to_thread(hard_restart, port, self._transport(port))
+                    else:
+                        res = await asyncio.to_thread(restart, port, self._transport(port))
                 except PanelUsbError as e:
-                    logger.warning("Restart panel over USB: %s", e)
+                    logger.warning("%s panel over USB: %s", "Hard-restart" if hard else "Restart", e)
                     return 502, {"error": f"{e}. {_POWER_CYCLE_HINT}."}
-            logger.info("Restart panel over USB: %s (last reset: %s)", res["board"].get("device_id"),
-                        res["board"].get("reset_cause"))
+            if hard:
+                logger.info("Hard-restarted panel over USB (%s, method=%s)", port, res.get("method"))
+            else:
+                logger.info("Restart panel over USB: %s (last reset: %s)", res["board"].get("device_id"),
+                            res["board"].get("reset_cause"))
             return 200, res
         if path == "/lumitron/setup/rollback":
             port = data.get("port")

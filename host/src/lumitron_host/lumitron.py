@@ -581,7 +581,8 @@ class LumitronController(LumitronApiMixin):
             logger.debug("Lumitron diag unavailable: %s", err)
             return
         self._diag_boot = boot
-        self.diag = {k: r.get(k) for k in ("boot", "temp_c", "max_c", "up_s", "heap", "exec_largest")}
+        self.diag = {k: r.get(k) for k in ("boot", "temp_c", "max_c", "up_s", "heap", "exec_largest",
+                                           "dram_free", "dram_largest")}
         self.temp_at = time.time()
         self._sample_health()
         self._hold["temp"] = now + TEMP_REFRESH_S
@@ -611,7 +612,7 @@ class LumitronController(LumitronApiMixin):
             return
         if self.host != host or self.boot_id != boot or self.diag is None or not r.get("ok"):
             return
-        for k in ("temp_c", "max_c", "up_s", "heap", "exec_largest"):
+        for k in ("temp_c", "max_c", "up_s", "heap", "exec_largest", "dram_free", "dram_largest"):
             self.diag[k] = r.get(k)
         self.temp_at = time.time()
         self._sample_health()

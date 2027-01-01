@@ -49,6 +49,9 @@ class TrayActions(Protocol):
     def restart_panel(self) -> None:
         """Restart the panel over its USB cable (raw REPL reset; never DTR/RTS)."""
 
+    def hard_restart_panel(self) -> None:
+        """Hardware-reset the panel over USB via esptool (recovers ROM download mode)."""
+
 
 @dataclass
 class MenuItem:
@@ -114,6 +117,8 @@ class TrayMenu:
         items.append(MenuItem(separator=True))
         # Recovery without Task Manager or a terminal: the panel over its USB cable, or the PC app itself.
         items.append(MenuItem("Restart panel", on_trigger=lambda _c: self.actions.restart_panel()))
+        if callable(getattr(self.actions, "hard_restart_panel", None)):
+            items.append(MenuItem("Hard restart panel", on_trigger=lambda _c: self.actions.hard_restart_panel()))
         items.append(MenuItem("Restart Lumitron (PC app)", on_trigger=lambda _c: self.actions.restart_app()))
         items.append(MenuItem("Quit Lumitron", on_trigger=lambda _c: self.actions.quit()))
         return items
@@ -282,6 +287,9 @@ class HttpTrayActions:
 
     def restart_panel(self) -> None:
         self._fire("POST", "/panel-restart", {}, {"X-Lumitron": "panel-restart"})
+
+    def hard_restart_panel(self) -> None:
+        self._fire("POST", "/panel-hard-restart", {}, {"X-Lumitron": "panel-hard-restart"})
 
     def can_grab(self) -> bool:
         try:

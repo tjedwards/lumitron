@@ -327,6 +327,28 @@ def _esptool_flash(port: str, image: Path) -> None:
         cmds.reset_chip(esp, "hard-reset")
 
 
+def _esptool_hard_reset(port: str) -> None:
+    from esptool import cmds  # heavy: only when resetting via ROM bootloader
+
+    with cmds.detect_chip(port) as esp:
+        cmds.reset_chip(esp, "hard-reset")
+
+
+def hard_reset(port: str, run: Callable[[str], None] | None = None) -> None:
+    """Hardware-reset an ESP32-S3 via esptool's RTS pulse (recovers boards stuck in ROM download mode)."""
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            (run or _esptool_hard_reset)(port)
+    except InstallError:
+        raise
+    except ImportError as e:
+        raise InstallError("this install of the app can't hard-reset boards (esptool is missing)") from e
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - esptool's FatalError, serial errors, its sys.exit
+        logger.warning("esptool hard-reset failed on %s: %s\n%s", port, e, out.getvalue()[-2000:])
+        raise InstallError(f"hard reset failed ({e})") from e
+
+
 def flash(port: str, image: Path, run: Callable[[str, Path], None] | None = None) -> None:
     """Erase the board and write the image. esptool's console output is captured (a windowed app has no stdout)
     and logged only on failure."""
