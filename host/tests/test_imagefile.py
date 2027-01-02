@@ -212,6 +212,19 @@ class FitTests(unittest.TestCase):
         self.assertEqual(len(half), 21 * 32 * 3)
         self.assertEqual(half[:3], rgb_big[:3])
         self.assertEqual(half[3:6], rgb_big[6:9])
+        # 32x21 -> 31x21 drops rightmost column; 31x21 -> 32x21 pads black rightmost column
+        rgb_32l = _sample_rgb(32, 21)
+        trimmed_l = img.fit_rgb(32, 21, rgb_32l, 31, 21)
+        self.assertEqual(len(trimmed_l), 31 * 21 * 3)
+        self.assertEqual(trimmed_l[:31 * 3], rgb_32l[:31 * 3])
+        padded_l = img.fit_rgb(31, 21, trimmed_l, 32, 21)
+        self.assertEqual(len(padded_l), 32 * 21 * 3)
+        self.assertEqual(padded_l[31 * 3:32 * 3], b"\x00\x00\x00")
+        # Rotated mismatch mentions portrait/landscape
+        with self.assertRaises(img.ImageFileError) as ctx_rot:
+            img.fit_rgb(21, 32, rgb_32, 32, 21)
+        self.assertIn("portrait", str(ctx_rot.exception))
+        self.assertIn("landscape", str(ctx_rot.exception))
         # Never upscales or mismatches
         with self.assertRaises(img.ImageFileError) as ctx:
             img.fit_rgb(16, 16, _sample_rgb(16, 16), 21, 32)

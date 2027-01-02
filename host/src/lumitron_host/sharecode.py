@@ -321,6 +321,12 @@ def fit(pic: Picture, cols: int, rows: int) -> Picture:
     elif (w, h, cols, rows) == (21, 31, 21, 32):
         dark = min(range(len(pal)), key=lambda i: (sum(pal[i]), i))
         frames = [f + bytes([dark]) * 21 for f in pic.frames]
+    elif (w, h, cols, rows) == (32, 21, 31, 21):
+        frames = [b"".join(f[y * 32:y * 32 + 31] for y in range(21)) for f in pic.frames]
+    elif (w, h, cols, rows) == (31, 21, 32, 21):
+        dark = min(range(len(pal)), key=lambda i: (sum(pal[i]), i))
+        pad = bytes([dark])
+        frames = [b"".join(f[y * 31:(y + 1) * 31] + pad for y in range(21)) for f in pic.frames]
     elif (w + 1) // 2 == cols and (h + 1) // 2 == rows:
         frames = [bytes(f[(2 * y) * w + 2 * x] for y in range(rows) for x in range(cols)) for f in pic.frames]
     else:

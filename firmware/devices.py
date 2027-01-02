@@ -241,31 +241,48 @@ def get_device_config(profile_override=None):
     cfg.setdefault("name", ("lumitron-" + dev) if dev else ("desktop-" + prof))
     cfg["profile"] = prof
     cfg["device_id"] = dev
+    cfg["phys_cols"] = cfg["cols"]
+    cfg["phys_rows"] = cfg["rows"]
     cfg["num_leds"] = cfg["cols"] * cfg["leds_per_col"]
     seed_rng()
     return cfg
 
 
+def effective_dims(cfg, landscape=False):
+    """Logical (cols, rows) for the given orientation (swapped in landscape)."""
+    pc = cfg.get("phys_cols", cfg["cols"])
+    pr = cfg.get("phys_rows", cfg["rows"])
+    return (pr, pc) if landscape else (pc, pr)
+
+
 def get_pixel_index(x, y, cfg):
     top, lpc = cfg["topology"], cfg["leds_per_col"]
+    pc = cfg.get("phys_cols", cfg["cols"])
+    pr = cfg.get("phys_rows", cfg["rows"])
     if top == "serpentine":
-        return x * lpc + (y if x % 2 == 0 else cfg["rows"] - 1 - y)
+        return x * lpc + (y if x % 2 == 0 else pr - 1 - y)
     if top == "interleaved_column":
         o = cfg["origin"]
         if o not in ("bottom_left", "bottom_right", "top_left", "top_right"):
             raise ValueError("bad origin: %s" % o)
-        col = (cfg["cols"] - 1 - x) if o.endswith("_right") else x
-        ya = (cfg["rows"] - 1 - y) if o.startswith("top_") else y
+        col = (pc - 1 - x) if o.endswith("_right") else x
+        ya = (pr - 1 - y) if o.startswith("top_") else y
         cb = col * lpc
         return cb + (ya // 2) if ya % 2 == 0 else cb + lpc - 1 - (ya // 2)
     raise ValueError("bad topology: %s/%s" % (top, cfg["origin"]))
 
 
-def build_index_table(cfg, invert_x=False, invert_y=False):
-    cols, rows = cfg["cols"], cfg["rows"]
+def build_index_table(cfg, invert_x=False, invert_y=False, landscape=False):
+    pc = cfg.get("phys_cols", cfg["cols"])
+    pr = cfg.get("phys_rows", cfg["rows"])
+    cols, rows = (pr, pc) if landscape else (pc, pr)
     out = []
     for y in range(rows):
-        yy = (rows - 1 - y) if invert_y else y
+        ly = (rows - 1 - y) if invert_y else y
         for x in range(cols):
-            out.append(get_pixel_index((cols - 1 - x) if invert_x else x, yy, cfg))
+            lx = (cols - 1 - x) if invert_x else x
+            if landscape:
+                out.append(get_pixel_index(pc - 1 - ly, lx, cfg))
+            else:
+                out.append(get_pixel_index(lx, ly, cfg))
     return tuple(out)

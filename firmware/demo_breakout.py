@@ -558,25 +558,28 @@ async def run(ctx):
     scale_x = cols / 11.0
     scale_y = rows / 16.0
     speed_scale = 0.5 * (scale_x + scale_y)
-    is_hires = (cols >= 18 and rows >= 28)
+    is_hires = (cols >= 18 and rows >= 28) or (cols * rows >= 400)
+    wide = cols > rows
 
     center_x = (cols - 1) * 0.5
-    paddle_home_y = 2.0 if is_hires else 1.0
+    paddle_home_y = 1.0 if wide else (2.0 if is_hires else 1.0)
     paddle_hw = 2 if is_hires else 1
     paddle_hit_h = 2.5 if is_hires else 1.5
     paddle_min_x = float(paddle_hw)
     paddle_max_x = float(cols - 1 - paddle_hw)
-    paddle_max_spd = 0.44 * scale_x
+    paddle_max_spd = 0.44 * (speed_scale if wide else scale_x)
     max_x_wall = float(cols - 1)
     max_y_wall = float(rows - 1)
     two_max_x = 2.0 * max_x_wall
 
-    ball_init_vx = 0.18 * scale_x
-    ball_init_vy = 0.28 * scale_y
-    ball_max_vx = 0.34 * scale_x
-    ball_min_vy = 0.22 * scale_y
-    ball_max_vy = 0.42 * scale_y
-    ball_launch_vy = 0.35 * scale_y
+    bsx = speed_scale if wide else scale_x
+    bsy = speed_scale if wide else scale_y
+    ball_init_vx = 0.18 * bsx
+    ball_init_vy = 0.28 * bsy
+    ball_max_vx = 0.34 * bsx
+    ball_min_vy = 0.22 * bsy
+    ball_max_vy = 0.42 * bsy
+    ball_launch_vy = 0.35 * bsy
     trail_max = 4 if is_hires else 2
 
     tnt_rad = 2 if is_hires else 1

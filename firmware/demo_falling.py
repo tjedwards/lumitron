@@ -91,7 +91,7 @@ class _FallingSim:
         self.cols = cols
         self.rows = rows
         self.n = cols * rows
-        self.hi_res = cols >= 20 and rows >= 28
+        self.hi_res = (cols >= 20 and rows >= 28) or (cols * rows >= 400)
         self.area_scale = self.n / 176.0
         self.row_scale = rows / 16.0
         self.drop_interval = 1 if self.hi_res else 2

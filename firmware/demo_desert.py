@@ -35,7 +35,7 @@ import math
 import random
 
 import lumitron_parallax as P
-from lumitron_parallax import ROWS, SX, SY, lerp, rint, chance, S
+from lumitron_parallax import lerp, rint, chance, S
 
 FIXED_THEME = None               # e.g. "Dune Sunset" to stay on one theme (or env LUMITRON_DESERT)
 SPEED = 1.0                      # Scroll speed scale for every layer (0.5 = half speed, 2.0 = double)
@@ -47,7 +47,7 @@ SPEED = 1.0                      # Scroll speed scale for every layer (0.5 = hal
 def _base_y(ly, ax, p):
     """Anchor row: explicit cy (reference rows, for ground-less layers) or the ground line."""
     if "cy" in p:
-        return int(random.randint(p["cy"][0], p["cy"][1]) * SY)
+        return int(random.randint(p["cy"][0], p["cy"][1]) * P.SY)
     return ly.ground_h(ax)
 
 
@@ -57,7 +57,7 @@ def bld_cloud(cv, ax, ly, p):
     base = pal["cloud"]
     hi = pal["cloud_hi"]
     dk = pal["cloud_dk"]
-    W = rint(p.get("w", (6, 12)), SX)
+    W = rint(p.get("w", (6, 12)), P.SX)
     cy = _base_y(ly, ax, p)
     n = max(2, W // 3)
     circ = []
@@ -65,7 +65,7 @@ def bld_cloud(cv, ax, ly, p):
         t = (i + 0.5) / n
         cx = ax - W * 0.5 + t * W + random.uniform(-0.6, 0.6)
         mid = 1.0 - abs(t - 0.5) * 1.6
-        r = (1.2 + random.uniform(0.2, 1.1) + mid * W * 0.12) * SY
+        r = (1.2 + random.uniform(0.2, 1.1) + mid * W * 0.12) * P.SY
         circ.append((cx, cy + r * 0.2, r))
     ll = 1 if ly.light_left else -1
     x0 = int(ax - W * 0.5 - 3)
@@ -105,7 +105,7 @@ def bld_cloud(cv, ax, ly, p):
         bx1 = max(body)
         n = int(W * spread + 1.5)
         for row, cc, nn in ((cy, dk, n), (cy + 1, base, n // 2)):
-            if not 0 <= row < ROWS:
+            if not 0 <= row < P.ROWS:
                 continue
             o = row * 3
             sc = (sky[o], sky[o + 1], sky[o + 2])
@@ -121,7 +121,7 @@ def bld_streak(cv, ax, ly, p):
     pal = ly.pal
     c = pal["streak"]
     c2 = pal.get("streak_dk", c)
-    L = rint(p.get("len", (5, 12)), SX)
+    L = rint(p.get("len", (5, 12)), P.SX)
     y = _base_y(ly, ax, p)
     x0 = ax - L // 2
     for i in range(L):
@@ -141,8 +141,8 @@ def bld_streak(cv, ax, ly, p):
 def _peak(cv, ax, ly, p):
     """Volcanic / eroded cone with sunlit and shadowed flanks and gullies."""
     pal = ly.pal
-    W = rint(p.get("w", (6, 12)), SX)
-    H = rint(p.get("h", (6, 14)), SY)
+    W = rint(p.get("w", (6, 12)), P.SX)
+    H = rint(p.get("h", (6, 14)), P.SY)
     ll = 1 if ly.light_left else -1
     gy = ly.ground_h(ax)
     half = W * 0.5
@@ -183,8 +183,8 @@ def bld_mesa(cv, ax, ly, p):
     if style == "peak":
         _peak(cv, ax, ly, p)
         return
-    W = rint(p.get("w", (6, 12)), SX)
-    H = rint(p.get("h", (6, 14)), SY)
+    W = rint(p.get("w", (6, 12)), P.SX)
+    H = rint(p.get("h", (6, 14)), P.SY)
     ll = 1 if ly.light_left else -1
     gy = ly.ground_h(ax)
     tal_f = random.uniform(0.36, 0.48)
@@ -324,8 +324,8 @@ def bld_slick(cv, ax, ly, p):
     dk = pal["slick_dk"]
     glow = pal.get("slick_glow", hi)
     deep = pal.get("slick_deep", dk)
-    W = rint(p.get("w", (10, 18)), SX)
-    H = rint(p.get("h", (4, 9)), SY)
+    W = rint(p.get("w", (10, 18)), P.SX)
+    H = rint(p.get("h", (4, 9)), P.SY)
     cy = _base_y(ly, ax, p)
     ll = 1 if ly.light_left else -1
     n = random.randint(3, 5)
@@ -387,15 +387,15 @@ def bld_wall(cv, ax, ly, p):
     base = pal["mesa"]
     dk = pal["mesa_dk"]
     st = pal.get("mesa_st", dk)
-    W = rint(p.get("w", (5, 9)), SX)
+    W = rint(p.get("w", (5, 9)), P.SX)
     gy = ly.ground_h(ax)
     ph1 = random.uniform(0, 6.283)
     ph2 = random.uniform(0, 6.283)
     ledge = random.randint(3, 5)
     ll = 1 if ly.light_left else -1
-    H = rint(p.get("h", (11, 16)), SY)
+    H = rint(p.get("h", (11, 16)), P.SY)
     top_c = pal.get("mesa_top", hi)
-    for y in range(gy - 1, min(ROWS, gy + H + 1)):
+    for y in range(gy - 1, min(P.ROWS, gy + H + 1)):
         k = y - gy
         step = k // ledge
         jl = int(1.5 * math.sin(step * 1.7 + ph1) + 1.5)
@@ -437,7 +437,7 @@ def bld_saguaro(cv, ax, ly, p):
     hi = pal["cac_hi"]
     dk = pal["cac_dk"]
     gy = _base_y(ly, ax, p)
-    H = rint(p.get("h", (6, 11)), SY)
+    H = rint(p.get("h", (6, 11)), P.SY)
     w = rint(p["w"]) if "w" in p else (2 if H >= 7 else 1)
     ll = 1 if ly.light_left else -1
     x0 = ax - w // 2
@@ -554,7 +554,7 @@ def bld_agave(cv, ax, ly, p):
     hi = pal["agave_hi"]
     dk = pal.get("agave_dk", c)
     gy = _base_y(ly, ax, p)
-    L = rint(p.get("len", (2, 4)), SY)
+    L = rint(p.get("len", (2, 4)), P.SY)
     ll = 1 if ly.light_left else -1
     angs = (-1.25, -0.8, -0.35, 0.0, 0.35, 0.8, 1.25)
     for a in angs:
@@ -583,7 +583,7 @@ def bld_brush(cv, ax, ly, p):
     c = pal["brush"]
     hi = pal["brush_hi"]
     gy = _base_y(ly, ax, p)
-    H = rint(p.get("h", (2, 4)), SY)
+    H = rint(p.get("h", (2, 4)), P.SY)
     for _ in range(random.randint(3, 5)):
         x = ax + random.randint(-1, 1)
         out = -1 if x < ax else (1 if x > ax else random.choice((-1, 1)))
@@ -648,7 +648,7 @@ def bld_palm(cv, ax, ly, p):
     tr_hi = pal.get("palm_tr_hi", tr)
     cols = (pal["palm_hi"], pal["palm"], pal["palm_dk"])
     gy = _base_y(ly, ax, p)
-    H = rint(p.get("h", (7, 12)), SY)
+    H = rint(p.get("h", (7, 12)), P.SY)
     big = H >= 10
     side = random.choice((-1, 1))
     lean = side * random.uniform(0.8, 2.6) * H / 12.0
@@ -693,7 +693,7 @@ def bld_rock(cv, ax, ly, p):
     hi = pal["rock_hi"]
     dk = pal["rock_dk"]
     rim = pal.get("rock_rim")
-    R = rint(p.get("r", (1, 3)), SX)
+    R = rint(p.get("r", (1, 3)), P.SX)
     cy = _base_y(ly, ax, p)
     ll = 1 if ly.light_left else -1
     lobes = [(ax, cy, R)]

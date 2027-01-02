@@ -60,6 +60,7 @@ SCENES = {
     "blackcat": {
         "module": "demo_blackcat", "params": {}, "title": "Black Cat", "kind": "ambient",
         "max_brightness": 0.15, "hdr": False, "needs_pc": False,
+        "orientations": ("portrait",),
         "options": [
             {
                 "key": "mood", "label": "Mood", "type": "choice",
@@ -110,6 +111,7 @@ SCENES = {
     "torch": {
         "module": "demo_torch", "params": {}, "title": "Wall Torch", "kind": "ambient",
         "max_brightness": 0.30, "hdr": True, "needs_pc": False,
+        "orientations": ("portrait",),
         "options": [
             {
                 "key": "flame", "label": "Flame", "type": "choice",
@@ -960,15 +962,28 @@ SCENES = {
 }
 
 DEFAULT_SCENE = "forest"
+LANDSCAPE_FALLBACK = "aurora"
 RANDOM_SCENE = "random"
 RANDOM_DEFAULT_S = 30
 
 
-def random_pool():
+def supports_orientation(name, landscape=False):
+    """True when scene `name` can run in the requested orientation."""
+    reg = SCENES.get(name)
+    if reg is None:
+        return False
+    ors = reg.get("orientations")
+    if not ors:
+        return True
+    return ("landscape" if landscape else "portrait") in ors
+
+
+def random_pool(landscape=False):
     """Scenes "random" cycles through: every ambient and clock scene but blank, marquee and itself.
     Live scenes (screen mirror, mouse) need the PC streaming to them, and notify scenes are never selectable."""
     return [n for n, e in SCENES.items()
-            if e.get("kind") in ("ambient", "clock") and n not in ("blank", "marquee", RANDOM_SCENE)]
+            if e.get("kind") in ("ambient", "clock") and n not in ("blank", "marquee", RANDOM_SCENE)
+            and supports_orientation(n, landscape)]
 
 # Built-in "blank" scene (module == "scenes"): black frames through Output so overlays still draw.
 TITLE = "BLANK"

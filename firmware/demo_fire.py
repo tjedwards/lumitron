@@ -487,7 +487,7 @@ def _build_campfire_logs(cols, rows):
     if rows < 12:
         return out
     cx = (cols - 1) * 0.5
-    log_h = 6 if rows >= 24 else 3
+    log_h = 6 if rows >= 24 else (4 if cols >= 24 else 3)
     sx = cols / 21.0
     sy = rows / 32.0
     ax0, ay0, ax1, ay1 = 1.5 * sx, 0.7 * sy, 18.0 * sx, 3.8 * sy
@@ -567,7 +567,7 @@ def _draw_campfire_logs(fb, log_cells, sim_ms):
 def _draw_candle_base(fb, cols, rows, sim_ms):
     """Draw centered cream wax stub, glowing wick, and rounded sapphire combustion cup."""
     cx2 = cols - 1
-    wax_top = 3 if rows >= 24 else 1
+    wax_top = 3 if rows >= 24 else (2 if cols >= 24 else 1)
     wick_y = wax_top + (2 if rows >= 24 else 1)
     wax_hw2 = 5 if cols >= 18 else 3
     flick_q8 = 230 + ((SIN_LUT[((sim_ms * 396) >> 10) & 255] * 26) >> 8)
@@ -685,15 +685,16 @@ async def run(ctx):
     candle_inv_br_q8 = int(round(256.0 / (w_rad_c * 1.18)))
 
     # Preallocated roaming thermal jet slots in Q8 fixed-point (zero per-frame float allocs)
-    n_jets = 3 if cols < 16 else MAX_JETS
-    j_x = array("i", [0] * MAX_JETS)
-    j_vx = array("i", [0] * MAX_JETS)
-    j_age = array("i", [0] * MAX_JETS)
-    j_dur = array("i", [10] * MAX_JETS)
-    j_amp = array("i", [256] * MAX_JETS)
-    j_w16 = array("i", [512] * MAX_JETS)
-    j_inv_w = array("i", [256] * MAX_JETS)
-    j_env = array("i", [0] * MAX_JETS)
+    max_jets = 6 if cols >= 28 else MAX_JETS
+    n_jets = 6 if cols >= 28 else (3 if cols < 16 else MAX_JETS)
+    j_x = array("i", [0] * max_jets)
+    j_vx = array("i", [0] * max_jets)
+    j_age = array("i", [0] * max_jets)
+    j_dur = array("i", [10] * max_jets)
+    j_amp = array("i", [256] * max_jets)
+    j_w16 = array("i", [512] * max_jets)
+    j_inv_w = array("i", [256] * max_jets)
+    j_env = array("i", [0] * max_jets)
 
     # Preallocated particle pool in Q8 fixed-point: kind 0 = ember spark, kind 1 = flame wisp
     p_active = bytearray(MAX_PARTICLES)
@@ -820,17 +821,17 @@ async def run(ctx):
                 p_ph[idx] = bits(8)
                 return
 
-    for j in range(MAX_JETS):
+    for j in range(max_jets):
         spawn_jet(j, "classic")
         # Stagger initial phases evenly so multiple tongues are always active
-        j_age[j] = (j_dur[j] * (j * 5 + 1)) // (MAX_JETS * 5)
+        j_age[j] = (j_dur[j] * (j * 5 + 1)) // (max_jets * 5)
 
     sim_ms = 0
     scroll1_q8 = 0
     scroll2_q8 = 0
     wind_scroll_q8 = 0
     sim_acc_q8 = 0
-    wick_row = (3 if rows >= 24 else 1) + (2 if rows >= 24 else 1)
+    wick_row = (3 if rows >= 24 else (2 if cols >= 24 else 1)) + (2 if rows >= 24 else 1)
 
     def step_sim(pal, t_q8, w_q8, e_q8):
         nonlocal scroll1_q8, scroll2_q8, wind_scroll_q8

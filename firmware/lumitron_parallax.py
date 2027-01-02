@@ -51,6 +51,7 @@ CB = ROWS * 3                    # Bytes per frame column (column-major RGB)
 FB_BYTES = COLS * CB
 SX = COLS / 21.0                 # Horizontal size scale vs. 21x32 reference
 SY = ROWS / 32.0                 # Vertical size scale vs. 21x32 reference
+G_SY = SY                        # Ground height scale (lowered camera angle in landscape)
 
 BRIGHTNESS = 0.30                # Peak brightness for source white (255) after the LED curve
 FRAME_DELAY_MS = 40              # ~25 FPS (np.write of 693 LEDs alone is ~21 ms)
@@ -146,6 +147,33 @@ B_OFF = np.ORDER[2]
 
 # Byte offset into np.buf for each column-major frame pixel p = x * ROWS + y
 IDX_BUF = array("H", [IDX_FLAT[y * COLS + x] * 3 for x in range(COLS) for y in range(ROWS)])
+
+
+def reconfigure(cfg, idx_flat=None):
+    """Update module geometry globals for the active panel dimensions (supports live portrait/landscape)."""
+    global CFG, IDX_FLAT, PIN_NUM, NUM_COLS, NUM_ROWS, NUM_LEDS, NUM_PIXELS
+    global ROWS, COLS, CB, FB_BYTES, SX, SY, G_SY, IDX_BUF, ACTIVE_BUDGET_MA
+    CFG = cfg
+    PIN_NUM = cfg["pin"]
+    NUM_COLS = cfg["cols"]
+    NUM_ROWS = cfg["rows"]
+    NUM_LEDS = cfg["num_leds"]
+    NUM_PIXELS = NUM_COLS * NUM_ROWS
+    ROWS = NUM_ROWS
+    COLS = NUM_COLS
+    CB = ROWS * 3
+    FB_BYTES = COLS * CB
+    SY = ROWS / 32.0
+    if COLS > ROWS:
+        # Landscape: compact proportional horizontal scale + lower camera ground line for a wider horizon
+        SX = max(0.55, SY * 1.15)
+        G_SY = SY * 0.68
+    else:
+        SX = COLS / 21.0
+        G_SY = SY
+    IDX_FLAT = idx_flat if idx_flat is not None else devices.build_index_table(cfg, landscape=COLS > ROWS)
+    IDX_BUF = array("H", [IDX_FLAT[y * COLS + x] * 3 for x in range(COLS) for y in range(ROWS)])
+    ACTIVE_BUDGET_MA = max(200.0, MAX_CURRENT_MA - NUM_LEDS * LED_QUIESCENT_MA)
 
 
 ticks_ms = lumitron_run.ticks_ms
@@ -888,8 +916,8 @@ class Layer:
         self.speed = spec["speed"]
         self.light_left = theme["light_left"]
         g = spec.get("ground")
-        self.g_base = g[0] * SY if g else 0
-        self.g_amp = g[1] * SY if g else 0
+        self.g_base = g[0] * G_SY if g else 0
+        self.g_amp = g[1] * G_SY if g else 0
         self.gp1 = random.uniform(0, 6.283)
         self.gp2 = random.uniform(0, 6.283)
         # Ground shape: "sine" (rolling forest floor), "ridge" (peaky ranges), "dune" (lopsided swells)
@@ -1687,7 +1715,7 @@ class Scene:
         sp: {"x", "y" (panel px, may be below the horizon), "r", "core", "rim",
              "glow": (color, radius, amount), "stretch" (<1 = wider glow), "hdr" (PWM peak)}
         """
-        sx = sp["x"] * SX
+        sx = sp["x"] * (COLS / 21.0)
         sy = sp["y"] * SY
         r = sp["r"] * min(SX, SY)
         gc, gr, ga = sp.get("glow", ((0, 0, 0), 1.0, 0.0))
@@ -1826,6 +1854,7 @@ async def run_scene(ctx, themes, title, fixed_theme=None, env_var=None, speed=1.
     """
     global TITLE, SUBSTEPS
     TITLE = title
+    reconfigure(ctx.cfg, ctx.idx_flat)
     if IS_MICROPYTHON and SUBSTEPS > 1:
         # In-between column caches cost roughly 80 KB per scene at SUBSTEPS = 4
         # (2 scenes live during a crossfade); step down on small heaps.

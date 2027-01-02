@@ -8,8 +8,11 @@ Rectangle {
     property string title: ""
     property string source: ""            // "lumitron_assets/<name>.png", relative to lumitron_host/
     property string tint: ""
-    implicitWidth: 63
-    implicitHeight: 93
+    property bool landscapeOnly: false
+    readonly property int gridCols: landscapeOnly ? 31 : 21
+    readonly property int gridRows: landscapeOnly ? 21 : 31
+    implicitWidth: landscapeOnly ? 93 : 63
+    implicitHeight: landscapeOnly ? 63 : 93
     color: img.visible ? "#000000" : tint !== "" ? tint : hashColor(name)
 
     function hashColor(s) {
@@ -35,19 +38,20 @@ Rectangle {
         color: "white"; style: Text.Raised; styleColor: "#60000000"
         font { bold: true; pixelSize: Math.max(8, thumb.width * 0.32) }
     }
-    Canvas {         // LED-dot look: dark gaps between the 21x31 cells, when cells are big enough
+    Canvas {         // LED-dot look: dark gaps between the panel cells, when cells are big enough
         anchors.fill: parent
-        visible: img.visible && thumb.width / 21 >= 3
+        visible: img.visible && thumb.width / thumb.gridCols >= 3
         onWidthChanged: requestPaint()
         onHeightChanged: requestPaint()
         onVisibleChanged: requestPaint()
         onPaint: {
             var ctx = getContext("2d");
             ctx.reset();
-            var cw = width / 21, ch = height / 31, gap = Math.max(1, Math.round(cw * 0.2));
+            var cols = thumb.gridCols, rows = thumb.gridRows;
+            var cw = width / cols, ch = height / rows, gap = Math.max(1, Math.round(cw * 0.2));
             ctx.fillStyle = "rgba(0,0,0,0.55)";
-            for (var x = 0; x <= 21; x++) ctx.fillRect(Math.round(x * cw) - gap / 2, 0, gap, height);
-            for (var y = 0; y <= 31; y++) ctx.fillRect(0, Math.round(y * ch) - gap / 2, width, gap);
+            for (var x = 0; x <= cols; x++) ctx.fillRect(Math.round(x * cw) - gap / 2, 0, gap, height);
+            for (var y = 0; y <= rows; y++) ctx.fillRect(0, Math.round(y * ch) - gap / 2, width, gap);
         }
     }
     Rectangle { anchors.fill: parent; color: "transparent"; border.color: "#26FFFFFF" }

@@ -554,7 +554,7 @@ class Canvas:
         self.rows = rows
         n = cols * rows
         self.n = n
-        self.high_res = cols >= 20 and rows >= 28
+        self.high_res = (cols >= 20 and rows >= 28) or (cols * rows >= 400)
         self.tr = array("H", [0] * n)
         self.tg = array("H", [0] * n)
         self.tb = array("H", [0] * n)
@@ -940,8 +940,13 @@ async def run(ctx):
     rows = ctx.rows
     fb = ctx.fb
     cv = Canvas(cols, rows)
-    base_sens_x = SENS * (cols / 11.0)
-    base_sens_y = SENS * (rows / 16.0)
+    if cols > rows:
+        iso = math.sqrt((cols * rows) / 176.0)
+        base_sens_x = SENS * iso
+        base_sens_y = SENS * iso
+    else:
+        base_sens_x = SENS * (cols / 11.0)
+        base_sens_y = SENS * (rows / 16.0)
     last_pal_param = ctx.param("palette", "starlight")
     pal_idx = palette_index(last_pal_param)
     high_res = cv.high_res
@@ -972,8 +977,10 @@ async def run(ctx):
         last_pkt = last_active  # a panel nobody talks to starts bouncing after offline_ms
         offline = False
         idle_bouncing = False
-        bvx = BOUNCE_VX * (cols / 11.0) * (1.0 if rand() < 0.5 else -1.0)
-        bvy = BOUNCE_VY * (rows / 16.0) * (1.0 if rand() < 0.5 else -1.0)
+        b_sx = math.sqrt((cols * rows) / 176.0) if cols > rows else (cols / 11.0)
+        b_sy = math.sqrt((cols * rows) / 176.0) if cols > rows else (rows / 16.0)
+        bvx = BOUNCE_VX * b_sx * (1.0 if rand() < 0.5 else -1.0)
+        bvy = BOUNCE_VY * b_sy * (1.0 if rand() < 0.5 else -1.0)
         err_o = ((rows - 1) * cols + cols - 1) * 3  # top-right pixel
 
         while True:

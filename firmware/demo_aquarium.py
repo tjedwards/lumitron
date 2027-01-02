@@ -694,20 +694,23 @@ def _mood_colors(t, mood_key, out_rgb):
     return meta[idx]
 
 
-def _spawn_bubble(cols, hi, ax=None, start_y=None):
+def _spawn_bubble(cols, hi, ax=None, start_y=None, open_water=False):
     if ax is None:
-        roll = random.random()
-        if hi:
-            ax = 2.0 if roll < 0.35 else (16.5 if roll < 0.78 else 10.0)
-            ax += random.uniform(-1.0, 1.0)
+        if open_water:
+            ax = random.uniform(1.5, max(2.0, cols - 2.5))
         else:
-            ax = 1.5 if roll < 0.5 else 8.5
-            ax += random.uniform(-0.5, 0.5)
+            roll = random.random()
+            if hi:
+                ax = 2.0 if roll < 0.35 else (16.5 if roll < 0.78 else 10.0)
+                ax += random.uniform(-1.0, 1.0)
+            else:
+                ax = 1.5 if roll < 0.5 else 8.5
+                ax += random.uniform(-0.5, 0.5)
     if ax < 0.5:
         ax = 0.5
     elif ax > cols - 1.5:
         ax = cols - 1.5
-    by = (2.5 if hi else 1.5) if start_y is None else start_y
+    by = (0.0 if open_water else (2.5 if hi else 1.5)) if start_y is None else start_y
     vy = random.uniform(2.6, 4.2) if hi else random.uniform(1.6, 2.6)
     return [ax, by, vy, random.uniform(2.2, 3.8), random.uniform(0.0, 6.28)]
 
@@ -741,15 +744,20 @@ def _pick_lane_y(y_lo, y_hi, swimmers, schools):
 
 
 def _spawn_swimmer(kind, cols, rows, hi, start_x=None, start_y=None, force_dir=None,
-                   swimmers=(), schools=()):
+                   swimmers=(), schools=(), open_water=False):
     # [kind, dir, x, y, base_y, spd, phase, state, timer, aux]
     d = force_dir if force_dir is not None else (1 if random.randint(0, 1) == 0 else -1)
-    surf_lim = (rows - 6.5) if hi else (rows - 3.5)
+    surf_lim = (rows - 2.5) if open_water else ((rows - 6.5) if hi else (rows - 3.5))
+    lo_y = 2.5 if open_water else 10.0
 
     if kind == _K_CLOWN:
-        x = start_x if start_x is not None else (random.uniform(2.5, 8.0) if hi else random.uniform(2.0, 6.5))
+        x = start_x if start_x is not None else (
+            random.uniform(3.0, cols - 4.0) if open_water
+            else (random.uniform(2.5, 8.0) if hi else random.uniform(2.0, 6.5))
+        )
         y = start_y if start_y is not None else (
-            _pick_lane_y(11.0, 16.0, swimmers, schools) if hi else _pick_lane_y(5.5, 9.0, swimmers, schools)
+            _pick_lane_y(3.0, rows - 4.0, swimmers, schools) if open_water
+            else (_pick_lane_y(11.0, 16.0, swimmers, schools) if hi else _pick_lane_y(5.5, 9.0, swimmers, schools))
         )
         spd = random.uniform(1.2, 1.8) if hi else random.uniform(0.9, 1.2)
         return [kind, d, x, y, y, spd, random.uniform(0.0, 6.28), 0, random.uniform(1.5, 4.0), 0.0]
@@ -757,45 +765,61 @@ def _spawn_swimmer(kind, cols, rows, hi, start_x=None, start_y=None, force_dir=N
     if kind == _K_SEAHORSE:
         # Keep bobbing higher (y=13.5..19.5) so Seahorse never merges into orange Staghorn coral
         home_x = start_x if start_x is not None else (
-            random.uniform(15.5, 18.0) if random.randint(0, 1) == 0 else random.uniform(2.0, 4.5)
+            random.uniform(3.0, cols - 4.0) if open_water
+            else (random.uniform(15.5, 18.0) if random.randint(0, 1) == 0 else random.uniform(2.0, 4.5))
         )
-        y = start_y if start_y is not None else _pick_lane_y(14.0, 19.5, swimmers, schools)
+        y = start_y if start_y is not None else (
+            _pick_lane_y(4.0, rows - 4.5, swimmers, schools) if open_water
+            else _pick_lane_y(14.0, 19.5, swimmers, schools)
+        )
         return [kind, -1 if home_x > cols * 0.5 else 1, home_x, y, y, 0.35,
                 random.uniform(0.0, 6.28), 0, 0.0, home_x]
 
     if kind == _K_JELLY_A or kind == _K_JELLY_B:
         x = start_x if start_x is not None else random.uniform(3.0, cols - 4.0)
-        y = start_y if start_y is not None else _pick_lane_y(rows * 0.42, surf_lim - 2.0, swimmers, schools)
+        y = start_y if start_y is not None else _pick_lane_y(
+            4.0 if open_water else rows * 0.42, surf_lim - 2.0, swimmers, schools
+        )
         spd = random.uniform(0.24, 0.46) if hi else random.uniform(0.18, 0.30)
         return [kind, d, x, y, y, spd, random.uniform(0.0, 6.28), 0, 0.0, 0.0]
 
     if kind == _K_TURTLE:
-        y = start_y if start_y is not None else _pick_lane_y(rows - 11.5, surf_lim - 1.0, swimmers, schools)
+        y = start_y if start_y is not None else _pick_lane_y(
+            max(4.5, rows - 9.0) if open_water else (rows - 11.5), surf_lim - 1.0, swimmers, schools
+        )
         x = start_x if start_x is not None else (-6.0 if d == 1 else cols + 6.0)
         spd = random.uniform(0.90, 1.30)
         return [kind, d, x, y, y, spd, random.uniform(0.0, 6.28), 0, 0.0, 0.0]
 
     if kind == _K_OCTO:
         x = start_x if start_x is not None else random.uniform(5.0, cols - 5.0)
-        y = start_y if start_y is not None else random.uniform(5.5, 9.5)
+        y = start_y if start_y is not None else (
+            random.uniform(3.0, 7.5) if open_water else random.uniform(5.5, 9.5)
+        )
         spd = random.uniform(0.65, 1.05)
         return [kind, d, x, y, y, spd, random.uniform(0.0, 6.28), 0, random.uniform(5.0, 10.0), 0.0]
 
     # Reef cruisers: TANG, IDOL, GRAMMA, PUFFER
     if kind == _K_TANG:
-        y = start_y if start_y is not None else _pick_lane_y(14.5, surf_lim - 1.5, swimmers, schools)
+        y = start_y if start_y is not None else _pick_lane_y(
+            lo_y + 1.5 if open_water else 14.5, surf_lim - 1.5, swimmers, schools
+        )
         spd = random.uniform(1.5, 2.2)
     elif kind == _K_IDOL:
-        y = start_y if start_y is not None else _pick_lane_y(13.0, surf_lim - 2.5, swimmers, schools)
+        y = start_y if start_y is not None else _pick_lane_y(
+            lo_y + 1.0 if open_water else 13.0, surf_lim - 2.0, swimmers, schools
+        )
         spd = random.uniform(1.15, 1.65)
     elif kind == _K_PUFFER:
         y = start_y if start_y is not None else (
-            _pick_lane_y(11.0, 20.5, swimmers, schools) if hi else _pick_lane_y(6.0, 11.0, swimmers, schools)
+            _pick_lane_y(3.5, rows - 3.5, swimmers, schools) if open_water
+            else (_pick_lane_y(11.0, 20.5, swimmers, schools) if hi else _pick_lane_y(6.0, 11.0, swimmers, schools))
         )
         spd = random.uniform(1.0, 1.45) if hi else random.uniform(0.7, 1.0)
     else:  # GRAMMA
         y = start_y if start_y is not None else (
-            _pick_lane_y(10.0, 18.5, swimmers, schools) if hi else _pick_lane_y(5.5, 11.0, swimmers, schools)
+            _pick_lane_y(3.0, rows - 3.5, swimmers, schools) if open_water
+            else (_pick_lane_y(10.0, 18.5, swimmers, schools) if hi else _pick_lane_y(5.5, 11.0, swimmers, schools))
         )
         spd = random.uniform(1.4, 2.0) if hi else random.uniform(1.0, 1.4)
     x = start_x if start_x is not None else (-4.5 if d == 1 else cols + 4.5)
@@ -828,11 +852,13 @@ def _pick_swimmer_kind(swimmers, hi):
     return cands[random.randint(0, len(cands) - 1)]
 
 
-def _spawn_school(cols, rows, hi, start_x=None, force_dir=None, pal=None, swimmers=(), schools=()):
+def _spawn_school(cols, rows, hi, start_x=None, force_dir=None, pal=None, swimmers=(), schools=(), open_water=False):
     p = pal if pal is not None else random.randint(0, 2)
     d = force_dir if force_dir is not None else (1 if random.randint(0, 1) == 0 else -1)
     spd = random.uniform(1.9, 2.6) if hi else random.uniform(1.2, 1.7)
-    y = _pick_lane_y(12.0, rows - 9.0, swimmers, schools) if hi else _pick_lane_y(6.5, rows - 3.8, swimmers, schools)
+    y = (_pick_lane_y(3.5, rows - 3.5, swimmers, schools) if open_water
+         else (_pick_lane_y(12.0, rows - 9.0, swimmers, schools) if hi
+               else _pick_lane_y(6.5, rows - 3.8, swimmers, schools)))
     x = start_x if start_x is not None else (-6.0 if d == 1 else cols + 6.0)
     count = random.randint(4, 6) if hi else 3
     members = []
@@ -844,10 +870,13 @@ def _spawn_school(cols, rows, hi, start_x=None, force_dir=None, pal=None, swimme
     return [p, d, x, y, y, spd, random.uniform(0.0, 6.28), members]
 
 
-def _spawn_egg(cols, rows, hi, is_dark, force_kind=None):
+def _spawn_egg(cols, rows, hi, is_dark, force_kind=None, open_water=False):
     """Create one Easter Egg: [kind, dir, x, y, vx, vy, age, aux]."""
     if force_kind is not None:
         kind = force_kind
+    elif open_water:
+        bag = (_E_SUB, _E_ANGLER, _E_ANGLER, _E_DIVER) if is_dark > 0.5 else (_E_SUB, _E_ANGLER, _E_DIVER)
+        kind = bag[random.randint(0, len(bag) - 1)]
     elif not hi:
         # Compact eggs suited to 11x16
         kind = (_E_BOTTLE, _E_FLYING, _E_ANGLER)[random.randint(0, 2)]
@@ -862,17 +891,18 @@ def _spawn_egg(cols, rows, hi, is_dark, force_kind=None):
     d = 1 if random.randint(0, 1) == 0 else -1
     if kind == _E_SUB:
         x = -7.0 if d == 1 else cols + 7.0
-        y = random.uniform(17.5, rows - 8.0)
+        y = random.uniform(5.0, rows - 5.0) if open_water else random.uniform(17.5, rows - 8.0)
         return [kind, d, x, y, d * 1.45, 0.0, 0.0, 0.0]
     if kind == _E_CHEST:
         return [kind, 1, 8.0, 2.0, 0.0, 0.0, 0.0, 0.0]
     if kind == _E_ANGLER:
         x = -5.0 if d == 1 else cols + 5.0
-        y = random.uniform(11.5, rows - 10.5) if hi else random.uniform(6.0, rows - 5.5)
+        y = (random.uniform(4.5, rows - 4.5) if open_water
+             else (random.uniform(11.5, rows - 10.5) if hi else random.uniform(6.0, rows - 5.5)))
         return [kind, d, x, y, d * 1.05, 0.0, 0.0, 0.0]
     if kind == _E_DIVER:
         x = -6.5 if d == 1 else cols + 6.5
-        y = random.uniform(16.0, rows - 8.5)
+        y = random.uniform(5.0, rows - 5.0) if open_water else random.uniform(16.0, rows - 8.5)
         return [kind, d, x, y, d * 1.35, 0.0, 0.0, 0.0]
     if kind == _E_FLYING:
         # Launches from midwater, breaches 3-4 sky rows cleanly without clipping top row
@@ -1020,9 +1050,10 @@ async def run(ctx):
     ctx.set_brightness(BRIGHTNESS)
     ctx.out.hue_guard = True
 
-    hi = cols >= 20 and rows >= 28
-    surf_base = (rows - 4.2) if hi else (rows - 2.0)
-    wave_amp = 1.0 if hi else 0.55
+    open_water = cols >= 24 and rows < 28
+    hi = (cols >= 20 and rows >= 28) or open_water
+    surf_base = float(rows) if open_water else ((rows - 4.2) if hi else (rows - 2.0))
+    wave_amp = 0.0 if open_water else (1.0 if hi else 0.55)
 
     # Precomputed per-column & per-row integer Q8 tables for viper water pass
     col_x1 = tuple(c * 0.45 for c in range(cols))
@@ -1036,24 +1067,28 @@ async def run(ctx):
         col_tbl[cb + 3] = int(round(math.cos(c * 0.47) * 256.0))
         col_tbl[cb + 4] = int(round(c * 0.90 * _RAD_U8)) & 255
 
-    inv_wb = 1.0 / max(1.0, surf_base - 2.0)
+    inv_wb = 1.0 / max(1.0, (rows - 1.0) if open_water else (surf_base - 2.0))
     row_tbl = array("i", [0] * (rows * 4))
     for r in range(rows):
-        yn = max(0.0, min(1.0, (r - 2.0) * inv_wb))
+        yn = max(0.0, min(1.0, (r if open_water else (r - 2.0)) * inv_wb))
         rb = r << 2
         row_tbl[rb] = int(round(yn * 256.0))
         row_tbl[rb + 1] = int(round((0.18 + 0.82 * yn) * 256.0))
         row_tbl[rb + 2] = int(round((rows - r) * 0.298 * _RAD_U8)) & 255
         row_tbl[rb + 3] = int(round((rows - r) * 0.176 * _RAD_U8)) & 255
 
-    if hi:
+    if open_water:
+        sand_h = bytearray(cols)
+    elif hi:
         sand_h = bytearray(2 + (1 if ((c + 1) % 6) in (1, 2, 3) else 0) for c in range(cols))
     else:
         sand_h = bytearray(1 + (1 if (c % 4) in (1, 2) else 0) for c in range(cols))
     sand_top = bytearray(1 if (((c * 5 + 1) % 3) == 0 or (c & 1) == 0) else 0 for c in range(cols))
 
     # Kelp layouts per decor preset: (base_col, height, phase, sway_amp)
-    if hi:
+    if open_water:
+        kelp_coral = kelp_lush = kelp_sunken = ()
+    elif hi:
         kelp_coral = ((1, 8, 0.2, 0.75), (5, 10, 1.6, 0.85), (17, 9, 2.7, 0.80), (19, 11, 0.9, 0.90))
         kelp_lush = (
             (1, 13, 0.2, 1.05), (3, 15, 1.4, 1.15), (6, 11, 2.6, 0.90),
@@ -1066,7 +1101,25 @@ async def run(ctx):
         kelp_sunken = ((1, 5, 0.4, 0.55), (9, 5, 1.6, 0.55))
 
     # Pre-warm ecosystem with 4 spacious, non-overlapping lanes across t=0..7s
-    if hi:
+    if open_water:
+        swimmers = [
+            _spawn_swimmer(_K_CLOWN, cols, rows, hi, start_x=5.0, start_y=4.5, force_dir=1, open_water=True),
+            _spawn_swimmer(_K_TANG, cols, rows, hi, start_x=9.0, start_y=11.0, force_dir=1, open_water=True),
+            _spawn_swimmer(_K_TURTLE, cols, rows, hi, start_x=cols - 8.0, start_y=15.5, force_dir=-1, open_water=True),
+            _spawn_swimmer(_K_JELLY_A, cols, rows, hi, start_x=cols - 6.0, start_y=10.5, force_dir=-1, open_water=True),
+        ]
+        swimmers[1][5] = 1.25
+        swimmers[2][5] = 0.85
+        swimmers[3][5] = 0.20
+        schools = [
+            _spawn_school(cols, rows, hi, start_x=cols - 5.0, force_dir=-1, pal=0, open_water=True),
+        ]
+        schools[0][3] = 7.5
+        schools[0][4] = 7.5
+        schools[0][5] = 1.55
+        schools[0][7] = schools[0][7][:4]
+        crab = [9.5, 1, 0.0, 0.0]
+    elif hi:
         swimmers = [
             _spawn_swimmer(_K_CLOWN, cols, rows, hi, start_x=4.5, start_y=12.5, force_dir=1),
             _spawn_swimmer(_K_TANG, cols, rows, hi, start_x=3.5, start_y=18.5, force_dir=1),
@@ -1101,8 +1154,8 @@ async def run(ctx):
     if ctx.param("bubbles", True):
         nb = 5 if hi else 3
         for i in range(nb):
-            by = 4.0 + (surf_base - 6.0) * (i + 0.4) / nb
-            bubbles.append(_spawn_bubble(cols, hi, start_y=by))
+            by = (1.5 + (rows - 3.0) * (i + 0.4) / nb) if open_water else (4.0 + (surf_base - 6.0) * (i + 0.4) / nb)
+            bubbles.append(_spawn_bubble(cols, hi, start_y=by, open_water=open_water))
 
     flakes = []     # [x, y, vy, phase]
     ink_puffs = []  # [x, y, age, max_age]
@@ -1126,8 +1179,8 @@ async def run(ctx):
     prev_surprises = None
 
     mood_rgb = bytearray(24)
-    surf_y = [0.0] * cols
-    surf_i = bytearray(cols)
+    surf_y = [float(rows + 1.0) if open_water else 0.0] * cols
+    surf_i = bytearray([rows] * cols) if open_water else bytearray(cols)
     hdr_px = array("H", [0] * 6)
     w_par = array("i", [rows, cols, 0, 0, 0, 0, 0, 0, 0])
     w_bufs = (fb, mood_rgb, surf_i, sand_h, sand_top, col_tbl, row_tbl, SIN_LUT, _BEAM_Q8, hdr_px)
@@ -1182,16 +1235,17 @@ async def run(ctx):
 
         # Compute mood palette & undulating water surface
         caustic_amp, decor_mix, is_dark = _mood_colors(sim_t, mood_key, mood_rgb)
-        for c in range(cols):
-            sy_v = surf_base + (0.70 * sin(col_x1[c] + sim_t * 1.4) +
-                                0.35 * cos(col_x2[c] - sim_t * 2.1)) * wave_amp
-            surf_y[c] = sy_v
-            si = int(round(sy_v))
-            if si >= rows:
-                si = rows - 1
-            elif si < 2:
-                si = 2
-            surf_i[c] = si
+        if not open_water:
+            for c in range(cols):
+                sy_v = surf_base + (0.70 * sin(col_x1[c] + sim_t * 1.4) +
+                                    0.35 * cos(col_x2[c] - sim_t * 2.1)) * wave_amp
+                surf_y[c] = sy_v
+                si = int(round(sy_v))
+                if si >= rows:
+                    si = rows - 1
+                elif si < 2:
+                    si = 2
+                surf_i[c] = si
 
         # --- Update food flakes ---
         if feed_key == "off":
@@ -1207,7 +1261,7 @@ async def run(ctx):
                         fx = 1.5
                     elif fx > cols - 2.5:
                         fx = cols - 2.5
-                    flakes.append([fx, surf_base - 1.0 - random.uniform(0.0, 1.5),
+                    flakes.append([fx, (rows - 0.5) if open_water else (surf_base - 1.0 - random.uniform(0.0, 1.5)),
                                    random.uniform(1.1, 1.7), random.uniform(0.0, 6.28)])
                 if feed_key == "frenzy":
                     next_feed_t = sim_t + random.uniform(5.0, 8.0)
@@ -1215,10 +1269,11 @@ async def run(ctx):
                     next_feed_t = sim_t + random.uniform(26.0, 42.0)
 
             dead = False
+            flake_floor = -0.5 if open_water else 3.0
             for f in flakes:
                 f[1] -= f[2] * dt
                 f[0] += sin(sim_t * 2.4 + f[3]) * 0.55 * dt
-                if f[1] <= 3.0:
+                if f[1] <= flake_floor:
                     f[2] = 0.0
                     dead = True
             if dead:
@@ -1227,7 +1282,7 @@ async def run(ctx):
         # --- Update bubbles ---
         if show_bubbles:
             if sim_t >= next_bubble_t:
-                bubbles.append(_spawn_bubble(cols, hi))
+                bubbles.append(_spawn_bubble(cols, hi, open_water=open_water))
                 next_bubble_t = sim_t + (random.uniform(0.9, 1.9) if hi else random.uniform(1.5, 2.8))
             dead = False
             for b in bubbles:
@@ -1247,7 +1302,7 @@ async def run(ctx):
             bubbles = []
 
         # --- Update habitat residents (Moray Eel & Pearl Clam) ---
-        if hi:
+        if hi and not open_water:
             if moray_phase > 0.0:
                 moray_phase += dt
                 if moray_phase >= 6.0:
@@ -1297,18 +1352,19 @@ async def run(ctx):
             if len(swimmers) < max_swim:
                 swimmers.append(_spawn_swimmer(
                     _pick_swimmer_kind(swimmers, hi), cols, rows, hi,
-                    swimmers=swimmers, schools=schools
+                    swimmers=swimmers, schools=schools, open_water=open_water
                 ))
             next_swim_t = sim_t + random.uniform(4.5, 8.5) * spawn_mul
 
         if sim_t >= next_school_t:
             if len(schools) < max_schools:
-                schools.append(_spawn_school(cols, rows, hi, swimmers=swimmers, schools=schools))
+                schools.append(_spawn_school(cols, rows, hi, swimmers=swimmers, schools=schools,
+                                             open_water=open_water))
             next_school_t = sim_t + random.uniform(9.0, 16.0) * spawn_mul
 
         # --- Update swimmers ---
         dead = False
-        surf_ceil = surf_base - (3.5 if hi else 2.2)
+        surf_ceil = (rows - 1.5) if open_water else (surf_base - (3.5 if hi else 2.2))
         for s in swimmers:
             kind = s[0]
             # Feeding attraction for reef fish
@@ -1343,11 +1399,12 @@ async def run(ctx):
 
             if not ate:
                 if kind == _K_CLOWN:
-                    # Territory darting near left anemone
+                    # Territory darting near left anemone (wider range in open water)
+                    clown_hi = (cols - 3.0) if open_water else (9.5 if hi else 7.5)
                     s[8] -= dt
                     if s[8] <= 0.0:
                         s[8] = random.uniform(1.6, 3.6)
-                        if s[2] > (8.5 if hi else 6.0):
+                        if s[2] > clown_hi - 1.0:
                             s[1] = -1
                         elif s[2] < 2.5:
                             s[1] = 1
@@ -1358,8 +1415,8 @@ async def run(ctx):
                     if s[2] < 2.0:
                         s[2] = 2.0
                         s[1] = 1
-                    elif s[2] > (9.5 if hi else 7.5):
-                        s[2] = 9.5 if hi else 7.5
+                    elif s[2] > clown_hi:
+                        s[2] = clown_hi
                         s[1] = -1
                 elif kind == _K_SEAHORSE:
                     # Gentle vertical bobbing near kelp home_x (s[9])
@@ -1373,8 +1430,8 @@ async def run(ctx):
                     s[2] += s[1] * s[5] * dt
                     if s[3] > surf_ceil - 1.5:
                         s[3] = surf_ceil - 1.5
-                    elif s[3] < (9.5 if hi else 5.5):
-                        s[3] = 9.5 if hi else 5.5
+                    elif s[3] < (3.5 if open_water else (9.5 if hi else 5.5)):
+                        s[3] = 3.5 if open_water else (9.5 if hi else 5.5)
                     if (s[1] == 1 and s[2] > cols + 4.0) or (s[1] == -1 and s[2] < -4.0):
                         s[1] = 0
                         dead = True
@@ -1435,7 +1492,9 @@ async def run(ctx):
                             s[3] = surf_ceil - 2.0
                         if s[8] <= 0.0:
                             s[7] = 0
-                            s[4] = max(6.0, min(10.0, s[3] - 4.5))
+                            octo_lo = 3.5 if open_water else 6.0
+                            octo_hi = min(9.5, rows * 0.45) if open_water else 10.0
+                            s[4] = max(octo_lo, min(octo_hi, s[3] - 4.5))
                             s[3] = s[4]
                             s[8] = random.uniform(6.0, 11.0)
                             if s[2] < -4.0 or s[2] > cols + 4.0:
@@ -1479,7 +1538,7 @@ async def run(ctx):
             egg = None
         else:
             if egg is None and sim_t >= next_egg_t:
-                egg = _spawn_egg(cols, rows, hi, is_dark)
+                egg = _spawn_egg(cols, rows, hi, is_dark, open_water=open_water)
                 if surp_key == "often":
                     next_egg_t = sim_t + random.uniform(16.0, 28.0)
                 else:
@@ -1586,7 +1645,7 @@ async def run(ctx):
             hdr.append((hdr_px[i], 55, 85, 95))
 
         # Subtle twinkling stars in dark sky rows (midnight / abyss)
-        if is_dark > 0.5 and hi:
+        if is_dark > 0.5 and hi and not open_water:
             for sc, sr_y, sph in ((3, rows - 1, 0.5), (10, rows - 1, 2.3), (17, rows - 1, 4.1)):
                 if sr_y > surf_i[sc] + 1 and sin(sim_t * 1.9 + sph) > 0.35:
                     _set_px(fb, cols, rows, sc, sr_y, 72, 88, 132)
@@ -1613,7 +1672,9 @@ async def run(ctx):
                     _set_px(fb, cols, rows, kx + side, ky,
                             min(255, kr + 12), min(255, kg + 24), min(255, kb + 10))
 
-        if hi:
+        if open_water:
+            pass
+        elif hi:
             # Left Rock Outcrop + Cave
             _blit(fb, hdr, cols, rows, _S_ROCK, 0, 0, 2, False, decor_mix, ar, ag, ab)
             # Swaying Sea Anemone perched on rock (x=1..4, y=9..11)
@@ -1740,17 +1801,18 @@ async def run(ctx):
             _render_egg(fb, hdr, cols, rows, egg, sim_t, surf_i)
 
         # Scuttling Sand Crab in foreground
-        if hi:
-            if crab[3] > 0.0:
-                c_fr = 2 if (int(sim_t * 6.0) & 1) else 0
-            elif crab[2] > 0.0:
-                c_fr = 0
+        if not open_water:
+            if hi:
+                if crab[3] > 0.0:
+                    c_fr = 2 if (int(sim_t * 6.0) & 1) else 0
+                elif crab[2] > 0.0:
+                    c_fr = 0
+                else:
+                    c_fr = 1 if (int(sim_t * 7.0) & 1) else 0
+                _blit(fb, hdr, cols, rows, _S_CRAB, c_fr, int(round(crab[0])) - 2, 1, False)
             else:
-                c_fr = 1 if (int(sim_t * 7.0) & 1) else 0
-            _blit(fb, hdr, cols, rows, _S_CRAB, c_fr, int(round(crab[0])) - 2, 1, False)
-        else:
-            c_fr = 1 if (crab[2] <= 0.0 and (int(sim_t * 6.0) & 1)) else 0
-            _blit(fb, hdr, cols, rows, _S_CRAB_LO, c_fr, int(round(crab[0])) - 1, 1, False)
+                c_fr = 1 if (crab[2] <= 0.0 and (int(sim_t * 6.0) & 1)) else 0
+                _blit(fb, hdr, cols, rows, _S_CRAB_LO, c_fr, int(round(crab[0])) - 1, 1, False)
 
         # Splash droplets & food nibble sparkles
         for sp in splashes:

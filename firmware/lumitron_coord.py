@@ -90,7 +90,7 @@ DEFAULTS = {
                              #   the global ones (effective = scene x global, null = 1.0, see
                              #   _scene_brightness); a scene's clock options replace the global
                              #   ones (show/hide stays global, see _clock_options)
-    "orientation": {"invert_x": False, "invert_y": False},
+    "orientation": {"invert_x": False, "invert_y": False, "landscape": False},
     "fade_ms": 800,
     "wifi": True,
     "control": True,
@@ -383,9 +383,9 @@ class Coordinator:
         self.brightness_hdr = DEFAULT_BRIGHTNESS_HDR
         self.scene_brightness = {}
         self.scene_params = {}
-        self._cfg_orient = (False, False)
-        self._orient = (False, False)
-        self._orient_preview = None  # (inv_x, inv_y, until_ticks) while orientation preview lease active
+        self._cfg_orient = (False, False, False)
+        self._orient = (False, False, False)
+        self._orient_preview = None  # (inv_x, inv_y, landscape, until_ticks) while preview lease active
         self.config_hash = None
         self.maintenance = None    # async job (OTA check/install) to run between scenes, LEDs blank
         self._wdt_t = 0
@@ -569,7 +569,7 @@ class Coordinator:
             if ori is not None:
                 if not isinstance(ori, dict):
                     return "orientation must be an object"
-                for k in ("invert_x", "invert_y"):
+                for k in ("invert_x", "invert_y", "landscape"):
                     if k in ori and not isinstance(ori[k], bool):
                         return "orientation.%s must be a boolean" % k
             err = self._validate_overlays(c.get("overlays"))
@@ -612,24 +612,24 @@ class Coordinator:
             self._dim_ms = 0
         else:
             self._set_dim_target(self._wanted_dim(), self.fade_ms)
-        prev_mq = self._find_overlay("marquee")
-        self.out.overlays = []
-        ov_conf = self._overlay_conf()
-        self._setup_overlays(ov_conf.get("clock"), ov_conf.get("marquee"), prev_mq=prev_mq)
-        pic = sys.modules.get("lumitron_picture")
-        if pic is not None:
-            pic.keep_badge(self)    # a lit share-code badge survives the overlay rebuild
-        if self._pin_ov is not None:
-            self.out.overlays.append(self._pin_ov)
-            for hide_name in ("clock", "marquee"):
-                ov = self._find_overlay(hide_name)
-                if ov is not None:
-                    ov.visible = False
         now = ticks_ms()
-        for name in list(self._ov_leases):   # live PC overlay leases stay on top
-            show, until = self._ov_leases[name]
-            if ticks_diff(now, until) >= 0 or not self._show_overlay(name, show):
-                del self._ov_leases[name]
+        ori = config.get("orientation")
+        if isinstance(ori, dict):
+            self._cfg_orient = (
+                bool(ori.get("invert_x", False)),
+                bool(ori.get("invert_y", False)),
+                bool(ori.get("landscape", False)),
+            )
+        else:
+            self._cfg_orient = (False, False, False)
+        preview_active = self._orient_preview is not None and ticks_diff(now, self._orient_preview[3]) < 0
+        if preview_active:
+            target_ori = self._orient_preview[:3]
+        else:
+            self._orient_preview = None
+            target_ori = self._cfg_orient
+        self._apply_orientation(target_ori[0], target_ori[1], target_ori[2], restart=True, rebuild_overlays=False)
+        self._rebuild_overlays(now, show_orient=preview_active)
         sled = config.get("status_led")
         lv = sled.get("level") if isinstance(sled, dict) else None
         if lv is None:
@@ -675,21 +675,43 @@ class Coordinator:
                 merged.update(sp)
             self.current_ctx.params.clear()
             self.current_ctx.params.update(merged)
-        ori = config.get("orientation")
-        if isinstance(ori, dict):
-            self._cfg_orient = (bool(ori.get("invert_x", False)), bool(ori.get("invert_y", False)))
-        else:
-            self._cfg_orient = (False, False)
-        if self._orient_preview is not None and ticks_diff(now, self._orient_preview[2]) < 0:
+
+    def _rebuild_overlays(self, now=None, show_orient=None):
+        """Rebuild all overlays for the current config and (cols, rows), keeping active leases and badges."""
+        now = ticks_ms() if now is None else now
+        if show_orient is None:
+            show_orient = self._find_overlay("orientation") is not None
+        prev_mq = self._find_overlay("marquee")
+        if prev_mq is not None and (prev_mq.cols != self.cfg["cols"] or prev_mq.rows != self.cfg["rows"]):
+            prev_mq = None  # dimensions changed: rebuild marquee buffers from scratch
+        self.out.overlays = []
+        ov_conf = self._overlay_conf()
+        self._setup_overlays(ov_conf.get("clock"), ov_conf.get("marquee"), prev_mq=prev_mq)
+        pic = sys.modules.get("lumitron_picture")
+        if pic is not None:
+            pic.keep_badge(self)    # a lit share-code badge survives the overlay/dimension rebuild
+        if self._pin_ov is not None:
+            if self._pin_ov.cols != self.cfg["cols"] or self._pin_ov.rows != self.cfg["rows"]:
+                import ov_pin
+                self._pin_ov = ov_pin.PinOverlay(self.cfg, self._pin_ov.pin)
+            self.out.overlays.append(self._pin_ov)
+            for hide_name in ("clock", "marquee"):
+                ov = self._find_overlay(hide_name)
+                if ov is not None:
+                    ov.visible = False
+        for name in list(self._ov_leases):   # live PC overlay leases stay on top
+            show, until = self._ov_leases[name]
+            if ticks_diff(now, until) >= 0 or not self._show_overlay(name, show):
+                del self._ov_leases[name]
+        if show_orient:
             self._set_orient_overlay(True)
-            self._apply_orientation(self._orient_preview[0], self._orient_preview[1], restart=True)
-        else:
-            self._orient_preview = None
-            self._apply_orientation(self._cfg_orient[0], self._cfg_orient[1], restart=True)
 
     def _set_orient_overlay(self, show):
         ov = self._find_overlay("orientation")
         if show:
+            if ov is not None and (ov.cols != self.cfg["cols"] or ov.rows != self.cfg["rows"]):
+                self.out.overlays.remove(ov)
+                ov = None
             if ov is None:
                 import ov_orient
                 self.out.overlays.append(ov_orient.OrientOverlay(self.cfg))
@@ -700,16 +722,28 @@ class Coordinator:
                 self.out.overlays.remove(ov)
                 ov = self._find_overlay("orientation")
 
-    def _apply_orientation(self, inv_x, inv_y, restart=True):
-        want = (bool(inv_x), bool(inv_y))
+    def _apply_orientation(self, inv_x, inv_y, landscape=False, restart=True, rebuild_overlays=True):
+        want = (bool(inv_x), bool(inv_y), bool(landscape))
         if want == self._orient:
             return False
+        dims_changed = want[2] != self._orient[2]
         self._orient = want
-        self.idx_flat = devices.build_index_table(self.cfg, want[0], want[1])
-        self.out.set_index_table(self.idx_flat)
+        cols, rows = devices.effective_dims(self.cfg, want[2])
+        self.cfg["cols"], self.cfg["rows"] = cols, rows
+        self.idx_flat = devices.build_index_table(self.cfg, want[0], want[1], want[2])
+        self.out.set_index_table(self.idx_flat, cols, rows)
+        if dims_changed:
+            if hasattr(self.np, "set_layout"):
+                self.np.set_layout(want[2])
+            if self.control is not None:
+                self.control.refresh_pong()
+            self.http_image = None
+            if rebuild_overlays:
+                self._rebuild_overlays()
         if restart and self.current is not None:
             if (self.current_entry is not None and self.current_entry.get("leased")
-                    and self.pending is None):
+                    and self.pending is None
+                    and scenes.supports_orientation(self.current, want[2])):
                 rem_s = 1.0
                 if self._dur is not None:
                     rem_ms = self._dur - ticks_diff(ticks_ms(), self._t0)
@@ -723,25 +757,28 @@ class Coordinator:
             self._wake.set()
         return True
 
-    def set_preview(self, invert_x=None, invert_y=None, show_orientation=True, for_s=None):
-        """Orientation preview lease: applies invert_x/invert_y + orientation overlay;
+    def set_preview(self, invert_x=None, invert_y=None, show_orientation=True, for_s=None, landscape=None):
+        """Orientation preview lease: applies invert_x/invert_y/landscape + orientation overlay;
         reverts to the config orientation on expiry or when show_orientation is False."""
         if not show_orientation:
             self._orient_preview = None
             self._set_orient_overlay(False)
-            self._apply_orientation(self._cfg_orient[0], self._cfg_orient[1], restart=True)
+            self._apply_orientation(self._cfg_orient[0], self._cfg_orient[1], self._cfg_orient[2], restart=True)
             return {
-                "orientation": {"invert_x": self._orient[0], "invert_y": self._orient[1]},
+                "orientation": {"invert_x": self._orient[0], "invert_y": self._orient[1],
+                                "landscape": self._orient[2]},
                 "show_orientation": False,
             }
         inv_x = self._orient[0] if invert_x is None else bool(invert_x)
         inv_y = self._orient[1] if invert_y is None else bool(invert_y)
+        land = self._orient[2] if landscape is None else bool(landscape)
         dur = DEFAULT_PREVIEW_S if for_s is None else float(for_s)
-        self._orient_preview = (inv_x, inv_y, ticks_add(ticks_ms(), int(dur * 1000)))
+        self._orient_preview = (inv_x, inv_y, land, ticks_add(ticks_ms(), int(dur * 1000)))
+        self._apply_orientation(inv_x, inv_y, land, restart=True)
         self._set_orient_overlay(True)
-        self._apply_orientation(inv_x, inv_y, restart=True)
         return {
-            "orientation": {"invert_x": self._orient[0], "invert_y": self._orient[1]},
+            "orientation": {"invert_x": self._orient[0], "invert_y": self._orient[1],
+                            "landscape": self._orient[2]},
             "show_orientation": True,
         }
 
@@ -1073,6 +1110,8 @@ class Coordinator:
 
     # --- selection ----------------------------------------------------------------
     def _playable(self, entry, now):
+        if not scenes.supports_orientation(entry["scene"], self._orient[2]):
+            return False
         until = self.failed_until.get(entry["scene"])
         if until is not None and ticks_diff(now, until) < 0:
             return False
@@ -1081,7 +1120,7 @@ class Coordinator:
     def _random_entry(self, now):
         """One round of the "random" selection: another playable scene from scenes.random_pool(), played for the
         random scene's `duration` param. Not a lease: commands and config pushes treat it as the selection."""
-        pool = [n for n in scenes.random_pool()
+        pool = [n for n in scenes.random_pool(self._orient[2])
                 if n != self._random_last and self._playable({"scene": n}, now)]
         if not pool:
             return None
@@ -1114,7 +1153,13 @@ class Coordinator:
             self.random_round = bool(e.get("random"))
             return e
         self.random_round = False
-        # Selected scene is failing: fall back to blank instead of idling or reboot looping
+        # Incompatible orientation: blank backdrop during preview, else landscape fallback
+        if not scenes.supports_orientation(self.selection, self._orient[2]) and self._orient_preview is None:
+            fb_l = make_entry(scenes.LANDSCAPE_FALLBACK, params=self.scene_params.get(scenes.LANDSCAPE_FALLBACK))
+            if fb_l is not None and self._playable(fb_l, now):
+                fb_l["fallback"] = True
+                return fb_l
+        # Selected scene is failing (or incompatible during preview): fall back to blank
         fb = make_entry("blank")
         if fb is not None and self._playable(fb, now):
             fb["fallback"] = True
@@ -1547,6 +1592,8 @@ class Coordinator:
             self._record_error(name, "unknown scene")
             self._recovering_error = False
             return "unknown scene"
+        if not scenes.supports_orientation(name, self._orient[2]):
+            return "scene requires %s orientation" % ("portrait" if self._orient[2] else "landscape")
         self.failed_until.pop(name, None)
         self._recovering_error = False
         merged_params = dict(self.scene_params.get(name) or {})
@@ -1656,10 +1703,10 @@ class Coordinator:
             if ticks_diff(now, self._ov_leases[name][1]) >= 0:
                 del self._ov_leases[name]
                 self._restore_overlay(name)
-        if self._orient_preview is not None and ticks_diff(now, self._orient_preview[2]) >= 0:
+        if self._orient_preview is not None and ticks_diff(now, self._orient_preview[3]) >= 0:
             self._orient_preview = None
             self._set_orient_overlay(False)
-            self._apply_orientation(self._cfg_orient[0], self._cfg_orient[1], restart=True)
+            self._apply_orientation(self._cfg_orient[0], self._cfg_orient[1], self._cfg_orient[2], restart=True)
 
     def set_overlay(self, name, show=None, cfg=None, for_s=None):
         """PC overlay command. show with for_s = a lease on top of the config

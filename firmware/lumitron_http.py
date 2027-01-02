@@ -293,6 +293,7 @@ class HttpServer:
             "device_id": cfg.get("device_id"),
             "cols": cfg["cols"],
             "rows": cfg["rows"],
+            "landscape": bool(self.coord._orient[2]),
             "version": self._version(),
             "auth_required": bool(lumitron_control.TOKEN),
             "pin_active": self.pin.active(),
@@ -364,6 +365,10 @@ class HttpServer:
             params = req.get("params")
             if params is not None and not isinstance(params, dict):
                 return 400, {"ok": False, "error": "params must be an object"}
+            import scenes
+            if scene in scenes.SCENES and not scenes.supports_orientation(scene, c._orient[2]):
+                need = "portrait" if c._orient[2] else "landscape"
+                return 400, {"ok": False, "error": "scene requires %s orientation" % need}
             if req.get("override"):
                 c.set_phone_override(True)
             if req.get("persist", True):

@@ -806,7 +806,7 @@ async def run(ctx):
     ocean_rows = horizon
     sky_px = sky_rows * cols
     center_x = (cols - 1) * 0.5
-    hi = cols >= 18 and rows >= 24
+    hi = (cols >= 18 and rows >= 24) or (cols * rows >= 400)
 
     sky_r = bytearray(SKY_LUT_SIZE)
     sky_g = bytearray(SKY_LUT_SIZE)

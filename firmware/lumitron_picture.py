@@ -88,19 +88,25 @@ def show(coord, pic):
 
 def badge(coord, on):
     global _badge
-    if _badge is None:
+    cols, rows = coord.cfg["cols"], coord.cfg["rows"]
+    if _badge is None or _badge.cols != cols or _badge.rows != rows:
         if not on:
             return
-        _badge = Badge(coord.cfg["cols"], coord.cfg["rows"])
+        _badge = Badge(cols, rows)
     _badge.visible = bool(on)
     keep_badge(coord)
 
 
 def keep_badge(coord):
-    """Put a lit badge (back) on the overlay list; a config apply rebuilds it and calls this."""
+    """Put a lit badge (back) on the overlay list; a config apply or rotation rebuilds it and calls this."""
+    global _badge
     b = _badge
-    if b is not None and b.visible and b not in coord.out.overlays:
-        coord.out.overlays.append(b)
+    if b is not None and b.visible:
+        cols, rows = coord.cfg["cols"], coord.cfg["rows"]
+        if b.cols != cols or b.rows != rows:
+            b = _badge = Badge(cols, rows)
+        if b not in coord.out.overlays:
+            coord.out.overlays.append(b)
 
 
 def dismiss(coord):
@@ -171,6 +177,8 @@ class Badge(Overlay):
     name = "picture"
 
     def __init__(self, cols, rows):
+        self.cols = cols
+        self.rows = rows
         n = 2 if cols >= 20 else 1
         self.px = [y * cols + x for y in range(rows - n, rows) for x in range(cols - n, cols)]
         self._step = -1

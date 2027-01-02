@@ -770,8 +770,8 @@ async def run(ctx):
     rows = ctx.rows
     fb = ctx.fb
     cb = rows * 3
-    x_scale = (cols - 1) / 10.0
-    dbl = rows >= 24
+    x_scale = (cols - 1) / 10.0 if rows >= cols else (rows - 1) / 10.0
+    dbl = rows >= 24 or (cols * rows >= 400)
     vy_tab = tuple(y * 15.0 / float(rows - 1) for y in range(rows))
     scroll_speed = 2.1 * x_scale
     chap_len = max(8, int(32 * x_scale + 0.5))

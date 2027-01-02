@@ -6,30 +6,51 @@ import QtQuick.Layouts
 // "Switching…" label with a running bar while the panel switches.
 Rectangle {
     id: tile
-    property var item: ({})               // { name, title, thumb, color, kind, isOverlay }
+    property var item: ({})               // { name, title, thumb, color, kind, isOverlay, orientations }
     property bool active: false           // the panel shows it (or the overlay is on)
     property bool inspected: false
     property bool switching: false
     property bool ownClock: false         // the scene has its own clock options
+    property bool supportsPortrait: true
+    property bool supportsLandscape: true
+    property bool incompatible: false
+    readonly property bool supportsBoth: supportsPortrait && supportsLandscape
+    readonly property bool landscapeOnly: supportsLandscape && !supportsPortrait
     signal clicked()
 
     implicitWidth: 112
     implicitHeight: 148
     radius: 10
     clip: true
+    opacity: incompatible ? 0.45 : 1.0
     color: active ? (ma.containsMouse ? "#2438BDF8" : "#1838BDF8")
-         : inspected ? "#1E2534" : ma.containsMouse ? "#1B212E" : Theme.card
+         : inspected ? "#1E2534" : (ma.containsMouse && !incompatible) ? "#1B212E" : Theme.card
     border.width: active ? 2 : inspected ? 1.5 : 1
     border.color: active ? Theme.accent : switching ? "#BF38BDF8"
-                : inspected ? "#7038BDF8" : ma.containsMouse ? "#2EFFFFFF" : "#16FFFFFF"
+                : inspected ? "#7038BDF8" : (ma.containsMouse && !incompatible) ? "#2EFFFFFF" : "#16FFFFFF"
     Behavior on color { ColorAnimation { duration: 110 } }
 
     ColumnLayout {
         anchors { fill: parent; margins: 9 }
         spacing: 7
-        SceneThumb {
+        Item {
             Layout.alignment: Qt.AlignHCenter
-            name: tile.item.name || ""; title: tile.item.title || ""; source: tile.item.thumb || ""; tint: tile.item.color || ""
+            implicitWidth: 93
+            implicitHeight: 93
+            // Landscape shadow frame behind the portrait thumbnail when a scene supports both orientations
+            Rectangle {
+                visible: tile.supportsBoth
+                anchors.centerIn: parent
+                width: 93; height: 63; radius: 3
+                color: tile.active ? "#1A38BDF8" : "#1C000000"
+                border.width: 1
+                border.color: tile.active ? "#5538BDF8" : "#26FFFFFF"
+            }
+            SceneThumb {
+                anchors.centerIn: parent
+                landscapeOnly: tile.landscapeOnly
+                name: tile.item.name || ""; title: tile.item.title || ""; source: tile.item.thumb || ""; tint: tile.item.color || ""
+            }
         }
         Row {
             Layout.alignment: Qt.AlignHCenter

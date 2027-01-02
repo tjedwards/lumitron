@@ -304,18 +304,21 @@ async def run(ctx):
     n_bytes = ctx.n * 3
     zero_fb = bytearray(n_bytes)
 
-    cell_size = 2 if (cols >= 20 and rows >= 30) else 1
+    cell_size = 2 if ((cols >= 20 and rows >= 30) or (cols >= 28 and rows >= 20)) else 1
 
     def _layout(show_hud):
         if cell_size == 2:
-            fw = 10
+            if cols > rows:
+                fw = min(16, (cols - (1 if show_hud else 0)) // 2)
+            else:
+                fw = 10
             fh = rows // 2
             has_rail = show_hud and (cols > fw * 2)
             has_rim = show_hud and (rows > fh * 2)
             has_side = False
         else:
             has_side = show_hud and (cols > 10)
-            fw = (cols - 1) if has_side else cols
+            fw = min(16, (cols - 1) if has_side else cols)
             fh = rows
             has_rail = False
             has_rim = False

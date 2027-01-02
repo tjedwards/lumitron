@@ -49,7 +49,7 @@ LED_MAX_N = 9
 DEFAULT_SETTINGS: dict[str, Any] = {
     "brightness": {"standard": 1.0, "hdr": 1.0},  # 100 % = each scene's own tuned maximum
     "scenes": {},
-    "orientation": {"invert_x": False, "invert_y": False},
+    "orientation": {"invert_x": False, "invert_y": False, "landscape": False},
     "status_led": {  # same defaults as firmware/lumitron_led.py (what the panel does without a config)
         "level": 0.1,
         "states": {
@@ -434,8 +434,8 @@ def validate_settings_part(obj: dict[str, Any], strict: bool = False) -> list[di
             else:
                 errs.append(_err(where, 'must be {"brightness": 0..1|null, "hdr": 0..1|null, "clock": {...}|null, "marquee": {...}|null, "params": {...}|null}'))
     section("orientation", {k: (lambda v: isinstance(v, bool), "must be true or false")
-                            for k in ("invert_x", "invert_y")},
-            'must be {"invert_x": bool, "invert_y": bool}')
+                            for k in ("invert_x", "invert_y", "landscape")},
+            'must be {"invert_x": bool, "invert_y": bool, "landscape": bool}')
     led = obj.get("status_led")
     if led is not None and not isinstance(led, dict):
         errs.append(_err("status_led", 'must be {"level": 0..1, "states": {...}}'))
@@ -736,7 +736,7 @@ def settings_view(obj: dict[str, Any]) -> dict[str, Any]:
             if isinstance(v.get("params"), dict) and v["params"]:
                 d["scenes"][name]["params"] = copy.deepcopy(v["params"])
     o = sec("orientation")
-    for k in ("invert_x", "invert_y"):
+    for k in ("invert_x", "invert_y", "landscape"):
         if isinstance(o.get(k), bool):
             d["orientation"][k] = o[k]
     led = sec("status_led")

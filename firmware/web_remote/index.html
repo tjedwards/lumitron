@@ -36,7 +36,12 @@ button.sm{padding:5px 9px;font-size:12px;min-height:30px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:7px}
 .sc{text-align:left;display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 9px;background:var(--card)}
 .sc.on{border-color:var(--acc);background:#12222d;color:#fff}
-.sc .th{width:21px;height:31px;border-radius:3px;background:#000;border:1px solid var(--line);image-rendering:pixelated;flex:none;object-fit:cover}
+.sc.dim{opacity:.42;cursor:not-allowed}
+.sc .thw{position:relative;width:31px;height:31px;flex:none;display:flex;align-items:center;justify-content:center}
+.sc .thw .sh{position:absolute;width:31px;height:21px;border-radius:3px;background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.18)}
+.sc.on .thw .sh{border-color:rgba(103,200,255,.45)}
+.sc .th{position:relative;width:21px;height:31px;border-radius:3px;background:#000;border:1px solid var(--line);image-rendering:pixelated;flex:none;object-fit:cover}
+.sc .th.land{width:31px;height:21px}
 .sc .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sc .tag{font:10px/1 ui-monospace,monospace;color:var(--mut)}
 .sc.on .tag{color:var(--acc)}
@@ -290,6 +295,13 @@ input[type=color]{background:none;border:1px solid var(--line);border-radius:4px
       <h2>Orientation</h2>
       <div class="box">
         <div class="row">
+          <label>Layout</label>
+          <div class="seg" style="width:210px">
+            <button id="ori-port" class="on">Portrait</button>
+            <button id="ori-land">Landscape (90°)</button>
+          </div>
+        </div>
+        <div class="row">
           <label for="inv-x">Flip left / right (X)</label>
           <input id="inv-x" type="checkbox">
         </div>
@@ -470,28 +482,45 @@ function renderGlobalSliders(){
   if(document.activeElement!==$("hdr")){$("hdr").value=Math.round(hd*100);$("hdr-v").textContent=Math.round(hd*100)+"%";}
 }
 var THUMBS="https://tjedwards.github.io/lumitron/thumbs/";
+function isLandscape(){
+  if(st&&st.orientation&&typeof st.orientation.landscape==="boolean")return st.orientation.landscape;
+  if(cfg&&cfg.orientation&&typeof cfg.orientation.landscape==="boolean")return cfg.orientation.landscape;
+  return !!(info&&info.landscape);
+}
+function sceneOris(s){return (s&&Array.isArray(s.orientations)&&s.orientations.length)?s.orientations:["portrait","landscape"];}
 function renderScenes(){
-  var g=$("scenes"),sel=curScene();
+  var g=$("scenes"),sel=curScene(),land=isLandscape(),curOri=land?"landscape":"portrait";
   g.textContent="";
   cat.forEach(function(s){
     if(s.name==="clock"||s.name==="marquee")return;
+    var ors=sceneOris(s),hasP=ors.indexOf("portrait")>=0,hasL=ors.indexOf("landscape")>=0;
+    var compat=ors.indexOf(curOri)>=0;
     var b=document.createElement("button");
-    b.className="sc"+(s.name===sel?" on":"");
+    b.className="sc"+(s.name===sel?" on":"")+(compat?"":" dim");
+    b.disabled=!compat;
+    var w=document.createElement("span");w.className="thw";
+    if(hasP&&hasL){var sh=document.createElement("span");sh.className="sh";w.appendChild(sh);}
     var im=document.createElement("img");
-    im.className="th";im.alt="";im.loading="lazy";im.src=THUMBS+encodeURIComponent(s.name)+".png";
+    im.className="th"+((!hasP&&hasL)?" land":"");im.alt="";im.loading="lazy";im.src=THUMBS+encodeURIComponent(s.name)+".png";
     im.onerror=function(){if(this.parentNode)this.parentNode.removeChild(this);};
-    b.appendChild(im);
+    w.appendChild(im);
+    b.appendChild(w);
     var t=document.createElement("span");
     t.className="nm";
     t.textContent=s.title||s.name;
     b.appendChild(t);
-    if(s.needs_pc){
+    if(!compat){
+      var ot=document.createElement("span");
+      ot.className="tag";
+      ot.textContent=hasP?"Portrait":"Landscape";
+      b.appendChild(ot);
+    }else if(s.needs_pc){
       var tg=document.createElement("span");
       tg.className="tag";
       tg.textContent=(st&&st.pc_connected)?"PC":"PC off";
       b.appendChild(tg);
     }
-    b.onclick=function(){selectScene(s.name);};
+    b.onclick=function(){if(compat)selectScene(s.name);};
     g.appendChild(b);
   });
   var meta=sceneMeta(sel);
@@ -738,14 +767,18 @@ function patchOv(kind,changes){
 function renderPanel(){
   if(!cfg)return;
   var ori=cfg.orientation||(st&&st.orientation)||{};
+  var land=!!ori.landscape;
+  $("ori-port").className=land?"":"on";
+  $("ori-land").className=land?"on":"";
   $("inv-x").checked=!!ori.invert_x;
   $("inv-y").checked=!!ori.invert_y;
   var lv=(cfg.status_led&&typeof cfg.status_led.level==="number")?cfg.status_led.level:(typeof cfg.status_led_level==="number"?cfg.status_led_level:0.1);
   if(document.activeElement!==$("led-lv")){$("led-lv").value=Math.round(lv*100);$("led-v").textContent=Math.round(lv*100)+"%";}
   var box=$("info-box");box.textContent="";
+  var c=(st&&st.cols)||(info&&info.cols),rw=(st&&st.rows)||(info&&info.rows);
   var rows=[
     ["Hostname",(st&&st.hostname)||(info&&info.hostname)||"—"],
-    ["Matrix",info?(info.cols+"×"+info.rows):"—"],
+    ["Matrix",(c&&rw)?(c+"×"+rw+(land?" (landscape)":" (portrait)")):"—"],
     ["Firmware",(st&&st.version)||(info&&info.version)||"—"],
     ["Power",st?((st.rail||"main")+" ("+(st.est_ma||0)+"/"+(st.budget_ma||0)+" mA)"):"—"],
     ["Uptime",st&&typeof st.uptime_s==="number"?(Math.floor(st.uptime_s/60)+" min"):"—"]
@@ -792,12 +825,20 @@ function loadScenes(){
     return sr;
   });
 }
+function syncDimsFromState(r){
+  if(!info||!r)return;
+  var ch=false;
+  if(typeof r.cols==="number"&&r.cols>0&&r.cols!==info.cols){info.cols=r.cols;ch=true;}
+  if(typeof r.rows==="number"&&r.rows>0&&r.rows!==info.rows){info.rows=r.rows;ch=true;}
+  if(r.orientation&&typeof r.orientation.landscape==="boolean")info.landscape=r.orientation.landscape;
+  if(ch&&imgEl)sampleImage();
+}
 function poll(){
   var prevHash=st&&st.config_hash;
   api("GET","/api/state").then(function(r){
     if(r._status===401){showAuth("Session expired. Enter a new PIN.");return;}
     if(!r.ok){setErr(r.error||"Panel error");return;}
-    st=r;
+    st=r;syncDimsFromState(r);
     var p=Promise.resolve();
     if(!cfgOk||r.config_hash!==prevHash)p=p.then(loadConfig);
     if(!cat.length)p=p.then(loadScenes);
@@ -908,6 +949,17 @@ function bindOv(kind,pfx,limX,limY){
 }
 bindOv("clock","clk",10,10);
 bindOv("marquee","mq",16,24);
+function setLandscape(land){
+  if(land===isLandscape())return;
+  var p={orientation:{landscape:land}};
+  var cur=sceneMeta(curScene());
+  if(cur&&sceneOris(cur).indexOf(land?"landscape":"portrait")<0){
+    p.selection={scene:land?"aurora":"forest"};
+  }
+  patchCfg(p,false);
+}
+$("ori-port").onclick=function(){setLandscape(false);};
+$("ori-land").onclick=function(){setLandscape(true);};
 $("inv-x").onchange=function(){patchCfg({orientation:{invert_x:$("inv-x").checked}},false);};
 $("inv-y").onchange=function(){patchCfg({orientation:{invert_y:$("inv-y").checked}},false);};
 $("led-lv").oninput=function(){$("led-v").textContent=$("led-lv").value+"%";};

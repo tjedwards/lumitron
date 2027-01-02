@@ -250,6 +250,9 @@ class _Geo:
             if small:
                 base_h, cap_h, bot, belly, neck = 2, 2, 3.0, 4.0, 3.0
                 base_hw, cap_hw, belly_lo, belly_hi = (3, 3), (2, 2), 2, 5
+            elif cols > rows:
+                base_h, cap_h, bot, belly, neck = 2, 2, 8.5, 11.5, 8.5
+                base_hw, cap_hw, belly_lo, belly_hi = (10, 9), (8, 7), 3, 6
             else:
                 base_h, cap_h, bot, belly, neck = 4, 3, 6.0, 8.0, 6.0
                 base_hw, cap_hw, belly_lo, belly_hi = (7, 6, 6, 5), (5, 5, 4), 3, 9
@@ -281,7 +284,7 @@ class _Geo:
         # wall positions (px from the centre line to the glass), one per row, interpolated by the physics
         self.wall = [h + 0.5 if h >= 0 else 0.0 for h in hw]
         self.sc = (y1 - y0 + 1) / 24.0
-        self.rsc = 0.62 if small else 1.0
+        self.rsc = 0.62 if small else (0.78 if cols > rows else 1.0)
         # field grid: cell (i, j) sits at pixel (xa + 2 i, y0 + 2 j)
         self.xa = self.cx - self.maxhw
         self.gw = self.maxhw + 2

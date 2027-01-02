@@ -761,15 +761,23 @@ def get_np(cfg, title):
             _NP = lumitron_mock.MockNeoPixel(None, cfg["num_leds"], cfg=cfg, title=title)
     elif hasattr(_NP, "title"):
         _NP.title = title
+        if hasattr(_NP, "cfg"):
+            _NP.cfg = cfg
     return _NP
 
 
 def make_ctx(title, brightness=0.30, frame_ms=40, params=None, cfg=None, power=None, lift=True):
     cfg = cfg or devices.get_device_config()
+    land = _env("LUMITRON_LANDSCAPE", "") not in ("", "0", "false", "False")
+    if land:
+        cfg["cols"], cfg["rows"] = devices.effective_dims(cfg, True)
     np = get_np(cfg, title)
+    if land and hasattr(np, "set_layout"):
+        np.set_layout(True)
+    idx_flat = devices.build_index_table(cfg, landscape=land)
     power = power or Power(cfg)
-    out = Output(cfg, devices.build_index_table(cfg), np, power, brightness=brightness, lift=lift)
-    ctx = Ctx(cfg, out, np, title, frame_ms, params)
+    out = Output(cfg, idx_flat, np, power, brightness=brightness, lift=lift)
+    ctx = Ctx(cfg, out, np, title, frame_ms, params, idx_flat)
     seed = _env("LUMITRON_SEED")
     if seed is not None:
         random.seed(int(seed))

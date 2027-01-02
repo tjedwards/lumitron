@@ -94,7 +94,7 @@ Reply: one JSON object, `{"id": 7, "v": 1, "ok": true, ...}` or `{"id": 7, "v": 
 | `release` | - | `released`, `selection` | end any play lease now |
 | `dim` | `level` 0..1 or `null`, `fade_ms?`, `for_s?` | `dim` | with `for_s`: dim lease; without: manual dim; `null` clears both. Only replace mode (`mode: "cap"` is refused) |
 | `overlay` | `name`, `show?`, `cfg?`, `for_s?` | - | show/hide/configure an overlay (`clock`, `marquee`); with `for_s` a lease on top of the config |
-| `preview` | `invert_x?`, `invert_y?`, `show_orientation?`, `for_s?` (default 30) | `orientation`, `show_orientation` | orientation preview lease |
+| `preview` | `invert_x?`, `invert_y?`, `landscape?`, `show_orientation?`, `for_s?` (default 30) | `orientation`, `show_orientation` | orientation preview lease (`landscape` additive under proto 1) |
 | `event` | `name`: `sleep`/`shutdown`/`resume`/`presence`, `value?` | `rail` | `sleep`/`shutdown` -> USB power budget now; `resume` -> main; `presence` is recorded |
 | `reload` | - | - | re-read `lumitron.json` at the next scene boundary |
 | `diag` | - | `boot`, `temp_c`, `max_c`, `up_s`, `heap`, `exec_largest`, `dram_free`, `dram_largest`, `driver`, `perf` (section 4.2) | read-only: why the panel last started, its chip temperature, memory, LED driver, and live frame performance. Added under proto 1: older firmware answers `"unknown cmd"` |
@@ -128,7 +128,8 @@ Returned by `hello` and `state`. The host reads at least the keys in `host/src/l
 | `manual_dim` | float or null | manual dim, if any |
 | `overlays` | object | overlay states (e.g. `{"clock": true}`) |
 | `clock` | object or null | how the clock is drawn now (`layout`, `anchor`, `blocking`, `opacity`), null without a clock |
-| `orientation` | `{invert_x, invert_y}` | effective orientation |
+| `orientation` | `{invert_x, invert_y, landscape}` | effective orientation (`landscape` additive under proto 1) |
+| `cols`, `rows` | int | active logical panel dimensions (swapped when `landscape` is true; additive under proto 1) |
 | `time_valid` | bool | NTP time set |
 | `config_hash` | 8-hex or null | FNV hash of the loaded config file (null when none is loaded) |
 | `boot_id` | int | as in BPONG |
@@ -187,7 +188,7 @@ after 5 s.
 
 | header | body | reply |
 |---|---|---|
-| `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc, options?}, ...]}`; `kind` = ambient / clock / live; optional `options` lists per-scene option descriptors (`key`, `label`, `type`: `choice`/`number`/`bool`/`color`/`text`, `default`, and optional `group`, `nullable`, `show_if`, `choices`, `min`/`max`/`step`/`unit`, or `max_len`/`placeholder` for `text`). `show_if` may be a key/array of keys (all truthy) or an object `{key: value \| [values]}` (shown while each option equals one of the values); `group` draws a sub-header when it changes. These fields are additive under `proto` 1. |
+| `{"cmd": "scenes"}` | - | `{"ok": true, "scenes": [{name, title, kind, max_brightness, hdr, needs_pc, options?, orientations?}, ...]}`; `kind` = ambient / clock / live; optional `orientations` restricts a scene to `["portrait"]` or `["landscape"]` (omitted = supports both); optional `options` lists per-scene option descriptors (`key`, `label`, `type`: `choice`/`number`/`bool`/`color`/`text`, `default`, and optional `group`, `nullable`, `show_if`, `choices`, `min`/`max`/`step`/`unit`, or `max_len`/`placeholder` for `text`). `show_if` may be a key/array of keys (all truthy) or an object `{key: value \| [values]}` (shown while each option equals one of the values); `group` draws a sub-header when it changes. These fields are additive under `proto` 1. |
 | `{"cmd": "get_config"}` | - | `{"ok": true, "hash": "<8 hex or null>", "config": {...}}`; returns the persisted `lumitron.json` object (`{}` if none). Used by the PC companion to pull edits made from the phone web remote without overwriting them. Added under `proto` 1: older firmware answers `"unknown cmd"` |
 | `{"cmd": "check_config", "len": N}` | N bytes of JSON | `{"ok": true}` or `{"ok": false, "error": "invalid config: ..."}`; validation only, nothing written |
 | `{"cmd": "put_config", "len": N}` | N bytes of JSON | `{"ok": true, "hash": "<8 hex>"}`; written atomically (`.tmp` + rename), applied live |
@@ -209,7 +210,7 @@ The PC's `~/.config/lumitron/lumitron.json` is the source of truth; the host pus
   "selection": {"scene": "forest", "overlays": {"clock": {...}, "marquee": {...}}},
   "brightness": {"standard": 0.8, "hdr": 1.0},
   "scenes": {"forest": {"brightness": 0.6, "hdr": null, "clock": {...}, "marquee": {...}, "params": {...}}},
-  "orientation": {"invert_x": false, "invert_y": false},
+  "orientation": {"invert_x": false, "invert_y": false, "landscape": false},
   "status_led": {"level": 0.1, "states": {"wifi": {"color": [255, 96, 0], "n": 2}}},
   "status_led_level": 0.1,          // legacy alias of status_led.level, still pushed for old firmware
   "fade_ms": 800

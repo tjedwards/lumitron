@@ -402,7 +402,13 @@ ApplicationWindow {
                                     inspected: Store.inspectedKey === modelData.name
                                     switching: Store.switchingTo(modelData.name)
                                     ownClock: Store.sceneClock(modelData.name) !== null
-                                    onClicked: Store.selectScene(modelData.name)
+                                    supportsPortrait: Store.sceneSupports(modelData, "portrait")
+                                    supportsLandscape: Store.sceneSupports(modelData, "landscape")
+                                    incompatible: !Store.sceneCompatible(modelData)
+                                    onClicked: {
+                                        if (incompatible) { Store.inspectedKey = modelData.name; return; }
+                                        Store.selectScene(modelData.name);
+                                    }
                                 }
                             }
                         }

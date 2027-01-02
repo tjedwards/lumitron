@@ -270,10 +270,11 @@ class ClockOverlay(Overlay):
             raw_off = DEFAULTS["offset"]
         self.offset = _ints(raw_off, 2, DEFAULTS["offset"], -64, 64)
 
+        self._wide_large = self.layout == "large" and self.cols >= 28 and self.rows < 24
         if self.layout == "row":
             self.font = lumitron_font.FONT_3x5
         elif self.layout == "large":
-            self.font = lumitron_font.FONT_7x10
+            self.font = lumitron_font.FONT_5x9 if self._wide_large else lumitron_font.FONT_7x10
         else:
             self.font = lumitron_font.FONT_4x5
 
@@ -409,7 +410,7 @@ class ClockOverlay(Overlay):
 
         # A one-digit hour gets no blank place: "9:41" is laid out (and anchored, so centred
         # anchors centre it) at its own width; stack right-aligns the hours anyway
-        if self.layout == "row":
+        if self.layout == "row" or self._wide_large:
             hh_s = hh
             wh = lumitron_font.text_width(font, hh_s)
             wm = lumitron_font.text_width(font, mm)
@@ -473,7 +474,7 @@ class ClockOverlay(Overlay):
         y_bot = y_top - h + 1
         y_time_bot = y_top - h_time + 1
 
-        if self.layout == "row":
+        if self.layout == "row" or self._wide_large:
             tx = x0 + (w - w_time) // 2
             hours = lumitron_font.text_pixels(font, hh_s, tx, y_top, cols, rows)
             sep = lumitron_font.text_pixels(font, ":", tx + wh + 1, y_top, cols, rows)

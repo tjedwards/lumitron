@@ -10,17 +10,23 @@ ScrollView {
     property bool tabActive: false
     readonly property bool invertX: Store.setting("orientation.invert_x", false) === true
     readonly property bool invertY: Store.setting("orientation.invert_y", false) === true
+    readonly property bool landscape: Store.setting("orientation.landscape", false) === true
 
     // Orientation preview: on while the card is hovered or pinned, renewed every 10 s,
     // paused while the window is hidden, ended when the tab is left or the window closes.
     property bool pinned: false
     property bool previewSent: false
     readonly property bool previewWanted: tabActive && Store.active && (hover.hovered || pinned)
-    function sendPreview(show, ix, iy) {
+    function sendPreview(show, ix, iy, land) {
         if (!show && !previewSent) return;
         previewSent = show;
         if (show) renew.restart(); else renew.stop();
-        Store.preview(show, ix === undefined ? invertX : ix, iy === undefined ? invertY : iy);
+        Store.preview(
+            show,
+            ix === undefined ? invertX : ix,
+            iy === undefined ? invertY : iy,
+            land === undefined ? landscape : land
+        );
     }
     function stopPreview() { pinned = false; sendPreview(false); }
     onPreviewWantedChanged: sendPreview(previewWanted)
@@ -97,18 +103,39 @@ ScrollView {
                 }
             }
             RowLayout {
+                spacing: 10
+                enabled: Store.editable
+                Text { text: "Layout"; color: Theme.text; font.pixelSize: 12; Layout.fillWidth: true }
+                Pill {
+                    text: "Portrait"; size: 11; implicitHeight: 24; selected: !root.landscape
+                    onClicked: {
+                        if (!root.landscape) return;
+                        Store.setLandscape(false);
+                        root.sendPreview(true, root.invertX, root.invertY, false);
+                    }
+                }
+                Pill {
+                    text: "Landscape (90°)"; size: 11; implicitHeight: 24; selected: root.landscape
+                    onClicked: {
+                        if (root.landscape) return;
+                        Store.setLandscape(true);
+                        root.sendPreview(true, root.invertX, root.invertY, true);
+                    }
+                }
+            }
+            RowLayout {
                 spacing: 24
                 enabled: Store.editable
                 ToggleSwitch {
                     Layout.fillWidth: true; text: "Flip left/right"; checked: root.invertX
-                    onToggled: (next) => { Store.putSetting("orientation.invert_x", next); root.sendPreview(true, next, root.invertY); }
+                    onToggled: (next) => { Store.putSetting("orientation.invert_x", next); root.sendPreview(true, next, root.invertY, root.landscape); }
                 }
                 ToggleSwitch {
                     Layout.fillWidth: true; text: "Flip upside down"; checked: root.invertY
-                    onToggled: (next) => { Store.putSetting("orientation.invert_y", next); root.sendPreview(true, root.invertX, next); }
+                    onToggled: (next) => { Store.putSetting("orientation.invert_y", next); root.sendPreview(true, root.invertX, next, root.landscape); }
                 }
             }
-            Hint { text: "Hover or toggle here to display T / B / L / R orientation markers live on the panel." }
+            Hint { text: "Hover or toggle here to display T / B / L / R orientation markers live on the panel. Portrait/Landscape swaps axes; flips adjust left/right and top/bottom in the active view." }
         }
 
         Card {

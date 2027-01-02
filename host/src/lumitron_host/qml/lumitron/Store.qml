@@ -423,8 +423,34 @@ QtObject {
     function setOverride(name, key, val) { send("PUT", "/lumitron/settings", { "scenes": { [name]: { [key]: val } } }, false); }
     function setSceneParam(name, key, val) { send("PUT", "/lumitron/settings", { "scenes": { [name]: { "params": { [key]: val } } } }, false); }
     function resetSceneParams(name) { send("PUT", "/lumitron/settings", { "scenes": { [name]: { "params": null } } }, false); }
-    function preview(show, ix, iy) {
-        request("POST", "/lumitron/orientation-preview", show ? { "show": true, "invert_x": ix, "invert_y": iy } : { "show": false }, null);
+    readonly property bool isLandscape: {
+        var repOri = obj(reported.orientation);
+        if (repOri.landscape !== undefined) return repOri.landscape === true;
+        return setting("orientation.landscape", false) === true;
+    }
+    readonly property int panelCols: Number(reported.cols) > 0 ? Number(reported.cols) : (isLandscape ? 32 : 21)
+    readonly property int panelRows: Number(reported.rows) > 0 ? Number(reported.rows) : (isLandscape ? 21 : 32)
+    function sceneOrientations(item) {
+        return (item && Array.isArray(item.orientations) && item.orientations.length > 0)
+            ? item.orientations : ["portrait", "landscape"];
+    }
+    function sceneSupports(item, ori) {
+        return sceneOrientations(item).indexOf(ori) >= 0;
+    }
+    function sceneCompatible(item) {
+        return sceneSupports(item, isLandscape ? "landscape" : "portrait");
+    }
+    function preview(show, ix, iy, land) {
+        var body = show ? { "show": true, "invert_x": ix, "invert_y": iy, "landscape": Boolean(land) } : { "show": false };
+        request("POST", "/lumitron/orientation-preview", body, null);
+    }
+    function setLandscape(next) {
+        var land = Boolean(next);
+        putSetting("orientation.landscape", land);
+        var cur = scenes.find((x) => x.name === st.selection);
+        if (cur && !sceneSupports(cur, land ? "landscape" : "portrait")) {
+            selectScene(land ? "aurora" : "forest");
+        }
     }
     function installUpdate(usbOk) {
         if (updateRequested || updateBusy) return;

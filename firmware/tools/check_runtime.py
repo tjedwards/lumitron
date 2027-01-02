@@ -3898,7 +3898,7 @@ def check_orientation():
     c.apply_pushed_config({"selection": {"scene": "fire"}, "orientation": {"invert_x": True, "invert_y": False},
                            "wifi": False, "control": False})
     exp_idx0 = devices.get_pixel_index(c.cfg["cols"] - 1, 0, c.cfg)
-    check(c._orient == (True, False) and c.idx_flat[0] == exp_idx0 and c.out.idxb[0] == exp_idx0 * 3
+    check(c._orient == (True, False, False) and c.idx_flat[0] == exp_idx0 and c.out.idxb[0] == exp_idx0 * 3
           and c.switch_to == "orient",
           "orient: runtime config change rebuilds index map and schedules scene restart")
 
@@ -3906,27 +3906,27 @@ def check_orientation():
     c.switch_to = None
     res = ctl.cmd_preview({"invert_x": False, "invert_y": True, "show_orientation": True, "for_s": 15})
     exp_prev = devices.get_pixel_index(0, c.cfg["rows"] - 1, c.cfg)
-    check(res == {"orientation": {"invert_x": False, "invert_y": True}, "show_orientation": True}
-          and c._orient == (False, True) and c.idx_flat[0] == exp_prev
+    check(res == {"orientation": {"invert_x": False, "invert_y": True, "landscape": False}, "show_orientation": True}
+          and c._orient == (False, True, False) and c.idx_flat[0] == exp_prev
           and c._find_overlay("orientation") is not None and c.switch_to == "orient",
           "orient: UDP preview applies flags + overlay + restarts scene")
-    check(ctl.state().get("orientation") == {"invert_x": False, "invert_y": True},
+    check(ctl.state().get("orientation") == {"invert_x": False, "invert_y": True, "landscape": False},
           "orient: state reports active orientation")
 
-    # show_orientation: false reverts to config orientation (True, False) and removes overlay
+    # show_orientation: false reverts to config orientation (True, False, False) and removes overlay
     c.switch_to = None
     res2 = ctl.cmd_preview({"show_orientation": False})
-    check(res2 == {"orientation": {"invert_x": True, "invert_y": False}, "show_orientation": False}
-          and c._orient == (True, False) and c.idx_flat[0] == exp_idx0
+    check(res2 == {"orientation": {"invert_x": True, "invert_y": False, "landscape": False}, "show_orientation": False}
+          and c._orient == (True, False, False) and c.idx_flat[0] == exp_idx0
           and c._find_overlay("orientation") is None and c.switch_to == "orient",
           "orient: preview show_orientation=false removes overlay and reverts to config")
 
     # Expiry reverts to config orientation and removes overlay
     ctl.cmd_preview({"invert_x": False, "invert_y": False, "show_orientation": True, "for_s": 5})
     c.switch_to = None
-    c._orient_preview = (False, False, ticks_add(ticks_ms(), -1))
+    c._orient_preview = (False, False, False, ticks_add(ticks_ms(), -1))
     c._expire_leases(ticks_ms())
-    check(c._orient == (True, False) and c._find_overlay("orientation") is None
+    check(c._orient == (True, False, False) and c._find_overlay("orientation") is None
           and c.idx_flat[0] == exp_idx0 and c.switch_to == "orient",
           "orient: preview lease expiry removes overlay and reverts to config")
 
@@ -4021,10 +4021,10 @@ def check_tcp_1a():
     names = [e["name"] for e in sc.get("scenes", [])]
     listed = [n for n, e in scenes.SCENES.items() if e.get("kind") != "notify"]
     req_keys = {"name", "title", "kind", "max_brightness", "hdr", "needs_pc"}
-    opt_keys = req_keys | {"options"}
+    opt_keys = req_keys | {"options", "orientations"}
     check(sc.get("ok") and sorted(names) == sorted(listed) and "picture" not in names
           and all(req_keys <= set(e) <= opt_keys for e in sc["scenes"]),
-          "tcp scenes: one entry per non-hidden scene with name/title/kind/max_brightness/hdr/needs_pc (+ optional options)")
+          "tcp scenes: one entry per non-hidden scene with name/title/kind/max_brightness/hdr/needs_pc (+ optional options/orientations)")
     check(r["good"] == {"ok": True} and r["legacy"] == {"ok": True},
           "tcp check_config: good and legacy configs ok (%s, %s)" % (r["good"], r["legacy"]))
     check(r["bad"].get("ok") is False and "selection" in r["bad"].get("error", ""),
@@ -5290,7 +5290,7 @@ def check_phone_remote():
                 jim = json.loads(bim)
                 check(cim == 200 and jim["ok"] is True and jim["bytes"] == len(raw_img)
                       and c.selection == "screen" and c.http_image is not None and c.http_image[0] == raw_img
-                      and c._cfg_orient == (True, False),
+                      and c._cfg_orient == (True, False, False),
                       "http POST /api/image stores RGB frame, activates screen, and keeps orientation")
                 cbad_im, _, _ = await call("POST", "/api/image", b"short",
                                            headers={**th, "Content-Type": "application/octet-stream"})
@@ -7157,6 +7157,132 @@ def check_marquee_standalone_rss():
         sys.stdout = real
 
 
+def check_landscape_rotation():
+    """90-degree landscape orientation: index mapping, Coordinator live rotation, overlays, and scene smoke tests."""
+    import asyncio
+    import devices
+    import lumitron_control
+    import lumitron_coord
+    import lumitron_mock
+    import lumitron_out
+    import lumitron_power
+    import lumitron_run
+    import ov_clock
+    import scenes
+
+    # 1. All 8 (landscape, invert_x, invert_y) symmetries are distinct bijections over the physical LEDs
+    cfg = devices.get_device_config("21x32")
+    pc, pr = cfg["phys_cols"], cfg["phys_rows"]
+    check((pc, pr) == (21, 32), "landscape: phys_cols/phys_rows stored on 21x32")
+    check(devices.effective_dims(cfg, False) == (21, 32) and devices.effective_dims(cfg, True) == (32, 21),
+          "landscape: effective_dims swaps cols and rows")
+    seen_tables = set()
+    for land in (False, True):
+        for ix in (False, True):
+            for iy in (False, True):
+                t = devices.build_index_table(cfg, ix, iy, land)
+                check(len(t) == pc * pr and len(set(t)) == pc * pr,
+                      "landscape: bijection for land=%s ix=%s iy=%s" % (land, ix, iy))
+                seen_tables.add(t)
+    check(len(seen_tables) == 8, "landscape: 8 distinct symmetries from (landscape, invert_x, invert_y)")
+
+    # Corner verification: 90 CW (land=True, F, F) maps logical (0,0) -> physical bottom-right (pc-1, 0)
+    t90 = devices.build_index_table(cfg, False, False, True)
+    check(t90[0] == devices.get_pixel_index(pc - 1, 0, cfg),
+          "landscape: 90 CW logical (0,0) maps to physical bottom-right")
+    check(t90[31] == devices.get_pixel_index(pc - 1, pr - 1, cfg),
+          "landscape: 90 CW logical (31,0) maps to physical top-right")
+    # 270 CCW = (land=True, T, T) maps logical (0,0) -> physical top-left (0, pr-1)
+    t270 = devices.build_index_table(cfg, True, True, True)
+    check(t270[0] == devices.get_pixel_index(0, pr - 1, cfg),
+          "landscape: 270 CCW (land+ix+iy) logical (0,0) maps to physical top-left")
+
+    # 2. Scene orientation metadata & random_pool filtering
+    for po in ("blackcat", "torch"):
+        check(scenes.supports_orientation(po, False) and not scenes.supports_orientation(po, True),
+              "landscape: %s is portrait-only" % po)
+    for dual in ("aquarium", "forest", "desert", "tetris", "fire", "matrix", "aurora", "skycolor", "tapestry", "breakout", "lava", "marquee", "clock"):
+        check(scenes.supports_orientation(dual, False) and scenes.supports_orientation(dual, True),
+              "landscape: %s supports both orientations" % dual)
+    lpool = scenes.random_pool(landscape=True)
+    check(all(d in lpool for d in ("aquarium", "forest", "desert", "tetris"))
+          and all(po not in lpool for po in ("blackcat", "torch")),
+          "landscape: random_pool excludes portrait-only scenes and keeps aquarium/forest/desert/tetris")
+
+    # 3. Coordinator live rotation, BPONG update, preview safety on portrait-only scene, and fallback
+    prev_prof = os.environ.get("LUMITRON_PROFILE")
+    os.environ["LUMITRON_PROFILE"] = "21x32"
+    try:
+        lumitron_run._NP = None
+        coord = lumitron_coord.Coordinator({"selection": {"scene": "blackcat", "overlays": {"clock": {"layout": "large"}}}})
+        ctl = lumitron_control.Control(coord)
+        coord.control = ctl
+        check(coord.cfg["cols"] == 21 and coord.cfg["rows"] == 32, "landscape coord: starts 21x32")
+        check(ctl.pong.startswith(b"BPONG C 21 32 "), "landscape coord: initial BPONG is 21x32")
+
+        # Previewing landscape while blackcat is selected: updates dims, pong, clock, and falls back to blank
+        pr_res = coord.set_preview(False, False, True, 30.0, landscape=True)
+        check(pr_res["orientation"]["landscape"] is True, "landscape coord: preview returns landscape=True")
+        check(coord.cfg["cols"] == 32 and coord.cfg["rows"] == 21, "landscape coord: dims swapped to 32x21")
+        check(ctl.pong.startswith(b"BPONG C 32 21 "), "landscape coord: BPONG refreshed to 32x21")
+        st = ctl.state()
+        check(st["cols"] == 32 and st["rows"] == 21 and st["orientation"]["landscape"] is True,
+              "landscape coord: state reports 32x21 and landscape=True")
+        ov_clk = coord._find_overlay("clock")
+        check(ov_clk is not None and ov_clk.cols == 32 and ov_clk.rows == 21 and ov_clk._wide_large,
+              "landscape coord: clock overlay rebuilt in wide large 5x9 mode")
+        nxt_prev = coord._next_entry()
+        check(nxt_prev is not None and nxt_prev["scene"] == "blank",
+              "landscape coord: portrait-only scene during preview falls back to blank (%r)" % (nxt_prev,))
+        check(coord.request_scene("torch") is not None, "landscape coord: rejects portrait-only scene in landscape")
+
+        # Cancel preview: reverts to 21x32 and blackcat is playable again
+        coord.set_preview(show_orientation=False)
+        check(coord.cfg["cols"] == 21 and coord.cfg["rows"] == 32, "landscape coord: preview cancel restores 21x32")
+        check(ctl.pong.startswith(b"BPONG C 21 32 "), "landscape coord: BPONG restored to 21x32")
+        check(coord._next_entry()["scene"] == "blackcat", "landscape coord: portrait scene resumes after preview")
+
+        # Persisted landscape config with portrait-only selection falls back to LANDSCAPE_FALLBACK
+        coord._apply_config({"selection": {"scene": "torch"}, "orientation": {"landscape": True}})
+        check(coord.cfg["cols"] == 32 and coord.cfg["rows"] == 21, "landscape coord: config applies 32x21")
+        nxt_save = coord._next_entry()
+        check(nxt_save is not None and nxt_save["scene"] == scenes.LANDSCAPE_FALLBACK,
+              "landscape coord: saved landscape with torch falls back to %s" % scenes.LANDSCAPE_FALLBACK)
+
+        # 4. Smoke-render all landscape-compatible selectable scenes (plus clock) at 32x21 and 16x11
+        smoke_names = [n for n, e in scenes.SCENES.items()
+                       if scenes.supports_orientation(n, True) and n not in ("random", "picture")]
+        for prof in ("21x32", "11x16"):
+            lcfg = devices.get_device_config(prof)
+            lc, lr = devices.effective_dims(lcfg, True)
+            lcfg["cols"], lcfg["rows"] = lc, lr
+            idx = devices.build_index_table(lcfg, False, False, True)
+            for sname in smoke_names:
+                reg = scenes.SCENES[sname]
+                mod = __import__(reg["module"])
+                np = lumitron_mock.MockNeoPixel(None, lcfg["num_leds"], cfg=lcfg, title=sname)
+                np.set_layout(True)
+                pw = lumitron_power.Power(lcfg)
+                out = lumitron_out.Output(lcfg, idx, np, pw, brightness=reg.get("max_brightness", 0.2))
+                if sname == "blank" and ov_clock.supported(lcfg):
+                    out.overlays.append(ov_clock.ClockOverlay(lcfg, {"layout": "large", "seconds": "below"}))
+                ctx = lumitron_run.Ctx(lcfg, out, np, sname, 40, dict(reg.get("params") or {}), idx)
+                ctx.coordinated = True
+                ctx.virtual_clock = True
+                ctx.max_frames = 3
+                try:
+                    asyncio.run(mod.run(ctx))
+                except lumitron_run.StopRun:
+                    pass
+                check(ctx.frame_no == 3, "landscape smoke %dx%d %s rendered 3 frames" % (lc, lr, sname))
+    finally:
+        lumitron_run._NP = None
+        if prev_prof is None:
+            os.environ.pop("LUMITRON_PROFILE", None)
+        else:
+            os.environ["LUMITRON_PROFILE"] = prev_prof
+
+
 if __name__ == "__main__":
     check_frame_stats()
     check_out_primitives()
@@ -7192,6 +7318,7 @@ if __name__ == "__main__":
     check_dim_and_state()
     check_confirmed_switching()
     check_orientation()
+    check_landscape_rotation()
     check_overlay_leases()
     check_clock_overlay()
     check_clock_scene_options()

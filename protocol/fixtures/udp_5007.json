@@ -26,8 +26,11 @@
         "clock": null,
         "orientation": {
           "invert_x": false,
-          "invert_y": false
+          "invert_y": false,
+          "landscape": false
         },
+        "cols": 21,
+        "rows": 31,
         "time_valid": true,
         "config_hash": "0a1b2c3d",
         "boot_id": 123456789,
@@ -113,8 +116,11 @@
         "clock": null,
         "orientation": {
           "invert_x": false,
-          "invert_y": false
+          "invert_y": false,
+          "landscape": false
         },
+        "cols": 21,
+        "rows": 31,
         "time_valid": true,
         "config_hash": "0a1b2c3d",
         "boot_id": 123456789,
@@ -201,8 +207,11 @@
         "clock": null,
         "orientation": {
           "invert_x": false,
-          "invert_y": false
+          "invert_y": false,
+          "landscape": false
         },
+        "cols": 21,
+        "rows": 31,
         "time_valid": true,
         "config_hash": "0a1b2c3d",
         "boot_id": 123456789,
@@ -382,7 +391,8 @@
       "reply": {
         "orientation": {
           "invert_x": true,
-          "invert_y": false
+          "invert_y": false,
+          "landscape": false
         },
         "show_orientation": true,
         "ok": true,
@@ -657,8 +667,11 @@
         },
         "orientation": {
           "invert_x": true,
-          "invert_y": false
+          "invert_y": false,
+          "landscape": false
         },
+        "cols": 21,
+        "rows": 31,
         "time_valid": true,
         "config_hash": "0a1b2c3d",
         "boot_id": 123456789,

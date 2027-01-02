@@ -548,6 +548,11 @@ class LumitronController(LumitronApiMixin):
             self._reset_session()
         self.boot_id = boot if isinstance(boot, int) else None
         self.panel, self._state_at = st, now
+        sc, sr = st.get("cols"), st.get("rows")
+        if (self.pong is not None and isinstance(sc, int) and isinstance(sr, int)
+                and not isinstance(sc, bool) and not isinstance(sr, bool)
+                and sc > 0 and sr > 0 and (self.pong.cols, self.pong.rows) != (sc, sr)):
+            self.pong = Pong(sc, sr, self.pong.boot_id, self.pong.device_id, self.pong.proto)
         cur_ov_mq = bool((st.get("overlays") or {}).get("marquee")) if isinstance(st.get("overlays"), dict) else False
         if (rebooted or (cur_ov_mq and not prev_ov_mq)) and self.on_marquee_sync is not None:
             self.on_marquee_sync()
@@ -926,9 +931,15 @@ class LumitronController(LumitronApiMixin):
             else:
                 self.keeper.mark_released("dim")
 
-    def orientation_preview(self, show: bool, invert_x: bool | None = None, invert_y: bool | None = None) -> dict[str, Any]:
+    def orientation_preview(
+        self,
+        show: bool,
+        invert_x: bool | None = None,
+        invert_y: bool | None = None,
+        landscape: bool | None = None,
+    ) -> dict[str, Any]:
         now = time.monotonic()
-        self._preview.set(show, invert_x, invert_y, self.file.settings["orientation"], now)
+        self._preview.set(show, invert_x, invert_y, self.file.settings["orientation"], now, landscape=landscape)
         self._hold.pop("preview", None)
         self.kick()
         return self._preview.view(now)
@@ -940,11 +951,17 @@ class LumitronController(LumitronApiMixin):
         if self._held("preview", now):
             return
         o = self.file.settings["orientation"]
-        plan = self._preview.plan((o["invert_x"], o["invert_y"]), self._push_due(), self.push_error, now)
+        plan = self._preview.plan(
+            (o["invert_x"], o["invert_y"], o.get("landscape", False)),
+            self._push_due(), self.push_error, now,
+        )
         if plan is None:
             return
         flags, show, for_s = plan
-        res = await self._send(host, "preview", invert_x=flags[0], invert_y=flags[1], show_orientation=show, for_s=for_s)
+        res = await self._send(
+            host, "preview", invert_x=flags[0], invert_y=flags[1], landscape=flags[2],
+            show_orientation=show, for_s=for_s,
+        )
         if res == LOST:
             self._hold["preview"] = now + RETRY_S
         else:

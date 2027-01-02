@@ -38,7 +38,7 @@ Dual Runtime Support:
 import random
 
 import lumitron_parallax as P
-from lumitron_parallax import ROWS, SX, SY, lerp, rint, chance, S
+from lumitron_parallax import lerp, rint, chance, S
 
 FIXED_THEME = None               # e.g. "Blue Mist" to stay on one theme (or env LUMITRON_FOREST)
 SPEED = 1.0                      # Scroll speed scale for every layer (0.5 = half speed, 2.0 = double)
@@ -54,7 +54,7 @@ def bld_trunk(cv, ax, ly, p):
     dk = pal["trunk_dk"]
     st = pal.get("trunk_st", dk)
     mid = lerp(base, hi, 0.5)
-    w = rint(p.get("w", (2, 3)), SX)
+    w = rint(p.get("w", (2, 3)), P.SX)
     x0 = ax - w // 2
     lit_u = 0 if ly.light_left else w - 1
     shd_u = w - 1 if ly.light_left else 0
@@ -65,7 +65,7 @@ def bld_trunk(cv, ax, ly, p):
         x = x0 + u
         y = max(0, ly.ground_h(x) - 2)
         if w == 1:
-            while y < ROWS:
+            while y < P.ROWS:
                 cv.put(x, y, base if not chance(0.08) else (hi if chance(0.5) else dk))
                 y += 1
             continue
@@ -82,10 +82,10 @@ def bld_trunk(cv, ax, ly, p):
             groove = chance(tex)
             c_main = st if groove else base
             alt = base if groove else (st if chance(0.5) else dk)
-        while y < ROWS:
+        while y < P.ROWS:
             seg = random.randint(2, 7)
             c = c_main if chance(0.78) else alt
-            for yy in range(y, min(ROWS, y + seg)):
+            for yy in range(y, min(P.ROWS, y + seg)):
                 cv.put(x, yy, c)
             y += seg
 
@@ -111,8 +111,8 @@ def bld_trunk(cv, ax, ly, p):
     bcol = pal.get(bc, base)
     for _ in range(nb):
         side = -1 if chance(0.5) else 1
-        y = random.randint(int(ROWS * 0.30), ROWS - 3)
-        L = rint(blen, SX)
+        y = random.randint(int(P.ROWS * 0.30), max(int(P.ROWS * 0.30), P.ROWS - 3))
+        L = rint(blen, P.SX)
         x = x0 - 1 if side < 0 else x0 + w
         steep = chance(0.45)
         for d in range(L):
@@ -131,8 +131,8 @@ def bld_curtain(cv, ax, ly, p):
     pal = ly.pal
     c1 = pal["glow"]
     c0 = pal["glow_dk"]
-    w = rint(p.get("w", (1, 3)), SX)
-    L = rint(p.get("len", (12, 24)), SY)
+    w = rint(p.get("w", (1, 3)), P.SX)
+    L = rint(p.get("len", (12, 24)), P.SY)
     for u in range(w):
         edge = w >= 3 and (u == 0 or u == w - 1)
         Lu = max(3, L - random.randint(0, L // 2))
@@ -143,23 +143,23 @@ def bld_curtain(cv, ax, ly, p):
             if chance(0.06):
                 continue
             c = lerp(c1, c0, t * 0.85 + (0.3 if edge else 0.0))
-            cv.put(ax + u, ROWS - 1 - i, c)
+            cv.put(ax + u, P.ROWS - 1 - i, c)
 
 
 def bld_vine(cv, ax, ly, p):
     pal = ly.pal
     c = pal["vine"]
     lf = pal["leaf"]
-    L = rint(p.get("len", (4, 12)), SY)
+    L = rint(p.get("len", (4, 12)), P.SY)
     x = ax
     for i in range(L):
-        y = ROWS - 1 - i
+        y = P.ROWS - 1 - i
         if i > 1 and chance(0.18):
             x += -1 if x > ax else (1 if x < ax else (-1 if chance(0.5) else 1))
         cv.put(x, y, c)
         if i % 3 == 1 and chance(0.75):
             cv.put(x + (1 if (i // 3) & 1 else -1), y, lf)
-    cv.put(x, ROWS - 1 - L, lf)
+    cv.put(x, P.ROWS - 1 - L, lf)
 
 
 def bld_fern(cv, ax, ly, p):
@@ -167,7 +167,7 @@ def bld_fern(cv, ax, ly, p):
     c = pal["fern"]
     hi = pal["fern_hi"]
     gy = ly.ground_h(ax)
-    h = rint(p.get("h", (2, 4)), SY)
+    h = rint(p.get("h", (2, 4)), P.SY)
     style = random.randint(0, 2)
     if style == 0:                      # Little fir / psi sprig
         for k in range(h):
@@ -198,7 +198,7 @@ def bld_sapling(cv, ax, ly, p):
     c = pal["sap"]
     hi = pal["sap_hi"]
     gy = ly.ground_h(ax)
-    h = rint(p.get("h", (5, 9)), SY)
+    h = rint(p.get("h", (5, 9)), P.SY)
     for k in range(h):
         cv.put(ax, gy + k, c)
     top = gy + h
@@ -234,18 +234,18 @@ def bld_snag(cv, ax, ly, p):
     lf = pal["sil_leaf"]
     x = ax
     w = 2
-    top = ROWS if chance(0.7) else random.randint(ROWS // 2, ROWS - 4)
+    top = P.ROWS if chance(0.7) else random.randint(P.ROWS // 2, max(P.ROWS // 2, P.ROWS - 4))
     for y in range(-1, top):
         for u in range(w):
             cv.put(x + u, y, c)
-        if y > ROWS * 0.45:
+        if y > P.ROWS * 0.45:
             w = 1
         if y > 2 and chance(0.2):
             nx = x + (-1 if chance(0.5) else 1)
             if ax - 3 <= nx <= ax + 3:
                 cv.put(nx, y, c)
                 x = nx
-        if y > int(ROWS * 0.25) and chance(0.11):
+        if y > int(P.ROWS * 0.25) and chance(0.11):
             side = -1 if chance(0.5) else 1
             bx = x if side < 0 else x + w - 1
             by = y
@@ -255,7 +255,7 @@ def bld_snag(cv, ax, ly, p):
                     by += 1
                 cv.put(bx, by, c)
             _leaf_cluster(cv, bx + side, by + 1, lf, c)
-    if top < ROWS:
+    if top < P.ROWS:
         _leaf_cluster(cv, x, top, lf, c)
 
 
@@ -264,9 +264,9 @@ def bld_owl(cv, ax, ly, p):
     pal = ly.pal
     bld_trunk(cv, ax, ly, {"w": p.get("w", (5, 5)), "branches": (0, 1), "blen": (2, 3),
                            "tex": 0.3})
-    w = rint(p.get("w", (5, 5)), SX)
+    w = rint(p.get("w", (5, 5)), P.SX)
     x0 = ax - w // 2
-    hy = int(ROWS * random.uniform(0.48, 0.68))
+    hy = int(P.ROWS * random.uniform(0.35, 0.52)) if P.COLS > P.ROWS else int(P.ROWS * random.uniform(0.48, 0.68))
     hollow = pal.get("hollow", (8, 8, 10))
     owl = pal.get("owl", (60, 46, 40))
     owl_hi = pal.get("owl_hi", owl)

@@ -450,7 +450,8 @@ async def run(ctx):
 
     cx = (cols - 1) * 0.5
     cy = (rows - 1) * 0.5
-    half_h = cy if cy > 1.0 else 1.0
+    half_h = (cx if cols > rows else cy)
+    half_h = half_h if half_h > 1.0 else 1.0
     aspect_x = cx / half_h
     inv_aspect_x = 1.0 / (aspect_x if aspect_x > 0.001 else 0.001)
     res_scale = half_h / 7.5

@@ -104,15 +104,18 @@ treat it exactly like the same colours sent explicitly.
 
 ## 6. Fitting to the recipient's panel
 
-The recipient's panel size is `cols × rows` (from `BPONG`: 11×16, 21×31 or 21×32). The PC app fits the decoded
-picture before sending; the panel accepts only its exact size. The first matching rule wins:
+The recipient's panel size is `cols × rows` (from `BPONG`: 11×16, 21×31, 21×32, or their landscape equivalents 16×11,
+31×21, 32×21). The PC app fits the decoded picture before sending; the panel accepts only its exact size. The first
+matching rule wins:
 
 1. `w = cols` and `h = rows`: as is.
-2. picture 21×32 on a 21×31 panel: drop the bottom row (`src` row 31).
+2. picture 21×32 on a 21×31 panel: drop the bottom row (`src` row 31); symmetrically, 32×21 on 31×21 drops the rightmost
+   column (`src` col 31).
 3. picture 21×31 on a 21×32 panel: add a bottom row filled with the **darkest palette entry** (lowest `r+g+b`, ties
-   to the lowest index; for a built-in palette, of its 16 entries).
+   to the lowest index; for a built-in palette, of its 16 entries); symmetrically, 31×21 on 32×21 adds a rightmost column
+   filled with the darkest palette entry.
 4. `ceil(w/2) = cols` and `ceil(h/2) = rows`: exact /2 nearest-neighbour, `dst(x, y) = src(2x, 2y)` (x, y from the
-   top-left). E.g. 21×32, 21×31 or 22×32 → 11×16.
+   top-left). E.g. 21×32, 21×31 or 22×32 → 11×16 (and 32×21 / 31×21 → 16×11).
 5. otherwise: reject ("picture is W×H, this panel is C×R").
 
 Rules 2 and 3 apply only to that pair of sizes (not e.g. 11×17 on 11×16): the 21×31 and 21×32 profiles differ by one

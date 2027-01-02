@@ -557,6 +557,10 @@ def fit_rgb(w: int, h: int, rgb: bytes, cols: int, rows: int) -> bytes:
         return rgb[:21 * 31 * 3]
     if (w, h, cols, rows) == (21, 31, 21, 32):
         return rgb + b"\x00" * (21 * 3)
+    if (w, h, cols, rows) == (32, 21, 31, 21):
+        return b"".join(rgb[y * 32 * 3:(y * 32 + 31) * 3] for y in range(21))
+    if (w, h, cols, rows) == (31, 21, 32, 21):
+        return b"".join(rgb[y * 31 * 3:(y + 1) * 31 * 3] + b"\x00\x00\x00" for y in range(21))
     if (w + 1) // 2 == cols and (h + 1) // 2 == rows:
         out = bytearray(cols * rows * 3)
         o = 0
@@ -567,6 +571,10 @@ def fit_rgb(w: int, h: int, rgb: bytes, cols: int, rows: int) -> bytes:
                 out[o:o + 3] = rgb[s:s + 3]
                 o += 3
         return bytes(out)
+    if (w, h) == (rows, cols):
+        img_ori = "landscape" if w > h else "portrait"
+        pan_ori = "landscape" if cols > rows else "portrait"
+        raise ImageFileError(f"made for a {w}×{h} {img_ori} panel (this panel is {cols}×{rows} {pan_ori})")
     raise ImageFileError(f"made for a {w}×{h} panel (this panel is {cols}×{rows})")
 
 

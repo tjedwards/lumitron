@@ -2010,10 +2010,11 @@ class LGC6Daemon:
                     return 502, {"error": res.message or "update failed", **res.to_dict()}
                 return 200, res.to_dict()
             if path == "/lumitron/orientation-preview":
-                show, ix, iy = data.get("show", True), data.get("invert_x"), data.get("invert_y")
-                if not isinstance(show, bool) or any(v is not None and not isinstance(v, bool) for v in (ix, iy)):
-                    return 400, {"error": "POST {\"invert_x\": bool, \"invert_y\": bool, \"show\": bool}"}
-                return 200, {"ok": True, "preview": b.orientation_preview(show, ix, iy)}
+                show, ix, iy, land = data.get("show", True), data.get("invert_x"), data.get("invert_y"), data.get("landscape")
+                if (not isinstance(show, bool)
+                        or any(v is not None and not isinstance(v, bool) for v in (ix, iy, land))):
+                    return 400, {"error": 'POST {"invert_x": bool, "invert_y": bool, "landscape": bool, "show": bool}'}
+                return 200, {"ok": True, "preview": b.orientation_preview(show, ix, iy, land)}
             if path == "/lumitron/scenes":
                 return 200, b.catalog_view()
             if path == "/lumitron/config":

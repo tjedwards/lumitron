@@ -1041,8 +1041,11 @@ class Output:
         self._ov_old = nv
         self._ov_cap = cap
 
-    def set_index_table(self, idx_flat):
+    def set_index_table(self, idx_flat, cols=None, rows=None):
         """Update logical-pixel -> np.buf byte offsets in place (runtime orientation change)."""
+        if cols is not None and rows is not None:
+            self.cols = cols
+            self.rows = rows
         idxb = self.idxb
         for i, p in enumerate(idx_flat):
             idxb[i] = p * 3

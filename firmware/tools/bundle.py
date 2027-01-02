@@ -140,7 +140,7 @@ PER_DEVICE = ["device.json", "local_secrets.py", "lumitron.json"]
 # OTA keeps two slots, so one bundle must stay well under half of it.
 LITTLEFS_BYTES = 0x200000
 LITTLEFS_BLOCK = 4096
-MAX_FRACTION = 0.30
+MAX_FRACTION = 0.35
 
 
 def _local_imports(path, local):

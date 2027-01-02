@@ -173,6 +173,17 @@ class Images(unittest.TestCase):
             with self.subTest(name), self.assertRaises(sc.ShareCodeError):
                 sc._read_indexed_png(data)
 
+    def test_fit_landscape_32_31(self):
+        pal = [(255, 0, 0), (1, 1, 1)]
+        p32 = sc.Picture(32, 21, pal, [bytes([0] * (32 * 21))])
+        p31 = sc.fit(p32, 31, 21)
+        self.assertEqual((p31.w, p31.h, len(p31.frames[0])), (31, 21, 31 * 21))
+        back = sc.fit(p31, 32, 21)
+        self.assertEqual((back.w, back.h, len(back.frames[0])), (32, 21, 32 * 21))
+        # Rightmost column of every row padded with darkest entry (index 1)
+        for y in range(21):
+            self.assertEqual(back.frames[0][y * 32 + 31], 1)
+
     def test_rgb_png_without_pillow_is_refused(self):
         with self.assertRaises(sc.ShareCodeError):
             sc._read_indexed_png(b"GIF89a....")

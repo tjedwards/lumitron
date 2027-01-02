@@ -498,7 +498,7 @@ class PushAndSettings(SwitchCase):
         self.assertEqual(code, 200)
         s = body["settings"]
         self.assertEqual(s["scenes"], {"forest": {"brightness": 0.4, "hdr": None, "clock": None}})
-        self.assertEqual(s["orientation"], {"invert_x": False, "invert_y": True})
+        self.assertEqual(s["orientation"], {"invert_x": False, "invert_y": True, "landscape": False})
         self.assertEqual(s["status_led"]["states"]["wifi"], {"color": [1, 2, 3], "n": 4})
         self.assertEqual(s["status_led"]["states"]["ok"], {"color": [0, 255, 0]})  # default
         self.assertEqual(self.ctl.pc.lock_idle, {"action": "dim", "level": 0.1})

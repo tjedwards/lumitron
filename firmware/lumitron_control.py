@@ -175,7 +175,10 @@ class Control:
         self._hashed_names = None
         self._names_hash = None
         self._scenes_overflow_hash = None
-        cfg = coord.cfg
+        self.refresh_pong()
+
+    def refresh_pong(self):
+        cfg = self.coord.cfg
         self.pong = ("BPONG C %d %d %d %s %d\n" % (cfg["cols"], cfg["rows"], self.boot_id,
                                                   cfg.get("device_id") or "desktop", PROTO)).encode()
 
@@ -314,7 +317,9 @@ class Control:
             "dim": round(out.dim, 3),
             "overlays": c.overlay_states(),
             "clock": c.clock_state(),
-            "orientation": {"invert_x": c._orient[0], "invert_y": c._orient[1]},
+            "orientation": {"invert_x": c._orient[0], "invert_y": c._orient[1], "landscape": c._orient[2]},
+            "cols": c.cfg["cols"],
+            "rows": c.cfg["rows"],
             "time_valid": c.time_valid(),
             "config_hash": c.config_hash,
             "boot_id": self.boot_id,
@@ -417,16 +422,17 @@ class Control:
             raise ValueError("overlay not available")
 
     def cmd_preview(self, req):
-        """Orientation preview lease: invert_x?, invert_y?, show_orientation?, for_s?."""
+        """Orientation preview lease: invert_x?, invert_y?, landscape?, show_orientation?, for_s?."""
         inv_x = req.get("invert_x")
         inv_y = req.get("invert_y")
+        land = req.get("landscape")
         show = req.get("show_orientation", True)
-        for k, v in (("invert_x", inv_x), ("invert_y", inv_y)):
+        for k, v in (("invert_x", inv_x), ("invert_y", inv_y), ("landscape", land)):
             if v is not None and not isinstance(v, bool):
                 raise ValueError("%s must be a boolean" % k)
         if not isinstance(show, bool):
             raise ValueError("show_orientation must be a boolean")
-        return self.coord.set_preview(inv_x, inv_y, show, _lease(req))
+        return self.coord.set_preview(inv_x, inv_y, show, _lease(req), landscape=land)
 
     def cmd_event(self, req):
         name = req.get("name")
@@ -559,6 +565,8 @@ class Control:
             }
             if reg.get("options"):
                 item["options"] = reg["options"]
+            if reg.get("orientations"):
+                item["orientations"] = list(reg["orientations"])
             out.append(item)
         return out
 

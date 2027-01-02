@@ -62,6 +62,10 @@ class MockNeoPixel:
     def set_status(self, status):
         self.status_line = status
 
+    def set_layout(self, landscape=False):
+        self.cfg["cols"], self.cfg["rows"] = devices.effective_dims(self.cfg, landscape)
+        self.idx_flat = devices.build_index_table(self.cfg, landscape=landscape)
+
     def write(self):
         self.writes += 1
         if HEADLESS:

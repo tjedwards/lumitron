@@ -99,9 +99,9 @@ class PreviewLease:
     """Orientation preview lease planner (pure: no I/O, no clock reads)."""
 
     def __init__(self) -> None:
-        self.active: tuple[bool, bool, float] | None = None
+        self.active: tuple[bool, bool, bool, float] | None = None
         self.end_by = 0.0
-        self.sent: tuple[tuple[bool, bool], float] | None = None
+        self.sent: tuple[tuple[bool, bool, bool], float] | None = None
 
     def reset(self) -> None:
         self.sent = None
@@ -110,11 +110,20 @@ class PreviewLease:
         self.active = None
         self.end_by = 0.0
 
-    def set(self, show: bool, invert_x: bool | None, invert_y: bool | None, saved: dict[str, Any], now: float) -> None:
+    def set(
+        self,
+        show: bool,
+        invert_x: bool | None,
+        invert_y: bool | None,
+        saved: dict[str, Any],
+        now: float,
+        landscape: bool | None = None,
+    ) -> None:
         if show:
             self.active = (
-                bool(saved["invert_x"] if invert_x is None else invert_x),
-                bool(saved["invert_y"] if invert_y is None else invert_y),
+                bool(saved.get("invert_x", False) if invert_x is None else invert_x),
+                bool(saved.get("invert_y", False) if invert_y is None else invert_y),
+                bool(saved.get("landscape", False) if landscape is None else landscape),
                 now + PREVIEW_FOR_S,
             )
         else:
@@ -122,27 +131,29 @@ class PreviewLease:
             self.end_by = now + PREVIEW_PUSH_WAIT_S
 
     def view(self, now: float) -> dict[str, Any]:
-        if self.active is None or now >= self.active[2]:
+        if self.active is None or now >= self.active[3]:
             return {"active": False}
-        return {"active": True, "invert_x": self.active[0], "invert_y": self.active[1]}
+        return {"active": True, "invert_x": self.active[0], "invert_y": self.active[1], "landscape": self.active[2]}
 
     def plan(
-        self, saved: tuple[bool, bool], push_due: bool, push_error: str, now: float
-    ) -> tuple[tuple[bool, bool], bool, float] | None:
+        self, saved: tuple[bool, ...], push_due: bool, push_error: str, now: float
+    ) -> tuple[tuple[bool, bool, bool], bool, float] | None:
         """Return ``(flags, show_orientation, for_s)`` to send, or None."""
-        if self.active is not None and now >= self.active[2]:
+        sv = (bool(saved[0]), bool(saved[1]), bool(saved[2]) if len(saved) > 2 else False)
+        if self.active is not None and now >= self.active[3]:
             self.active, self.end_by = None, now + PREVIEW_PUSH_WAIT_S
         if self.active is None:
             if self.sent is None:
                 return None
             # Keep preview until the confirmed orientation push lands (avoids flip-back).
-            if self.sent[0] == saved and push_due and not push_error and now < self.end_by:
+            if self.sent[0] == sv and push_due and not push_error and now < self.end_by:
                 return None
-            return saved, False, RELEASE_FOR_S
-        flags = self.active[:2]
+            return sv, False, RELEASE_FOR_S
+        flags = self.active[:3]
         if self.sent is not None and self.sent[0] == flags and now - self.sent[1] < PREVIEW_RENEW_S:
             return None
         return flags, True, PREVIEW_FOR_S
 
-    def mark_sent(self, flags: tuple[bool, bool], show: bool, now: float) -> None:
-        self.sent = (flags, now) if show else None
+    def mark_sent(self, flags: tuple[bool, ...], show: bool, now: float) -> None:
+        f3 = (bool(flags[0]), bool(flags[1]), bool(flags[2]) if len(flags) > 2 else False)
+        self.sent = (f3, now) if show else None

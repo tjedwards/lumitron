@@ -40,7 +40,7 @@ OVERLAY_DEFAULTS: dict[str, dict[str, Any]] = {
 REPORTED_KEYS = (
     "scene", "playing", "scene_seq", "pending", "scene_error", "selection", "config_hash",
     "boot_id", "dim", "rail", "led", "overlays", "clock", "time_valid", "orientation",
-    "version", "channel", "update",
+    "cols", "rows", "version", "channel", "update",
 )
 
 _META_CACHE: tuple[Any, dict[str, dict[str, Any]]] = (None, {})
@@ -421,6 +421,9 @@ class LumitronApiMixin:
             opts = e.get("options") or m.get("options")
             if opts:
                 entry["options"] = opts
+            ors = e.get("orientations") or m.get("orientations")
+            if ors:
+                entry["orientations"] = list(ors)
             scenes.append(entry)
         scenes.sort(key=lambda s: (str(s["title"]).casefold(), s["name"]))  # the app lists scenes A-Z by title
         return {"scenes": scenes, "source": source}

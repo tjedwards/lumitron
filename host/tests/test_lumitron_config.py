@@ -220,6 +220,14 @@ class Files(unittest.TestCase):
         self.path.write_text(json.dumps({"blob": "x" * 20000}))
         self.assertIn("max 16384", load_lumitron_file(self.path).error)
 
+    def test_orientation_landscape(self):
+        cfg, errs = apply_settings_patch({}, {"orientation": {"landscape": True, "invert_x": True}})
+        self.assertEqual(errs, [])
+        self.assertEqual(cfg["orientation"], {"landscape": True, "invert_x": True})
+        self.assertEqual(settings_view(cfg)["orientation"], {"invert_x": True, "invert_y": False, "landscape": True})
+        _, bad = apply_settings_patch({}, {"orientation": {"landscape": "yes"}})
+        self.assertTrue(bad)
+
     def test_store_write_and_writable(self):
         store = ConfigStore(self.path)
         self.assertEqual(store.load_writable(), {})

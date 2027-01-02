@@ -154,6 +154,14 @@ Card {
                     }
                     Badge { visible: insp.entry.hdr === true; text: "HDR" }
                     Badge {
+                        visible: !insp.isOverlay && Store.sceneSupports(insp.entry, "portrait") && !Store.sceneSupports(insp.entry, "landscape")
+                        text: "Portrait only"; tint: Store.isLandscape ? Theme.warn : Theme.dim
+                    }
+                    Badge {
+                        visible: !insp.isOverlay && !Store.sceneSupports(insp.entry, "portrait") && Store.sceneSupports(insp.entry, "landscape")
+                        text: "Landscape only"; tint: !Store.isLandscape ? Theme.warn : Theme.dim
+                    }
+                    Badge {
                         visible: !insp.isOverlay && Store.reported.scene === insp.entry.name && !Store.switchingTo(insp.entry.name)
                         text: "Active"; solid: true
                     }

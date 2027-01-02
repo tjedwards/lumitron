@@ -195,6 +195,9 @@
                 "unit": "x",
                 "default": 1.0
               }
+            ],
+            "orientations": [
+              "portrait"
             ]
           },
           {
@@ -339,6 +342,9 @@
                 "unit": "x",
                 "default": 1.0
               }
+            ],
+            "orientations": [
+              "portrait"
             ]
           },
           {
